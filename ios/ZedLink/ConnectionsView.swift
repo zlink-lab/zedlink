@@ -469,6 +469,22 @@ struct AddConnectionView: View {
         }
     }
 
+    /// Whether the main address passed "Test HTTPS endpoint" in this editor.
+    private var mainVerified: Bool {
+        !observedID.isEmpty && observedID.caseInsensitiveCompare(candidate.gatewayID) == .orderedSame
+    }
+
+    /// An edit may be saved when the main address passed its test, or when it did not change
+    /// (it was verified when saved) and the mesh address is unchanged or passed its test. So the
+    /// mesh address can be added away from home, where the LAN address does not answer.
+    private var canSaveRoute: Bool {
+        if mainVerified { return true }
+        guard draft.editing, let saved = profiles.profiles.first(where: { $0.id == draft.id }),
+              saved.endpoint == candidate.endpoint,
+              saved.gatewayID.caseInsensitiveCompare(candidate.gatewayID) == .orderedSame else { return false }
+        return candidate.meshEndpoint == nil || candidate.meshEndpoint == saved.meshEndpoint || meshPassed
+    }
+
     var body: some View {
         NavigationStack {
             Form {
@@ -546,9 +562,13 @@ struct AddConnectionView: View {
                 Section(draft.editing ? "Save connection" : "Pair this iPhone") {
                     if savedGateway != nil {
                         Button(draft.editing ? "Save changes and connect" : "Save another address") { Task { await saveExistingRoute() } }
-                            .disabled(busy || observedID.isEmpty || observedID.caseInsensitiveCompare(expectedID) != .orderedSame)
+                            .disabled(busy || !canSaveRoute)
                             .accessibilityIdentifier("save-existing-route")
-                        Text("This gateway is already paired. Save this address as another connection and reuse its protected Keychain credential.")
+                        Text(draft.editing
+                             ? (canSaveRoute
+                                ? "Сопряжение сохраняется, новый код не нужен."
+                                : "Проверьте изменённый адрес кнопкой проверки над этой секцией, после этого можно сохранить.")
+                             : "This gateway is already paired. Save this address as another connection and reuse its protected Keychain credential.")
                             .font(.footnote).foregroundStyle(.secondary)
                     }
                     if !draft.editing {
@@ -746,8 +766,10 @@ struct AddConnectionView: View {
         guard !busy else { return }
         busy = true; busyStage = "Checking saved device credential…"
         defer { busy = false; busyStage = "" }
-        let profile = candidate
-        guard observedID.caseInsensitiveCompare(profile.gatewayID) == .orderedSame, savedGateway != nil else {
+        var profile: ConnectionProfile = candidate
+        // Only the mesh address answered here: start the connection with it.
+        if !mainVerified, meshPassed { profile.lastWorkingEndpoint = profile.meshEndpoint }
+        guard canSaveRoute, savedGateway != nil else {
             issue = "Test the new HTTPS address and confirm the same gateway identity first."; return
         }
         guard await CredentialVault.shared.read(profile) != nil else {
