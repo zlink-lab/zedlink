@@ -608,6 +608,7 @@ private struct SessionRow: View {
     @State private var lastKnownTitle = ""
     @State private var showingModelControls = false
     @State private var showingSendLater = false
+    @State private var sendLaterAsSeries = false
     @State private var infoThread: ThreadRef?
     @EnvironmentObject private var profiles: ProfileStore
     @State private var selectedElicitationID: String?
@@ -666,7 +667,8 @@ private struct SessionRow: View {
                 if session.state == .live, let error = snapshot.agentError {
                     agentErrorBanner(error)
                 }
-                if session.state == .live && (session.editReview != nil || !session.queuedMessages.isEmpty) { nativeControls }
+                if session.state == .live && session.editReview != nil { nativeControls }
+                if session.state == .live { ThreadOutboxBar(threadID: threadID) }
             } else if let cached = session.cachedConversation(threadID) {
                 savedConversationBanner("Saved copy from \(cached.updatedAt.formatted(date: .abbreviated, time: .shortened)). \(cachedConversationDetail)")
                 if cached.entries.count > cachedVisibleCount {
@@ -1395,18 +1397,6 @@ private struct SessionRow: View {
                         .font(.footnote).frame(minHeight: 44, alignment: .leading)
                 }
             }
-            if !session.queuedMessages.isEmpty {
-                VStack(alignment: .leading, spacing: 2) {
-                    HStack {
-                        Text("В очереди: \(session.queuedMessages.count)")
-                        Spacer()
-                        Button("Очистить", role: .destructive) { Task { await session.clearQueue() } }
-                    }
-                    ForEach(session.queuedMessages.prefix(3)) { entry in
-                        Text(entry.preview).font(.caption).foregroundStyle(ZLTheme.muted).lineLimit(1)
-                    }
-                }.font(.footnote)
-            }
         }
         .padding(.horizontal, 12).padding(.vertical, 4)
         .background(ZLTheme.surface).overlay(alignment: .top) { Hairline() }
@@ -1468,25 +1458,27 @@ private struct SessionRow: View {
                             }
                             .disabled(!canAttachFiles || session.supportsImages == false)
                             .accessibilityIdentifier("composer-add-image")
-                            Button("Paste image from phone", systemImage: "doc.on.clipboard") { pasteImageFromPhone() }
-                            .disabled(!canAttachFiles || session.supportsImages == false)
                             Button(session.supportsUploads ? "File… (up to 25 MiB)" : "File…", systemImage: "doc.badge.plus") {
                                 composerFocused = false; showingFileImporter = true
                             }
                             .disabled(!canAttachFiles)
                             .accessibilityIdentifier("composer-add-file")
-                            Button("Paste text from phone", systemImage: "text.alignleft") {
-                                _ = appendToDraft(UIPasteboard.general.string ?? "")
-                            }
-                            .accessibilityIdentifier("paste-phone-text")
-                            Button("Paste text from desktop", systemImage: "doc.on.doc") {
-                                composerFocused = false; showingRemoteClipboard = true
+                            Menu("Paste", systemImage: "doc.on.clipboard") {
+                                Button("Image from phone", systemImage: "photo") { pasteImageFromPhone() }
+                                    .disabled(!canAttachFiles || session.supportsImages == false)
+                                Button("Text from phone", systemImage: "text.alignleft") {
+                                    _ = appendToDraft(UIPasteboard.general.string ?? "")
+                                }
+                                .accessibilityIdentifier("paste-phone-text")
+                                Button("Text from desktop", systemImage: "doc.on.doc") {
+                                    composerFocused = false; showingRemoteClipboard = true
+                                }
                             }
                             Button("Project context", systemImage: "folder.badge.plus") {
                                 composerFocused = false; contextInitialTab = .files; showingContext = true
                             }
                         }
-                        Section("Draft tools") {
+                        Menu("Commands and prompts", systemImage: "terminal") {
                             Button("Slash commands", systemImage: "terminal") {
                                 composerFocused = false; showingCommands = true
                             }
@@ -1495,12 +1487,12 @@ private struct SessionRow: View {
                             }
                             .disabled(composerScope == nil)
                             .accessibilityIdentifier("saved-prompts")
-                        }
-                        if !availablePinnedCommands.isEmpty {
-                            Section("Pinned commands") {
-                                ForEach(availablePinnedCommands.prefix(4)) { command in
-                                    Button("/\(command.name)", systemImage: "pin") {
-                                        chooseSlashCommand(command, fromSheet: false)
+                            if !availablePinnedCommands.isEmpty {
+                                Section("Pinned commands") {
+                                    ForEach(availablePinnedCommands.prefix(4)) { command in
+                                        Button("/\(command.name)", systemImage: "pin") {
+                                            chooseSlashCommand(command, fromSheet: false)
+                                        }
                                     }
                                 }
                             }
@@ -1512,12 +1504,6 @@ private struct SessionRow: View {
                     .accessibilityIdentifier("composer-add")
                     VoiceDraftButton(text: $session.draft, scope: "\(session.profile?.id.uuidString ?? "").\(session.targetID ?? "").\(session.instanceID ?? "").\(session.epoch ?? "").\(session.selectedThreadID ?? "")")
                     Spacer(minLength: 0)
-                    if canScheduleDraft {
-                        Button { composerFocused = false; showingSendLater = true } label: {
-                            Image(systemName: "clock").font(.title3).frame(width: 44, height: 44)
-                        }
-                        .accessibilityLabel("Отправить позже").accessibilityIdentifier("send-later")
-                    }
                     sendOrStopButton
                 }.padding(.horizontal, 4)
             }
@@ -1640,9 +1626,7 @@ private struct SessionRow: View {
         guard session.state == .live, !session.demoPreview, let profile = session.profile,
               session.targetID != nil, session.selectedThreadID == threadID,
               extras.autopilotStatus(gatewayID: profile.gatewayID) != nil else { return false }
-        let text = session.draft.trimmingCharacters(in: .whitespacesAndNewlines)
-        return !text.isEmpty && !text.hasPrefix("/") && session.attachments.isEmpty
-            && session.contextPaths.isEmpty && session.uploads.isEmpty
+        return session.attachments.isEmpty && session.contextPaths.isEmpty && session.uploads.isEmpty
     }
 
     @ViewBuilder private var sendLaterSheet: some View {
@@ -1653,7 +1637,16 @@ private struct SessionRow: View {
                 defaultText: "",
                 heading: "Отправить позже",
                 note: "Gateway отправит это сообщение в выбранное время. Если агент будет занят, оно встанет в очередь. Не дальше 7 дней.",
-                initialText: session.draft
+                initialText: session.draft,
+                startsAsSeries: sendLaterAsSeries,
+                scheduleSeries: { date, series in
+                    let failure: String? = await extras.scheduleSeriesFailure(profile: profile, targetID: targetID, threadID: scheduled, at: date, series: series)
+                    if failure == nil {
+                        if session.selectedThreadID == scheduled { session.draft = "" }
+                        session.showAutopilotNote("Серия из \(series.total) сообщений запланирована на \(ExtrasFormat.time(date)). Отменить можно в Сводке.")
+                    }
+                    return failure
+                }
             ) { date, text in
                 guard let text else { return "Напишите текст сообщения." }
                 do {
@@ -1677,35 +1670,71 @@ private struct SessionRow: View {
             .accessibilityIdentifier("composer")
     }
 
+    /// One button: tap does the usual thing (Send, or Stop while a turn runs and nothing is
+    /// written), holding it opens every other way to send.
     private var sendOrStopButton: some View {
-        HStack(spacing: 0) {
-            // While a turn runs, a written message can still be sent: desktop Zed queues it.
-            if session.canCancel && hasSendableContent {
-                Button { sendAndDismissKeyboard() } label: {
-                    Image(systemName: "text.badge.plus").font(.headline).frame(width: 44, height: 44)
-                }.foregroundStyle(ZLTheme.background).background(ZLTheme.ink).clipShape(Circle())
-                    .disabled(!session.canSend)
-                    .accessibilityLabel("Добавить в очередь").accessibilityIdentifier("queue-prompt")
-            }
+        Menu {
+            sendMenuItems
+        } label: {
+            sendButtonLabel
+        } primaryAction: {
+            if showsStop { stopTurn() } else { sendAndDismissKeyboard() }
+        }
+        .accessibilityLabel(showsStop ? "Stop current turn" : session.canCancel ? "Добавить в очередь" : "Send")
+        .accessibilityHint("Удерживайте, чтобы выбрать способ отправки")
+        .accessibilityIdentifier(showsStop ? "stop-current-turn" : session.canCancel ? "queue-prompt" : "send-prompt")
+    }
+
+    private var showsStop: Bool { session.canCancel && !hasSendableContent }
+
+    @ViewBuilder private var sendButtonLabel: some View {
+        if showsStop {
+            Image(systemName: "stop.fill")
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(ZLTheme.danger)
+                .frame(width: 32, height: 32)
+                .background(ZLTheme.danger.opacity(0.12), in: Circle())
+                .frame(width: 44, height: 44)
+                .contentShape(Rectangle())
+        } else {
+            // Dimmed, not disabled: the menu stays reachable with an empty field.
+            Image(systemName: "arrow.up").font(.headline)
+                .foregroundStyle(ZLTheme.background)
+                .frame(width: 44, height: 44)
+                .background(ZLTheme.ink, in: Circle())
+                .opacity(session.canSend && hasSendableContent ? 1 : 0.35)
+        }
+    }
+
+    @ViewBuilder private var sendMenuItems: some View {
+        if session.canSend && hasSendableContent {
             if session.canCancel {
-                Button { composerFocused = false; Task { await session.cancelCurrentTurn() } } label: {
-                    Image(systemName: "stop.fill")
-                        .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(ZLTheme.danger)
-                        .frame(width: 32, height: 32)
-                        .background(ZLTheme.danger.opacity(0.12), in: Circle())
-                        .frame(width: 44, height: 44)
-                        .contentShape(Rectangle())
-                }.buttonStyle(.plain)
-                    .accessibilityLabel("Stop current turn").accessibilityIdentifier("stop-current-turn")
+                if session.capabilities.contains("thread.queue.send_now") {
+                    Button("Прервать и отправить", systemImage: "bolt") { sendAndDismissKeyboard(interrupting: true) }
+                }
+                Button("В очередь", systemImage: "text.badge.plus") { sendAndDismissKeyboard() }
             } else {
-                Button { sendAndDismissKeyboard() } label: {
-                    Image(systemName: "arrow.up").font(.headline).frame(width: 44, height: 44)
-                }.foregroundStyle(ZLTheme.background).background(ZLTheme.ink).clipShape(Circle())
-                    .disabled(!session.canSend || !hasSendableContent)
-                    .accessibilityLabel("Send").accessibilityIdentifier("send-prompt")
+                Button("Отправить", systemImage: "arrow.up") { sendAndDismissKeyboard() }
             }
         }
+        if canScheduleDraft {
+            Button("Отправить позже…", systemImage: "clock") { openSendLater(series: false) }
+            Button("Серия по кругу…", systemImage: "repeat") { openSendLater(series: true) }
+        }
+        if session.canCancel {
+            Button("Остановить агента", systemImage: "stop.fill", role: .destructive) { stopTurn() }
+        }
+    }
+
+    private func openSendLater(series: Bool) {
+        composerFocused = false
+        sendLaterAsSeries = series
+        showingSendLater = true
+    }
+
+    private func stopTurn() {
+        composerFocused = false
+        Task { await session.cancelCurrentTurn() }
     }
 
     private var agentProgress: some View {
@@ -1720,10 +1749,10 @@ private struct SessionRow: View {
         .accessibilityIdentifier("agent-working-indicator")
     }
 
-    private func sendAndDismissKeyboard() {
+    private func sendAndDismissKeyboard(interrupting: Bool = false) {
         guard session.canSend, hasSendableContent else { return }
         composerFocused = false
-        Task { await session.send() }
+        Task { await session.send(interrupting: interrupting) }
     }
 
     @discardableResult private func appendToDraft(_ text: String) -> Bool {

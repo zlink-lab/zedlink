@@ -228,6 +228,41 @@ struct AutopilotSettings: Equatable {
     }
 }
 
+/// A series of scheduled messages: `messages` in turn, `cycles` times over.
+struct AutopilotSequence: Equatable {
+    static let maximumMessages = 10
+    static let maximumCycles = 50
+
+    var messages: [String]
+    var cycles: Int
+    var pauseMinutes: Int
+    /// Zero-based index of the next step.
+    var position: Int = 0
+
+    var total: Int { messages.count * cycles }
+
+    init(messages: [String], cycles: Int, pauseMinutes: Int, position: Int = 0) {
+        self.messages = messages
+        self.cycles = cycles
+        self.pauseMinutes = pauseMinutes
+        self.position = position
+    }
+
+    init?(_ row: [String: Any]) {
+        guard let messages = row["messages"] as? [String], !messages.isEmpty,
+              let cycles = ExtrasJSON.int(row["cycles"]) else { return nil }
+        self.init(messages: messages, cycles: cycles, pauseMinutes: ExtrasJSON.int(row["pause_minutes"]) ?? 0,
+                  position: ExtrasJSON.int(row["position"]) ?? 0)
+    }
+
+    var progressLabel: String {
+        "шаг \(min(position + 1, total)) из \(total) · цикл \(min(position / messages.count + 1, cycles)) из \(cycles)"
+    }
+}
+
+/// The gateway took a series for a single message (it is older than the series).
+struct AutopilotSequenceUnsupported: Error {}
+
 struct AutopilotJob: Identifiable, Equatable {
     let jobID: String
     let targetID: String
@@ -237,6 +272,7 @@ struct AutopilotJob: Identifiable, Equatable {
     let text: String?
     let reason: String
     let attempts: Int
+    let sequence: AutopilotSequence?
 
     var id: String { jobID }
 
@@ -254,6 +290,7 @@ struct AutopilotJob: Identifiable, Equatable {
         text = row["text"] as? String
         reason = row["reason"] as? String ?? "user"
         attempts = ExtrasJSON.int(row["attempts"]) ?? 0
+        sequence = (row["sequence"] as? [String: Any]).flatMap { AutopilotSequence($0) }
     }
 
     var kindLabel: String { kind == "warm" ? "Прогрев" : "Продолжение" }
@@ -876,6 +913,49 @@ struct LimitSample: Identifiable, Equatable {
         let result = try await makeClient(profile).rpc("autopilot.schedule", params: params)
         await refreshAutopilot(profile)
         return (result["job"] as? [String: Any]).flatMap { AutopilotJob($0) }
+    }
+
+    /// A series: the first step at `at`, each next one after the thread is free again.
+    func scheduleSequence(profile: ConnectionProfile, targetID: String, threadID: String, at: Date,
+                          sequence: AutopilotSequence) async throws {
+        let params: [String: Any] = ["target_id": targetID, "thread_id": threadID,
+                                     "at": Int(at.timeIntervalSince1970.rounded()),
+                                     "messages": sequence.messages, "cycles": sequence.cycles,
+                                     "pause_minutes": sequence.pauseMinutes]
+        let result = try await makeClient(profile).rpc("autopilot.schedule", params: params)
+        let job: AutopilotJob? = (result["job"] as? [String: Any]).flatMap { AutopilotJob($0) }
+        if let job, job.sequence == nil {
+            // An older gateway ignored `messages` and scheduled its default text: take it back.
+            try await cancel(profile: profile, jobID: job.jobID)
+            throw AutopilotSequenceUnsupported()
+        }
+        await refreshAutopilot(profile)
+    }
+
+    /// `scheduleSequence` for a sheet: nil on success, else the message to show.
+    func scheduleSeriesFailure(profile: ConnectionProfile, targetID: String, threadID: String, at: Date,
+                               series: AutopilotSequence) async -> String? {
+        do {
+            try await scheduleSequence(profile: profile, targetID: targetID, threadID: threadID, at: at, sequence: series)
+            await loadThreadNotes(profile: profile, targetID: targetID, threadID: threadID)
+            return nil
+        } catch is AutopilotSequenceUnsupported {
+            return "Этот gateway ещё не умеет серии. Обновите его."
+        } catch { return AutopilotText.failure(error) }
+    }
+
+    /// The gateway sends the job at once; a running turn is interrupted, as with Zed's Send Now.
+    func runNow(profile: ConnectionProfile, jobID: String) async throws {
+        _ = try await makeClient(profile).rpc("autopilot.run_now", params: ["job_id": jobID])
+        await refreshAutopilot(profile)
+    }
+
+    /// nil `text` keeps the current one. For a series it replaces the next step's message.
+    func update(profile: ConnectionProfile, jobID: String, at: Date, text: String?) async throws {
+        var params: [String: Any] = ["job_id": jobID, "at": Int(at.timeIntervalSince1970.rounded())]
+        if let text, !text.isEmpty { params["text"] = text }
+        _ = try await makeClient(profile).rpc("autopilot.update", params: params)
+        await refreshAutopilot(profile)
     }
 
     func cancel(profile: ConnectionProfile, jobID: String) async throws {

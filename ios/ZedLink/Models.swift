@@ -252,6 +252,10 @@ struct NativeQueueEntry: Identifiable, Equatable {
     let id: Int
     let preview: String
     let steer: Bool
+    /// The queue's own id; nil on bridges without per-message actions.
+    var entryID: Int? = nil
+    /// The whole text, when the message can be moved back to the composer.
+    var text: String? = nil
 }
 
 struct NativeEditReview: Equatable {

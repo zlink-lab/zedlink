@@ -1490,7 +1490,8 @@ import Network
             queuedMessages = (result["entries"] as? [[String: Any]] ?? []).compactMap { row in
                 guard let index = row["index"] as? Int else { return nil }
                 return NativeQueueEntry(id: index, preview: row["preview"] as? String ?? "Attachment",
-                                        steer: row["steer"] as? Bool ?? false)
+                                        steer: row["steer"] as? Bool ?? false,
+                                        entryID: row["id"] as? Int, text: row["text"] as? String)
             }
         } else { queuedMessages = [] }
     }
@@ -1619,6 +1620,40 @@ import Network
             _ = try await client.rpc("thread.queue.clear", params: ["instance_id": instanceID ?? "", "epoch": epoch ?? "", "thread_id": threadID])
             try await loadAuxiliaryState(threadID)
         } catch { issue = error.localizedDescription }
+    }
+
+    func sendQueuedNow(_ entry: NativeQueueEntry) async {
+        _ = await queueAction("thread.queue.send_now", entry, expecting: "sent")
+    }
+
+    func deleteQueued(_ entry: NativeQueueEntry) async {
+        _ = await queueAction("thread.queue.delete", entry, expecting: "removed")
+    }
+
+    /// As in Zed: the message leaves the queue and goes back to the composer.
+    func editQueued(_ entry: NativeQueueEntry) async {
+        guard let text = entry.text, let threadID = selectedThreadID,
+              await queueAction("thread.queue.delete", entry, expecting: "removed"),
+              selectedThreadID == threadID else { return }
+        draft = draft.isEmpty ? text : draft + "\n\n" + text
+    }
+
+    private func queueAction(_ method: String, _ entry: NativeQueueEntry, expecting: String) async -> Bool {
+        guard let client, let threadID = selectedThreadID, let entryID = entry.entryID else { return false }
+        let scope = operationScope
+        do {
+            let result = try await client.rpc(method, params: ["instance_id": instanceID ?? "", "epoch": epoch ?? "",
+                                                               "thread_id": threadID, "queue_entry_id": entryID])
+            guard scope == operationScope else { return false }
+            let outcome = result["outcome"] as? String
+            if outcome == "not_queued" { issue = "Этого сообщения в очереди уже нет." }
+            else if outcome == "desktop_review_required" { issue = "Zed не смог отправить это сообщение. Проверьте тред на компьютере." }
+            try await loadAuxiliaryState(threadID)
+            return outcome == expecting
+        } catch {
+            if scope == operationScope { issue = error.localizedDescription }
+            return false
+        }
     }
 
     func resolveEditReview(_ action: String) async {
@@ -2634,7 +2669,8 @@ import Network
         await send(localConfirmed: true)
     }
 
-    func send(localConfirmed: Bool = false) async {
+    /// `interrupting`: if Zed queues the message, "Send Now" it, which stops the running turn.
+    func send(localConfirmed: Bool = false, interrupting: Bool = false) async {
         guard canSend, let client, let profile, let instanceID, let epoch,
               let threadID = selectedThreadID else { return }
         let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -2659,10 +2695,10 @@ import Network
         pending?.uploadRefs = uploadRefs
         persistPending(for: profile)
         delivery = "Sending to native Zed…"
-        await retryPending()
+        await retryPending(interrupting: interrupting)
     }
 
-    func retryPending() async {
+    func retryPending(interrupting: Bool = false) async {
         guard state == .live, let client, let pending, pending.text != nil, pending.threadID == selectedThreadID,
               pending.instanceID == instanceID, pending.epoch == epoch else { return }
         let scope = operationScope
@@ -2694,7 +2730,13 @@ import Network
                 if pending.text == "/remote-control" { localExposureStopped = true; selectedThreadID = nil; try await loadThreads(); return }
             }
             if outcome == "queued" {
-                showAutopilotNote("Агент занят: сообщение добавлено в очередь Zed.")
+                if interrupting, let entryID = result["queue_entry_id"] as? Int {
+                    let entry = NativeQueueEntry(id: -1, preview: "", steer: false, entryID: entryID)
+                    await sendQueuedNow(entry)
+                    guard scope == operationScope else { return }
+                } else {
+                    showAutopilotNote("Агент занят: сообщение добавлено в очередь Zed.")
+                }
             }
             try await loadSnapshot(pending.threadID)
         } catch {
