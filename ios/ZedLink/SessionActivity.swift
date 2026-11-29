@@ -20,6 +20,15 @@ enum SessionActivity: String, CaseIterable {
     var group: String? { attention ? "Needs attention" : running ? "Running" : nil }
 }
 
+/// Order of the Sessions list: latest activity first. A thread without a date is a live one
+/// Zed has not saved to history yet, so it counts as the newest. Ties keep a stable order.
+enum ThreadOrder {
+    static func precedes(_ left: Date?, _ leftID: String, _ right: Date?, _ rightID: String) -> Bool {
+        let l = left ?? .distantFuture, r = right ?? .distantFuture
+        return l != r ? l > r : leftID < rightID
+    }
+}
+
 @MainActor final class SessionLibrary: ObservableObject {
     @Published private(set) var pins: Set<String>
     @Published private(set) var updated: Set<String> = []

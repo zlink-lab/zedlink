@@ -37,14 +37,24 @@ struct SessionsView: View {
     /// Threads for the "Needs attention" and "Running" sections under the selected tab.
     private var visibleThreads: [NativeThread] {
         guard filter != "Recent" else { return [] }
+        let dates: [String: Date] = activityDates
         return baseThreads.filter { thread in
             let activity = SessionActivity(thread)
             return filter == "All" || filter == "Needs attention" && activity.attention || filter == "Running" && activity.running || filter == "Pinned" && library.pins.contains(key(thread))
         }.sorted { left, right in
             let lp = library.pins.contains(key(left)), rp = library.pins.contains(key(right))
             if lp != rp { return lp }
-            return left.title.localizedStandardCompare(right.title) == .orderedAscending
+            return ThreadOrder.precedes(dates[left.id], left.id, dates[right.id], right.id)
         }
+    }
+    /// When each thread was last active: Zed's history time, otherwise the saved copy's.
+    private var activityDates: [String: Date] {
+        var dates: [String: Date] = [:]
+        for thread in baseThreads { dates[thread.id] = session.cachedConversation(thread.id)?.updatedAt }
+        for item in RecentHistoryThread.recent(in: session.workspaceHosts) {
+            if let date = item.thread.updatedAt { dates[item.id] = date }
+        }
+        return dates
     }
     private var recentThreads: [NativeThread] {
         guard search.isEmpty, filter == "All", session.state == .live else { return [] }
@@ -180,7 +190,8 @@ struct SessionsView: View {
             rows.append(SessionHistoryRow(id: thread.id, date: session.cachedConversation(thread.id)?.updatedAt, thread: thread, history: nil))
         }
         if filter == "Pinned" { rows = rows.filter { $0.thread != nil && library.pins.contains(key($0.id)) } }
-        return rows
+        // Threads missing from Zed's history were appended last: merge them in by date.
+        return rows.sorted { ThreadOrder.precedes($0.date, $0.id, $1.date, $1.id) }
     }
 
     private func isRecent(_ row: SessionHistoryRow) -> Bool {
