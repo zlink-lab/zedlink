@@ -130,7 +130,8 @@ that stopped on a usage limit, `max_turn_requests` or a stall, holds automatic c
 approves tools.
 
 History lives in `<state>/zedlink.sqlite` (WAL, kept 400 days): per-turn token counts, limit
-samples and the autopilot log — ids, numbers and short codes only, no message text or titles.
+samples and the autopilot log (ids, numbers and short codes), 30 days of machine load samples,
+and 30 days of the notification feed — the titles and short previews the push alerts showed.
 Deleting the file loses the history only; it is recreated on the next start.
 
 ## Codex limits from an SSH host
@@ -145,3 +146,15 @@ creating it selects it in the agent panel once. It needs thread creation to be a
 `zedlink` settings and the project open in Zed. Reset times are read in the gateway's time
 zone. `ZEDLINK_CODEX_STATUS=0` turns this off.
 
+
+## Machine load
+
+Once a minute the gateway reads CPU, memory, swap and free disk space (`/proc`, `df`) of its own
+computer and of every SSH host Zed lists in recent projects, and keeps 30 days of samples for the
+phone's "Машины" dashboard. SSH hosts are read with the gateway user's `ssh` (`BatchMode=yes`,
+one fixed read-only script on stdin, the connection reused through
+`$XDG_RUNTIME_DIR/zlink-ssh-*`). A host therefore needs key authentication that works without a
+prompt from the systemd user service (an unlocked agent or an unencrypted key, and a known host
+key); otherwise it is shown as unreachable and retried with a growing pause, up to once an hour.
+`Environment=ZEDLINK_METRICS_SSH=0` limits sampling to the gateway's own computer. Only Linux
+hosts are supported.

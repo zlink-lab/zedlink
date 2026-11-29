@@ -45,7 +45,9 @@ use uuid::Uuid;
 mod autopilot;
 mod codex_status;
 mod db;
+mod feed;
 mod limits;
+mod metrics;
 mod self_update;
 mod unread;
 mod zed_control;
@@ -300,6 +302,8 @@ struct PushMessage {
     epoch: String,
     project_id: Option<String>,
     host_id: Option<String>,
+    /// The transcript entry the alert is about; a tap on it scrolls there.
+    entry_index: Option<u64>,
 }
 
 fn truncate_chars(text: &str, limit: usize) -> String {
@@ -330,6 +334,22 @@ fn last_agent_reply(snapshot: &Value) -> Option<String> {
             let text = truncate_chars(&text, PUSH_PREVIEW_CHARS);
             (!text.is_empty()).then_some(text)
         })
+}
+
+/// Index of the last agent reply, for alerts about a finished or stopped turn.
+fn reply_entry_index(event: NotificationEvent, snapshot: &Value) -> Option<u64> {
+    if !matches!(
+        event,
+        NotificationEvent::Done | NotificationEvent::Error | NotificationEvent::Stopped(_)
+    ) {
+        return None;
+    }
+    let start = snapshot["entry_start_index"].as_u64()?;
+    let offset = snapshot["entries_meta"]
+        .as_array()?
+        .iter()
+        .rposition(|entry| entry["kind"] == "assistant")?;
+    Some(start + offset as u64)
 }
 
 fn push_body(event: NotificationEvent, snapshot: &Value) -> String {
@@ -401,12 +421,16 @@ fn apns_payload(message: &PushMessage, gateway_id: &str, created: u64, badge: u6
             "type": "zed_update", "event": message.event.kind(),
             "gateway": gateway_id, "target": message.target_id, "created": created});
     }
-    json!({"aps": {"alert": alert, "sound": "default", "category": "ZEDLINK_REVIEW",
+    let mut payload = json!({"aps": {"alert": alert, "sound": "default", "category": "ZEDLINK_REVIEW",
             "thread-id": message.thread_id, "badge": badge},
         "type": "push", "event": message.event.kind(),
         "gateway": gateway_id, "target": message.target_id, "thread": message.thread_id,
         "instance": message.instance_id, "epoch": message.epoch, "created": created,
-        "project_id": message.project_id, "host_id": message.host_id})
+        "project_id": message.project_id, "host_id": message.host_id});
+    if let Some(index) = message.entry_index {
+        payload["entry_index"] = json!(index);
+    }
+    payload
 }
 
 fn apns_collapse_id(message: &PushMessage) -> String {
@@ -716,6 +740,8 @@ async fn run_gateway(
     tokio::spawn(async move { limits.limits_poller().await });
     let autopilot = state.clone();
     tokio::spawn(async move { autopilot.autopilot_runner().await });
+    let metrics = state.clone();
+    tokio::spawn(async move { metrics.metrics_sampler().await });
 
     let mut servers = JoinSet::new();
     for (listener, tls) in servers_to_start {
@@ -1640,6 +1666,11 @@ impl Gateway {
     }
 
     async fn notify_all(&self, message: &PushMessage) {
+        let (record, now) = (message.clone(), now_seconds());
+        self.0
+            .database
+            .run(move |connection| feed::insert(connection, &record, now))
+            .await;
         let persisted = self.0.persisted.lock().await;
         let subscriptions = persisted.push_subscriptions.clone();
         let apns_devices = persisted
@@ -1903,6 +1934,7 @@ impl Gateway {
                     epoch: epoch.to_owned(),
                     project_id: nonempty(&thread["project_id"]).map(str::to_owned),
                     host_id: nonempty(&thread["host_id"]).map(str::to_owned),
+                    entry_index: reply_entry_index(event, snapshot),
                 };
                 self.notify_all(&message).await;
             }
@@ -2630,6 +2662,9 @@ fn allowed_rpc_method(method: &str) -> bool {
             | "stats.thread"
             | "stats.usage"
             | "stats.limits"
+            | "metrics.hosts"
+            | "metrics.history"
+            | "notifications.list"
     )
 }
 
@@ -2639,6 +2674,8 @@ fn gateway_local_method(method: &str) -> bool {
         || method.starts_with("summary.")
         || method.starts_with("autopilot.")
         || method.starts_with("stats.")
+        || method.starts_with("metrics.")
+        || method.starts_with("notifications.")
         || method == "gateway.update"
 }
 
@@ -2753,6 +2790,8 @@ async fn rpc(State(state): State<Gateway>, headers: HeaderMap, body: Bytes) -> i
             Some("summary") => state.summary_rpc(&method, device_id, target, params).await,
             Some("autopilot") => state.autopilot_rpc(&method, target, params).await,
             Some("stats") => state.stats_rpc(&method, target, params).await,
+            Some("metrics") => state.metrics_rpc(&method, params).await,
+            Some("notifications") => state.feed_rpc(&method, params).await,
             Some("gateway") => state.self_update_rpc(params).await,
             _ => (StatusCode::OK, Ok(state.limits_list().await)),
         };
@@ -3570,6 +3609,7 @@ mod tests {
             epoch: "e1".into(),
             project_id: Some("p1".into()),
             host_id: None,
+            entry_index: None,
         };
         let payload = apns_payload(&message, "g1", 7, 3);
         assert_eq!(payload["type"], "push");

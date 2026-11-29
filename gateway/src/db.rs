@@ -1,6 +1,7 @@
-//! Gateway history database (`<state>/zedlink.sqlite`): per-turn token usage, limit samples
-//! and the autopilot log. Only numbers, ids and short codes are stored — never transcript text
-//! or thread titles. All access runs on blocking threads, never on the async runtime.
+//! Gateway history database (`<state>/zedlink.sqlite`): per-turn token usage, limit samples,
+//! the autopilot log, machine load samples and the notification feed. The feed (30 days) holds
+//! what the push alerts showed — titles and short previews; no other table stores text from a
+//! thread. All access runs on blocking threads, never on the async runtime.
 
 use super::*;
 use rusqlite::{Connection, params};
@@ -26,6 +27,21 @@ const MIGRATIONS: &[&str] = &[
         reason TEXT NOT NULL, detail TEXT NOT NULL);
      CREATE INDEX autopilot_log_thread ON autopilot_log(target, thread, at);
      CREATE INDEX autopilot_log_at ON autopilot_log(at);",
+    // 2
+    "CREATE TABLE metric_hosts(
+        host TEXT PRIMARY KEY, label TEXT NOT NULL, listed INTEGER NOT NULL,
+        error TEXT NOT NULL, disks TEXT NOT NULL) WITHOUT ROWID;
+     CREATE TABLE host_metrics(
+        host TEXT NOT NULL, at INTEGER NOT NULL, cpu REAL, load1 REAL NOT NULL,
+        cpus INTEGER NOT NULL, mem_used INTEGER NOT NULL, mem_total INTEGER NOT NULL,
+        swap_used INTEGER NOT NULL, swap_total INTEGER NOT NULL,
+        disk_used INTEGER, disk_total INTEGER, disk_available INTEGER,
+        PRIMARY KEY(host, at)) WITHOUT ROWID;
+     CREATE INDEX host_metrics_at ON host_metrics(at);
+     CREATE TABLE notifications(
+        id INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER NOT NULL, event TEXT NOT NULL,
+        title TEXT NOT NULL, subtitle TEXT, body TEXT NOT NULL, target TEXT NOT NULL,
+        thread TEXT NOT NULL, project TEXT, host TEXT, entry_index INTEGER);",
 ];
 
 pub(super) fn migrate(connection: &mut Connection) -> rusqlite::Result<()> {

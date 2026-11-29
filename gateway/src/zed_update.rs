@@ -451,6 +451,7 @@ impl Gateway {
                 epoch: String::new(),
                 project_id: None,
                 host_id: None,
+                entry_index: None,
             })
             .await;
         }

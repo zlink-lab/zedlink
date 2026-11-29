@@ -858,6 +858,7 @@ impl Gateway {
             epoch: snapshot["epoch"].as_str().unwrap_or("").to_owned(),
             project_id: nonempty(&snapshot["project_id"]).map(str::to_owned),
             host_id: nonempty(&snapshot["host_id"]).map(str::to_owned),
+            entry_index: None,
         })
         .await;
     }
