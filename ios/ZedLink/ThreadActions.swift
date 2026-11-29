@@ -52,17 +52,26 @@ extension SessionManager {
     }
 }
 
-/// Long press on a thread row: pin, go to its workspace, see its parameters.
+/// Long press on a thread row: mark as read, pin, go to its workspace, see its parameters.
 struct ThreadActionsMenu: ViewModifier {
     @EnvironmentObject private var session: SessionManager
     @EnvironmentObject private var library: SessionLibrary
     @EnvironmentObject private var profiles: ProfileStore
+    @EnvironmentObject private var extras: GatewayExtrasStore
     let ref: ThreadRef?
     @Binding var info: ThreadRef?
 
     func body(content: Content) -> some View {
         content.contextMenu {
             if let ref {
+                if extras.unreadCount(ref.id) > 0 {
+                    Button("Отметить прочитанным", systemImage: "checkmark.circle") {
+                        Task {
+                            await extras.markAllRead([ref.id], profiles: profiles.profiles, preferring: session.profile)
+                        }
+                    }
+                    .disabled(session.demoPreview)
+                }
                 let pinned: Bool = library.pins.contains(ref.pinKey)
                 Button(pinned ? "Открепить" : "Закрепить", systemImage: pinned ? "pin.slash" : "pin") {
                     library.toggle(ref.pinKey)
