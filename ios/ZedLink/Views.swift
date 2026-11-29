@@ -204,7 +204,7 @@ struct SessionsView: View {
         if !rows.isEmpty {
             HStack { SectionLabel("Recent in Zed"); Spacer(); Text("\(rows.count)").font(.caption.monospaced()).foregroundStyle(ZLTheme.muted) }
                 .padding(.horizontal, 16).padding(.top, 18).padding(.bottom, 6)
-            ForEach(rows) { row in historyRow(row) }
+            ForEach(SectionItem.list("recent-in-zed", rows)) { historyRow($0.value) }
         }
     }
 
@@ -213,7 +213,7 @@ struct SessionsView: View {
         if !rows.isEmpty {
             HStack { SectionLabel("История"); Spacer(); Text("\(rows.count)").font(.caption.monospaced()).foregroundStyle(ZLTheme.muted) }
                 .padding(.horizontal, 16).padding(.top, 18).padding(.bottom, 6)
-            ForEach(rows.prefix(historyLimit)) { row in historyRow(row) }
+            ForEach(SectionItem.list("older", Array(rows.prefix(historyLimit)))) { historyRow($0.value) }
             if rows.count > historyLimit {
                 // Pages in as the list scrolls; the button states what is still below.
                 Button("Show more · \(rows.count - historyLimit) remaining") { historyLimit += 30 }
@@ -302,8 +302,8 @@ struct SessionsView: View {
     @ViewBuilder private var recentSection: some View {
         if !recentThreads.isEmpty {
             SectionLabel("Recently opened").padding(.horizontal, 16).padding(.top, 8)
-            ForEach(recentThreads) { thread in
-                sessionLink(thread)
+            ForEach(SectionItem.list("recently-opened", recentThreads)) { item in
+                sessionLink(item.value)
                 Hairline().padding(.leading, 16)
             }
         }
@@ -375,10 +375,10 @@ struct SessionsView: View {
         if !rows.isEmpty {
             HStack { SectionLabel(group); Spacer(); Text("\(rows.count)").font(.caption.monospaced()).foregroundStyle(ZLTheme.muted) }
                 .padding(.horizontal, 16).padding(.top, 18).padding(.bottom, 6)
-            ForEach(rows) { thread in
+            ForEach(SectionItem.list(group, rows)) { item in
                 HStack(spacing: 0) {
-                    sessionLink(thread)
-                    pinButton(thread)
+                    sessionLink(item.value)
+                    pinButton(item.value)
                 }
                 Hairline().padding(.leading, 16)
             }
@@ -437,6 +437,19 @@ struct SessionsView: View {
             Spacer(minLength: 0)
             if !session.demoPreview { ConnectionStatusView(state: session.state) }
         }.padding(.horizontal, 16).background(ZLTheme.surface)
+    }
+}
+
+/// Row identity inside one section of the Sessions list. A thread moves between sections
+/// (history, "Recently opened", "Running"), and a LazyVStack that sees the same id move
+/// from one ForEach to another can leave the row blank.
+private struct SectionItem<Value: Identifiable>: Identifiable where Value.ID == String {
+    let section: String
+    let value: Value
+    var id: String { section + "/" + value.id }
+
+    static func list(_ section: String, _ values: [Value]) -> [SectionItem] {
+        values.map { SectionItem(section: section, value: $0) }
     }
 }
 
