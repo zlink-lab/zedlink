@@ -105,6 +105,9 @@ struct AutopilotSummarySection: View {
 
     private func jobDetail(_ job: AutopilotJob) -> String {
         var parts: [String] = [job.kindLabel + " в " + ExtrasFormat.time(job.at), job.reasonLabel]
+        if let sequence = job.sequence {
+            parts.insert("Серия: " + sequence.progressLabel + " · " + (job.text ?? ""), at: 0)
+        }
         if job.attempts > 0 { parts.append("попыток: \(job.attempts)") }
         return parts.joined(separator: " · ")
     }
@@ -210,7 +213,10 @@ struct AutopilotThreadStrip: View {
             .accessibilityElement(children: .contain)
             .accessibilityIdentifier("autopilot-strip")
             .sheet(isPresented: $showingSchedule) {
-                ContinueAtSheet(threadTitle: threadTitle, defaultText: status.settings.continueText) { date, text in
+                ContinueAtSheet(threadTitle: threadTitle, defaultText: status.settings.continueText,
+                                scheduleSeries: { date, series in
+                    await extras.scheduleSeriesFailure(profile: profile, targetID: targetID, threadID: threadID, at: date, series: series)
+                }) { date, text in
                     do {
                         try await extras.schedule(profile: profile, targetID: targetID, threadID: threadID, at: date, text: text)
                         await extras.loadThreadNotes(profile: profile, targetID: targetID, threadID: threadID)
@@ -245,6 +251,225 @@ struct AutopilotThreadStrip: View {
         Task {
             defer { busy = false }
             do { try await extras.setAutoContinue(profile: profile, targetID: targetID, threadID: threadID, on: on) }
+            catch { issue = AutopilotText.failure(error) }
+        }
+    }
+}
+
+/// One line above the composer: how many messages wait. Tap opens them, holding it offers the
+/// frequent actions.
+struct ThreadOutboxBar: View {
+    @EnvironmentObject private var extras: GatewayExtrasStore
+    @EnvironmentObject private var session: SessionManager
+    let threadID: String
+    @State private var showing = false
+
+    private var jobCount: Int { ThreadOutbox.jobs(extras, session, threadID).count }
+
+    private var title: String {
+        var parts: [String] = []
+        if !session.queuedMessages.isEmpty { parts.append("В очереди \(session.queuedMessages.count)") }
+        if jobCount > 0 { parts.append("Запланировано \(jobCount)") }
+        return parts.joined(separator: " · ")
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            if !title.isEmpty {
+                Button { showing = true } label: {
+                    HStack(spacing: 8) {
+                        Image(systemName: "tray.full")
+                        Text(title).lineLimit(1).frame(maxWidth: .infinity, alignment: .leading)
+                        Image(systemName: "chevron.up")
+                    }
+                    .font(.footnote).foregroundStyle(ZLTheme.ink)
+                    .frame(minHeight: 40).padding(.horizontal, 14).contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .contextMenu {
+                    if let next = session.queuedMessages.first, ThreadOutbox.canAct(on: next, session) {
+                        Button("Отправить следующее сейчас", systemImage: "paperplane") {
+                            Task { await session.sendQueuedNow(next) }
+                        }
+                    }
+                    Button("Показать всё", systemImage: "list.bullet") { showing = true }
+                    if !session.queuedMessages.isEmpty && session.capabilities.contains("thread.queue.clear") {
+                        Button("Очистить очередь", systemImage: "trash", role: .destructive) {
+                            Task { await session.clearQueue() }
+                        }
+                    }
+                }
+                .background(ZLTheme.surface).overlay(alignment: .top) { Hairline() }
+                .accessibilityIdentifier("thread-outbox")
+            }
+        }
+        .task(id: threadID) {
+            // The gateway sends jobs on its own: keep the count current while it is on screen.
+            while !Task.isCancelled {
+                if let profile = session.profile, !session.demoPreview,
+                   extras.autopilotStatus(gatewayID: profile.gatewayID) != nil {
+                    await extras.refreshAutopilot(profile)
+                }
+                do { try await Task.sleep(for: .seconds(15)) } catch { return }
+            }
+        }
+        .sheet(isPresented: $showing) {
+            ThreadOutbox(threadID: threadID)
+                .environmentObject(extras).environmentObject(session)
+                .presentationDetents([.medium, .large])
+        }
+    }
+}
+
+/// Queued and scheduled messages of a thread. Swipe right to send now, left to delete; hold a
+/// row for the menu; tap to edit.
+struct ThreadOutbox: View {
+    @Environment(\.dismiss) private var dismiss
+    @EnvironmentObject private var extras: GatewayExtrasStore
+    @EnvironmentObject private var session: SessionManager
+    let threadID: String
+    @State private var editing: AutopilotJob?
+    @State private var busy = false
+    @State private var issue = ""
+
+    static func jobs(_ extras: GatewayExtrasStore, _ session: SessionManager, _ threadID: String) -> [AutopilotJob] {
+        guard let profile = session.profile, let targetID = session.targetID,
+              let status = extras.autopilotStatus(gatewayID: profile.gatewayID) else { return [] }
+        return status.jobs
+            .filter { $0.targetID == targetID && $0.threadID == threadID && $0.kind != "warm" }
+            .sorted { $0.at < $1.at }
+    }
+
+    /// Per-message actions need a bridge that names queue entries.
+    static func canAct(on entry: NativeQueueEntry, _ session: SessionManager) -> Bool {
+        entry.entryID != nil && session.capabilities.contains("thread.queue.send_now")
+    }
+
+    private var jobs: [AutopilotJob] { Self.jobs(extras, session, threadID) }
+
+    var body: some View {
+        NavigationStack {
+            List {
+                if session.queuedMessages.isEmpty && jobs.isEmpty {
+                    Text("Ничего не ждёт отправки.").foregroundStyle(ZLTheme.muted)
+                }
+                if !issue.isEmpty { Text(issue).font(.caption).foregroundStyle(ZLTheme.danger) }
+                if !session.issue.isEmpty { Text(session.issue).font(.caption).foregroundStyle(ZLTheme.warning) }
+                if !session.queuedMessages.isEmpty {
+                    Section("В очереди Zed") {
+                        ForEach(session.queuedMessages) { entry in queueRow(entry) }
+                    }
+                }
+                if !jobs.isEmpty {
+                    Section("Запланировано") {
+                        ForEach(jobs) { job in jobRow(job) }
+                    }
+                }
+            }
+            .disabled(busy || session.demoPreview || session.selectedThreadID != threadID)
+            .navigationTitle("Ожидают отправки").navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("Закрыть") { dismiss() } }
+                if !session.queuedMessages.isEmpty && session.capabilities.contains("thread.queue.clear") {
+                    ToolbarItem(placement: .primaryAction) {
+                        Menu("Ещё", systemImage: "ellipsis.circle") {
+                            Button("Очистить очередь", systemImage: "trash", role: .destructive) {
+                                Task { await session.clearQueue() }
+                            }
+                        }
+                    }
+                }
+            }
+            .sheet(item: $editing) { job in editSheet(job) }
+        }
+    }
+
+    @ViewBuilder private func queueRow(_ entry: NativeQueueEntry) -> some View {
+        if Self.canAct(on: entry, session) {
+            Button { edit(entry) } label: {
+                Text(entry.preview).foregroundStyle(ZLTheme.ink).lineLimit(3)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .swipeActions(edge: .leading) {
+                Button("Сейчас", systemImage: "paperplane") { Task { await session.sendQueuedNow(entry) } }
+                    .tint(ZLTheme.focus)
+            }
+            .swipeActions(edge: .trailing) {
+                Button("Удалить", systemImage: "trash", role: .destructive) { Task { await session.deleteQueued(entry) } }
+            }
+            .contextMenu {
+                Button("Отправить сейчас", systemImage: "paperplane") { Task { await session.sendQueuedNow(entry) } }
+                if entry.text != nil { Button("Изменить", systemImage: "pencil") { edit(entry) } }
+                Button("Удалить", systemImage: "trash", role: .destructive) { Task { await session.deleteQueued(entry) } }
+            }
+        } else {
+            Text(entry.preview).lineLimit(3)
+        }
+    }
+
+    private func edit(_ entry: NativeQueueEntry) {
+        guard entry.text != nil else {
+            issue = "Это сообщение с вложениями или слишком длинное: измените его на компьютере."
+            return
+        }
+        Task {
+            await session.editQueued(entry)
+            dismiss()
+        }
+    }
+
+    private func jobRow(_ job: AutopilotJob) -> some View {
+        Button { editing = job } label: {
+            VStack(alignment: .leading, spacing: 3) {
+                Text(job.text ?? job.kindLabel).foregroundStyle(ZLTheme.ink).lineLimit(3)
+                Text(ExtrasFormat.time(job.at) + (job.sequence.map { " · " + $0.progressLabel } ?? ""))
+                    .font(.caption).foregroundStyle(ZLTheme.muted)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .swipeActions(edge: .leading) {
+            Button("Сейчас", systemImage: "paperplane") { runNow(job) }.tint(ZLTheme.focus)
+        }
+        .swipeActions(edge: .trailing) {
+            Button("Отменить", systemImage: "trash", role: .destructive) { cancel(job) }
+        }
+        .contextMenu {
+            Button("Отправить сейчас", systemImage: "paperplane") { runNow(job) }
+            Button("Изменить", systemImage: "pencil") { editing = job }
+            Button(job.sequence == nil ? "Отменить" : "Отменить всю серию", systemImage: "trash", role: .destructive) { cancel(job) }
+        }
+    }
+
+    @ViewBuilder private func editSheet(_ job: AutopilotJob) -> some View {
+        if let profile = session.profile {
+            ContinueAtSheet(threadTitle: session.threads.first { $0.id == threadID }?.title ?? "Тред",
+                            defaultText: job.text ?? "", heading: "Изменить",
+                            note: job.sequence == nil
+                                ? "Новый текст и время запланированного сообщения."
+                                : "Меняется следующее сообщение серии (во всех оставшихся циклах) и время его отправки.",
+                            initialText: job.text ?? "", initialDate: job.at) { date, text in
+                do {
+                    try await extras.update(profile: profile, jobID: job.jobID, at: date, text: text)
+                    return nil
+                } catch { return AutopilotText.failure(error) }
+            }
+        }
+    }
+
+    private func runNow(_ job: AutopilotJob) {
+        perform { try await extras.runNow(profile: $0, jobID: job.jobID) }
+    }
+
+    private func cancel(_ job: AutopilotJob) {
+        perform { try await extras.cancel(profile: $0, jobID: job.jobID) }
+    }
+
+    private func perform(_ action: @escaping @MainActor (ConnectionProfile) async throws -> Void) {
+        guard let profile = session.profile else { return }
+        busy = true; issue = ""
+        Task {
+            defer { busy = false }
+            do { try await action(profile) }
             catch { issue = AutopilotText.failure(error) }
         }
     }
@@ -387,6 +612,13 @@ struct ContinueAtSheet: View {
     let heading: String
     let note: String
     let schedule: (Date, String?) async -> String?
+    /// nil hides the series switch.
+    let scheduleSeries: ((Date, AutopilotSequence) async -> String?)?
+    private let startsAsSeries: Bool
+    @State private var isSeries = false
+    @State private var steps: [Step] = []
+    @State private var cycles = 5
+    @State private var pauseMinutes = 0
     @State private var date = ContinueAtSheet.defaultDate()
     @State private var text: String
     @State private var busy = false
@@ -394,13 +626,20 @@ struct ContinueAtSheet: View {
 
     init(threadTitle: String, defaultText: String, heading: String = "Продолжить в…",
          note: String = "Gateway отправит текст в этот тред в выбранное время; занятый тред поставит его в очередь. Не дальше 7 дней.",
-         initialText: String = "", schedule: @escaping (Date, String?) async -> String?) {
+         initialText: String = "", initialDate: Date? = nil,
+         startsAsSeries: Bool = false, scheduleSeries: ((Date, AutopilotSequence) async -> String?)? = nil,
+         schedule: @escaping (Date, String?) async -> String?) {
         self.threadTitle = threadTitle
         self.defaultText = defaultText
         self.heading = heading
         self.note = note
         self.schedule = schedule
+        self.scheduleSeries = scheduleSeries
+        self.startsAsSeries = startsAsSeries
         _text = State(initialValue: initialText)
+        if let initialDate, initialDate > Date().addingTimeInterval(60) {
+            _date = State(initialValue: initialDate)
+        }
     }
 
     private static func defaultDate() -> Date {
@@ -425,10 +664,20 @@ struct ContinueAtSheet: View {
                 } footer: {
                     Text(note)
                 }
-                Section("Текст") {
-                    TextField(defaultText.isEmpty ? "продолжай" : defaultText, text: $text, axis: .vertical)
-                        .lineLimit(1...4)
-                        .accessibilityIdentifier("autopilot-continue-text")
+                if scheduleSeries != nil {
+                    Section {
+                        Toggle("Серия по кругу", isOn: $isSeries)
+                            .accessibilityIdentifier("autopilot-series")
+                    }
+                }
+                if isSeries {
+                    seriesSections
+                } else {
+                    Section("Текст") {
+                        TextField(defaultText.isEmpty ? "продолжай" : defaultText, text: $text, axis: .vertical)
+                            .lineLimit(1...4)
+                            .accessibilityIdentifier("autopilot-continue-text")
+                    }
                 }
                 if !issue.isEmpty {
                     Section { Text(issue).foregroundStyle(ZLTheme.danger).font(.footnote) }
@@ -438,11 +687,52 @@ struct ContinueAtSheet: View {
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) { Button("Отмена") { dismiss() }.disabled(busy) }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("Запланировать") { submit() }.disabled(busy)
+                    Button("Запланировать") { submit() }.disabled(busy || (isSeries && seriesMessages == nil))
                         .accessibilityIdentifier("autopilot-schedule")
                 }
             }
             .interactiveDismissDisabled(busy)
+            .onAppear { if startsAsSeries { isSeries = true } }
+            .onChange(of: isSeries) { _, on in
+                guard on, steps.isEmpty else { return }
+                let typed: String = text.trimmingCharacters(in: .whitespacesAndNewlines)
+                steps = [Step(text: "/compact"), Step(text: typed.isEmpty ? "продолжай по плану" : typed)]
+            }
+        }
+    }
+
+    private struct Step: Identifiable {
+        let id = UUID()
+        var text: String
+    }
+
+    /// The trimmed messages; nil while one of them is empty.
+    private var seriesMessages: [String]? {
+        let messages: [String] = steps.map { $0.text.trimmingCharacters(in: .whitespacesAndNewlines) }
+        return messages.isEmpty || messages.contains("") ? nil : messages
+    }
+
+    @ViewBuilder private var seriesSections: some View {
+        Section {
+            ForEach($steps) { $step in
+                TextField("Сообщение", text: $step.text, axis: .vertical)
+                    .lineLimit(1...4)
+                    .deleteDisabled(steps.count < 2)
+            }
+            .onDelete { steps.remove(atOffsets: $0) }
+            if steps.count < AutopilotSequence.maximumMessages {
+                Button("Добавить сообщение", systemImage: "plus") { steps.append(Step(text: "")) }
+                    .accessibilityIdentifier("autopilot-series-add")
+            }
+        } header: { Text("Сообщения по порядку") } footer: {
+            Text("«/compact» сжимает контекст треда. Смахните строку влево, чтобы удалить.")
+        }
+        Section {
+            Stepper("Циклов: \(cycles)", value: $cycles, in: 1...AutopilotSequence.maximumCycles)
+                .accessibilityIdentifier("autopilot-series-cycles")
+            Stepper("Пауза: \(max(1, pauseMinutes)) мин", value: $pauseMinutes, in: 0...1440, step: 5)
+        } footer: {
+            Text("Всего сообщений: \(steps.count * cycles). Первое уйдёт в выбранное время, каждое следующее — когда агент закончит предыдущее и пройдёт пауза. При лимите серия ждёт сброса. Отменить всю серию можно в Сводке.")
         }
     }
 
@@ -450,8 +740,16 @@ struct ContinueAtSheet: View {
         busy = true; issue = ""
         let trimmed: String = text.trimmingCharacters(in: .whitespacesAndNewlines)
         let chosen: Date = date
+        let series: AutopilotSequence? = isSeries ? seriesMessages.map {
+            AutopilotSequence(messages: $0, cycles: cycles, pauseMinutes: pauseMinutes)
+        } : nil
         Task {
-            let failure: String? = await schedule(chosen, trimmed.isEmpty ? nil : trimmed)
+            let failure: String?
+            if let series, let scheduleSeries {
+                failure = await scheduleSeries(chosen, series)
+            } else {
+                failure = await schedule(chosen, trimmed.isEmpty ? nil : trimmed)
+            }
             busy = false
             if let failure { issue = failure } else { dismiss() }
         }
