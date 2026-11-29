@@ -24,6 +24,12 @@ const AFTER_RESET: i64 = 2 * 60;
 const SOON: i64 = 30;
 const RATE_LIMIT_FALLBACK: i64 = 30 * 60;
 const MAX_TEXT_BYTES: usize = 3000;
+const MAX_SEQUENCE_MESSAGES: usize = 10;
+const MAX_SEQUENCE_CYCLES: u32 = 50;
+const MAX_SEQUENCE_PAUSE_MINUTES: u32 = 24 * 60;
+/// The shortest wait between two steps; also how often a busy thread is rechecked.
+const SEQUENCE_RECHECK: i64 = 60;
+const COMPACT_COMMAND: &str = "/compact";
 /// Warm pings are not sent at or above this.
 const WARM_MAX_PERCENT: f64 = 99.0;
 
@@ -84,6 +90,83 @@ pub(super) struct Job {
     /// `autopilot:<uuid>`, kept across retries so the bridge deduplicates a resend.
     #[serde(default)]
     pub(super) request_id: String,
+    /// A user-scheduled series; `text` is the current step.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) sequence: Option<Sequence>,
+    /// "Send now": the next run skips the waits and interrupts a running turn.
+    #[serde(default)]
+    pub(super) forced: bool,
+}
+
+/// Messages sent in turn, `cycles` times over, each one after the thread is Idle again.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub(super) struct Sequence {
+    pub(super) messages: Vec<String>,
+    pub(super) cycles: u32,
+    /// Zero-based index of the current step among `messages.len() * cycles`.
+    pub(super) position: u32,
+    pub(super) pause_minutes: u32,
+}
+
+impl Sequence {
+    fn text(&self) -> Option<&str> {
+        let total = self.messages.len() as u64 * u64::from(self.cycles);
+        if u64::from(self.position) >= total {
+            return None;
+        }
+        let index = self.position as usize % self.messages.len();
+        self.messages.get(index).map(String::as_str)
+    }
+}
+
+impl Job {
+    /// The user asked for it at once; it becomes their job, whatever scheduled it.
+    fn send_now(&mut self, now: i64) {
+        self.at = now;
+        self.forced = true;
+        self.attempts = 0;
+        self.reason = "user".to_owned();
+    }
+
+    /// New text (for a series: of the current step, in every cycle) and/or time.
+    fn edit(&mut self, text: Option<String>, at: Option<i64>) {
+        if let Some(text) = text {
+            if let Some(sequence) = self.sequence.as_mut() {
+                let count = sequence.messages.len().max(1);
+                if let Some(message) = sequence
+                    .messages
+                    .get_mut(sequence.position as usize % count)
+                {
+                    *message = text.clone();
+                }
+            }
+            self.text = text;
+            // The bridge refuses a reused id with different content.
+            self.request_id = format!("autopilot:{}", Uuid::new_v4());
+        }
+        if let Some(at) = at {
+            self.at = at;
+            self.attempts = 0;
+        }
+        self.reason = "user".to_owned();
+    }
+
+    /// Moves a series to its next step; false when there is none.
+    fn advance(&mut self, now: i64) -> bool {
+        let Some(sequence) = self.sequence.as_mut() else {
+            return false;
+        };
+        sequence.position = sequence.position.saturating_add(1);
+        let Some(text) = sequence.text() else {
+            return false;
+        };
+        self.text = text.to_owned();
+        self.at = now + (i64::from(sequence.pause_minutes) * 60).max(SEQUENCE_RECHECK);
+        self.attempts = 0;
+        self.forced = false;
+        self.request_id = format!("autopilot:{}", Uuid::new_v4());
+        true
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -112,6 +195,8 @@ pub(super) struct LogEntry {
 /// Hard-stop bookkeeping that does not need to survive a gateway restart.
 #[derive(Default)]
 pub(super) struct Runtime {
+    /// Wakes the job runner before its next poll.
+    wake: Arc<tokio::sync::Notify>,
     /// `target:thread` → turns there are not hard-stopped before this (a turn the user
     /// started, or a warm ping).
     exempt_until: HashMap<String, Instant>,
@@ -264,6 +349,8 @@ pub(super) fn new_job(
         created_at: now,
         attempts: 0,
         request_id: format!("autopilot:{}", Uuid::new_v4()),
+        sequence: None,
+        forced: false,
     }
 }
 
@@ -278,6 +365,44 @@ pub(super) fn valid_job_text(text: &str) -> bool {
         && !text
             .chars()
             .any(|character| character.is_control() && character != '\n' && character != '\t')
+}
+
+/// A message the user schedules: plain text, or the one command `/compact` ("compact" alone
+/// means the command too).
+pub(super) fn scheduled_text(text: &str) -> Option<String> {
+    let word = text.trim();
+    if word.eq_ignore_ascii_case(COMPACT_COMMAND) || word.eq_ignore_ascii_case("compact") {
+        return Some(COMPACT_COMMAND.to_owned());
+    }
+    valid_job_text(text).then(|| text.to_owned())
+}
+
+/// `messages`, `cycles` (default 1) and `pause_minutes` (default 0) of `autopilot.schedule`.
+pub(super) fn parse_sequence(params: &Value) -> Option<Sequence> {
+    let rows = params["messages"].as_array()?;
+    if rows.is_empty() || rows.len() > MAX_SEQUENCE_MESSAGES {
+        return None;
+    }
+    let messages = rows
+        .iter()
+        .map(|row| row.as_str().and_then(scheduled_text))
+        .collect::<Option<Vec<_>>>()?;
+    let number = |name: &str, default: u32, range: std::ops::RangeInclusive<u32>| match params
+        .get(name)
+        .filter(|value| !value.is_null())
+    {
+        None => Some(default),
+        Some(value) => value
+            .as_u64()
+            .and_then(|value| u32::try_from(value).ok())
+            .filter(|value| range.contains(value)),
+    };
+    Some(Sequence {
+        messages,
+        cycles: number("cycles", 1, 1..=MAX_SEQUENCE_CYCLES)?,
+        position: 0,
+        pause_minutes: number("pause_minutes", 0, 0..=MAX_SEQUENCE_PAUSE_MINUTES)?,
+    })
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -777,7 +902,13 @@ impl Gateway {
         self.change_persisted(|state| {
             let autopilot = &mut state.autopilot;
             if autopilot.jobs.iter().any(|job| {
-                job.target_id == target_id && job.thread_id == thread_id && job.kind == "continue"
+                job.target_id == target_id
+                    && job.thread_id == thread_id
+                    && job.kind == "continue"
+                    && job
+                        .sequence
+                        .as_ref()
+                        .is_none_or(|sequence| sequence.position > 0)
             }) {
                 return (false, false);
             }
@@ -814,6 +945,11 @@ impl Gateway {
         snapshot: &Value,
     ) {
         let (active, settings) = self.autopilot_active(target_id, thread_id).await;
+        if event == NotificationEvent::Error {
+            // A series must not run on into an error, whether or not auto-continue is on.
+            self.postpone_sequences(target_id, thread_id, snapshot, settings.hold_percent)
+                .await;
+        }
         if !active {
             return;
         }
@@ -862,6 +998,56 @@ impl Gateway {
             ))
             .await;
         }
+    }
+
+    /// After an agent error the running series of the thread waits: for the limit reset, or
+    /// ten minutes.
+    async fn postpone_sequences(
+        &self,
+        target_id: &str,
+        thread_id: &str,
+        snapshot: &Value,
+        hold_percent: u32,
+    ) {
+        let matches = |job: &Job| {
+            job.target_id == target_id
+                && job.thread_id == thread_id
+                && job
+                    .sequence
+                    .as_ref()
+                    .is_some_and(|sequence| sequence.position > 0)
+        };
+        if !self
+            .0
+            .persisted
+            .lock()
+            .await
+            .autopilot
+            .jobs
+            .iter()
+            .any(matches)
+        {
+            return;
+        }
+        let error = &snapshot["agent_error"];
+        let text = ["kind", "title", "message"]
+            .iter()
+            .filter_map(|field| error[*field].as_str())
+            .collect::<Vec<_>>()
+            .join(" ");
+        let at = if looks_like_rate_limit(&text) {
+            let windows = self.agent_windows(agent_of(snapshot)).await;
+            rate_limit_resume_at(&text, &Local::now(), &windows, hold_percent)
+        } else {
+            now_seconds() + ZED_DEFER
+        };
+        self.mutate_persisted(|state| {
+            for job in state.autopilot.jobs.iter_mut().filter(|job| matches(job)) {
+                job.at = job.at.max(at);
+            }
+            state.autopilot.jobs.sort_by_key(|job| job.at);
+        })
+        .await;
     }
 
     /// Monitor hook: a Generating thread without new events for `stall_minutes`.
@@ -1026,10 +1212,19 @@ impl Gateway {
     }
 
     pub(super) async fn autopilot_runner(&self) {
+        let wake = self
+            .0
+            .autopilot_runtime
+            .lock()
+            .map(|runtime| runtime.wake.clone())
+            .unwrap_or_default();
         let mut interval = tokio::time::interval(JOB_POLL);
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
-            interval.tick().await;
+            tokio::select! {
+                _ = interval.tick() => {}
+                _ = wake.notified() => {}
+            }
             let now = now_seconds();
             let due = self
                 .0
@@ -1075,13 +1270,7 @@ impl Gateway {
         let mut push = None;
         match outcome {
             Outcome::Sent => {
-                self.mutate_persisted(|state| {
-                    state
-                        .autopilot
-                        .jobs
-                        .retain(|item| item.job_id != job.job_id);
-                })
-                .await;
+                self.complete_step(job).await;
             }
             Outcome::Drop {
                 action,
@@ -1144,6 +1333,21 @@ impl Gateway {
             self.autopilot_push(&job.target_id, &job.thread_id, snapshot, body)
                 .await;
         }
+    }
+
+    /// A delivered job goes away; a series moves to its next step under the same `job_id`.
+    async fn complete_step(&self, job: &Job) {
+        let now = now_seconds();
+        self.mutate_persisted(|state| {
+            let jobs = &mut state.autopilot.jobs;
+            if let Some(index) = jobs.iter().position(|item| item.job_id == job.job_id)
+                && !jobs[index].advance(now)
+            {
+                jobs.remove(index);
+            }
+            jobs.sort_by_key(|item| item.at);
+        })
+        .await;
     }
 
     /// Step 1: the bridge must be up; start or restart Zed when the settings allow it.
@@ -1301,12 +1505,31 @@ impl Gateway {
                 )
                 .await;
             }
-            return defer(NOT_READY_DEFER, "deferred", "waiting_user");
+            return Outcome::Defer {
+                at: now_seconds() + NOT_READY_DEFER,
+                action: "deferred",
+                detail: "waiting_user".to_owned(),
+                counted: job.sequence.is_none(),
+                reason: None,
+            };
         }
         // A message the user scheduled goes in anyway (a busy thread queues it) and is not
         // subject to the budget hold or the daily limit: those restrain automatic actions.
         let by_user = job.reason == "user";
-        if !by_user && (snapshot["status"] != "Idle" || !snapshot["current_turn_id"].is_null()) {
+        // A series goes step by step: it waits for Idle and for the budget like automatic
+        // jobs, but waiting never uses up its attempts.
+        let in_series = job.sequence.is_some();
+        let queues = by_user && (!in_series || job.forced);
+        if !queues && (snapshot["status"] != "Idle" || !snapshot["current_turn_id"].is_null()) {
+            if in_series {
+                return Outcome::Defer {
+                    at: now_seconds() + SEQUENCE_RECHECK,
+                    action: "deferred",
+                    detail: "busy".to_owned(),
+                    counted: false,
+                    reason: None,
+                };
+            }
             return defer(NOT_READY_DEFER, "deferred", "busy");
         }
 
@@ -1323,7 +1546,7 @@ impl Gateway {
             if holding_until(&windows, now, settings.hold_percent).is_none() {
                 return drop_job("skipped", "no_hold", None);
             }
-        } else if !by_user
+        } else if !queues
             && let Some(reset) = hold_until(
                 &windows,
                 now,
@@ -1359,7 +1582,8 @@ impl Gateway {
                 action: "deferred",
                 detail: format!("until {}", local_clock(reset)),
                 counted: false,
-                reason: Some("budget_hold"),
+                // A series stays the user's job, so switching auto-continue off keeps it.
+                reason: (!in_series).then_some("budget_hold"),
             };
         }
 
@@ -1401,7 +1625,26 @@ impl Gateway {
             )
             .await;
         let delivered = match sent {
-            Ok(_) => true,
+            Ok(result) => {
+                if job.forced && result["outcome"] == "queued" {
+                    let pushed = self
+                        .native_call(
+                            &target.id,
+                            "thread.queue.send_now",
+                            json!({"instance_id": instance, "epoch": epoch,
+                                "thread_id": job.thread_id,
+                                "queue_entry_id": result["queue_entry_id"]}),
+                            None,
+                        )
+                        .await;
+                    if let Err(code) = pushed {
+                        // It stays in the Zed queue, which is still a delivery.
+                        self.job_log(job, "skipped", &format!("send_now {code}"))
+                            .await;
+                    }
+                }
+                true
+            }
             Err(code) if code == "TRANSPORT" => self
                 .native_call(
                     &target.id,
@@ -1419,6 +1662,13 @@ impl Gateway {
                 ) =>
             {
                 return defer(NOT_READY_DEFER, "deferred", code);
+            }
+            Err(code)
+                if code == "UNSUPPORTED_CAPABILITY" && in_series && job.text == COMPACT_COMMAND =>
+            {
+                // The agent has nothing to compact with: skip the step, keep the series.
+                self.job_log(job, "skipped", "compact_unsupported").await;
+                return Outcome::Sent;
             }
             Err(code) => {
                 return drop_job(
@@ -1449,7 +1699,7 @@ impl Gateway {
             state
                 .autopilot
                 .flags_mut(&job.target_id, &job.thread_id, &day)
-                .actions_today += 1;
+                .actions_today += u32::from(!in_series);
         })
         .await;
         self.job_log(job, action, "").await;
@@ -1491,14 +1741,22 @@ impl Gateway {
                 if at <= now || at > now + SCHEDULE_HORIZON {
                     return bad_request();
                 }
-                let text = match params.get("text").filter(|text| !text.is_null()) {
+                let given = |name: &str| params.get(name).filter(|value| !value.is_null());
+                let text = match given("text") {
                     None => None,
-                    Some(text) => match text.as_str().filter(|text| valid_job_text(text)) {
-                        Some(text) => Some(text.to_owned()),
+                    Some(text) => match text.as_str().and_then(scheduled_text) {
+                        Some(text) => Some(text),
                         None => return bad_request(),
                     },
                 };
-                self.schedule_user_job(&target_id, thread_id, at, text)
+                let sequence = match given("messages") {
+                    None => None,
+                    Some(_) => match parse_sequence(params) {
+                        Some(sequence) if text.is_none() => Some(sequence),
+                        _ => return bad_request(),
+                    },
+                };
+                self.schedule_user_job(&target_id, thread_id, at, text, sequence)
                     .await
             }
             "autopilot.cancel" => {
@@ -1526,6 +1784,68 @@ impl Gateway {
                     StatusCode::OK,
                     Ok(json!({"cancelled": cancelled.is_some()})),
                 )
+            }
+            "autopilot.run_now" | "autopilot.update" => {
+                let Some(job_id) = params["job_id"]
+                    .as_str()
+                    .and_then(|id| Uuid::parse_str(id).ok())
+                else {
+                    return bad_request();
+                };
+                let given = |name: &str| params.get(name).filter(|value| !value.is_null());
+                let now = now_seconds();
+                let run_now = method == "autopilot.run_now";
+                let text = match given("text") {
+                    None => None,
+                    Some(text) => match text.as_str().and_then(scheduled_text) {
+                        Some(text) => Some(text),
+                        None => return bad_request(),
+                    },
+                };
+                let at = match given("at") {
+                    None => None,
+                    Some(at) => match at.as_i64() {
+                        Some(at) if at > now && at <= now + SCHEDULE_HORIZON => Some(at),
+                        _ => return bad_request(),
+                    },
+                };
+                if !run_now && text.is_none() && at.is_none() {
+                    return bad_request();
+                }
+                let job = self
+                    .change_persisted(|state| {
+                        let jobs = &mut state.autopilot.jobs;
+                        let job = jobs.iter_mut().find(|job| job.job_id == job_id).map(|job| {
+                            if run_now {
+                                job.send_now(now);
+                            } else {
+                                job.edit(text, at);
+                            }
+                            job.clone()
+                        });
+                        jobs.sort_by_key(|job| job.at);
+                        (job.is_some(), job)
+                    })
+                    .await;
+                let Some(job) = job else {
+                    return (StatusCode::NOT_FOUND, Err(json!({"code": "UNKNOWN_JOB"})));
+                };
+                if run_now {
+                    // `ok()` at once: the guard must not live across an await.
+                    let wake = self
+                        .0
+                        .autopilot_runtime
+                        .lock()
+                        .ok()
+                        .map(|runtime| runtime.wake.clone());
+                    if let Some(wake) = wake {
+                        wake.notify_one();
+                    }
+                } else {
+                    self.job_log(&job, "scheduled", &format!("at {}", local_clock(job.at)))
+                        .await;
+                }
+                (StatusCode::OK, Ok(json!({"job": job})))
             }
             "autopilot.thread" => {
                 let Ok(target_id) = target() else {
@@ -1655,12 +1975,18 @@ impl Gateway {
         thread_id: &str,
         at: i64,
         text: Option<String>,
+        sequence: Option<Sequence>,
     ) -> (StatusCode, Result<Value, Value>) {
         let job = self
             .change_persisted(|state| {
                 let autopilot = &mut state.autopilot;
-                let text = text.unwrap_or_else(|| autopilot.settings.continue_text.clone());
-                let job = new_job(
+                let text = sequence
+                    .as_ref()
+                    .and_then(Sequence::text)
+                    .map(str::to_owned)
+                    .or(text)
+                    .unwrap_or_else(|| autopilot.settings.continue_text.clone());
+                let mut job = new_job(
                     target_id,
                     thread_id,
                     "continue",
@@ -1669,6 +1995,7 @@ impl Gateway {
                     "user",
                     now_seconds(),
                 );
+                job.sequence = sequence;
                 let added = autopilot.add_job(job.clone());
                 (added, added.then_some(job))
             })
@@ -1744,7 +2071,10 @@ impl Gateway {
             }
             AutoCommand::At(hour, minute) => {
                 let at = next_occurrence(&Local::now(), hour, minute).ok_or("INVALID_REQUEST")?;
-                match self.schedule_user_job(target_id, thread_id, at, None).await {
+                match self
+                    .schedule_user_job(target_id, thread_id, at, None, None)
+                    .await
+                {
                     (_, Ok(_)) => Ok(format!("Продолжу в {}", local_clock(at))),
                     (_, Err(_)) => Err("RATE_LIMITED"),
                 }
@@ -1851,6 +2181,70 @@ mod tests {
             status: None,
             reset: false,
         }
+    }
+
+    #[test]
+    fn scheduled_text_allows_only_compact_among_commands() {
+        assert_eq!(scheduled_text(" Compact ").as_deref(), Some("/compact"));
+        assert_eq!(scheduled_text("/compact").as_deref(), Some("/compact"));
+        assert_eq!(scheduled_text("дальше").as_deref(), Some("дальше"));
+        assert!(scheduled_text("/remote-control").is_none());
+        assert!(scheduled_text("  ").is_none());
+    }
+
+    #[test]
+    fn sequences_are_validated() {
+        let parsed = parse_sequence(&json!({"messages": ["Compact", "дальше"], "cycles": 10}))
+            .expect("valid");
+        assert_eq!(parsed.messages, ["/compact", "дальше"]);
+        assert_eq!((parsed.cycles, parsed.pause_minutes), (10, 0));
+        for bad in [
+            json!({"messages": []}),
+            json!({"messages": ["a", ""]}),
+            json!({"messages": vec!["a"; 11]}),
+            json!({"messages": ["a"], "cycles": 0}),
+            json!({"messages": ["a"], "cycles": 51}),
+            json!({"messages": ["a"], "pause_minutes": 1441}),
+        ] {
+            assert!(parse_sequence(&bad).is_none(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_series_repeats_its_messages_and_ends() {
+        let mut job = new_job("d", "t", "continue", 0, "/compact", "user", 0);
+        job.sequence = parse_sequence(
+            &json!({"messages": ["/compact", "дальше"], "cycles": 2, "pause_minutes": 5}),
+        );
+        let mut sent = vec![job.text.clone()];
+        let mut request_ids = vec![job.request_id.clone()];
+        job.attempts = 3;
+        while job.advance(1000) {
+            assert_eq!((job.at, job.attempts), (1300, 0));
+            assert!(!request_ids.contains(&job.request_id));
+            sent.push(job.text.clone());
+            request_ids.push(job.request_id.clone());
+        }
+        assert_eq!(sent, ["/compact", "дальше", "/compact", "дальше"]);
+        assert!(!new_job("d", "t", "continue", 0, "a", "user", 0).advance(0));
+    }
+
+    #[test]
+    fn send_now_and_edit_change_the_waiting_job() {
+        let mut job = new_job("d", "t", "continue", 500, "a", "rate_limit", 0);
+        job.sequence = parse_sequence(&json!({"messages": ["a", "b"], "cycles": 2}));
+        let first_id = job.request_id.clone();
+        job.edit(Some("c".to_owned()), Some(900));
+        assert_eq!(
+            (job.at, job.text.as_str(), job.reason.as_str()),
+            (900, "c", "user")
+        );
+        assert_ne!(job.request_id, first_id);
+        job.send_now(100);
+        assert!(job.forced && job.at == 100);
+        assert!(job.advance(100) && !job.forced);
+        assert!(job.advance(200));
+        assert_eq!(job.text, "c");
     }
 
     #[test]

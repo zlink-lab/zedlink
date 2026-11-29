@@ -2566,6 +2566,8 @@ fn allowed_rpc_method(method: &str) -> bool {
             | "elicitation.respond"
             | "thread.queue"
             | "thread.queue.clear"
+            | "thread.queue.send_now"
+            | "thread.queue.delete"
             | "thread.edit_review"
             | "thread.edit_review.respond"
             | "terminal.list"
@@ -2618,6 +2620,8 @@ fn allowed_rpc_method(method: &str) -> bool {
             | "autopilot.status"
             | "autopilot.schedule"
             | "autopilot.cancel"
+            | "autopilot.run_now"
+            | "autopilot.update"
             | "autopilot.thread"
             | "autopilot.settings"
             | "autopilot.history"
@@ -3520,6 +3524,8 @@ mod tests {
             "autopilot.status",
             "autopilot.schedule",
             "autopilot.cancel",
+            "autopilot.run_now",
+            "autopilot.update",
             "autopilot.thread",
             "autopilot.settings",
             "autopilot.history",
