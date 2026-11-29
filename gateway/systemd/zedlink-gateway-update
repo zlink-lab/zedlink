@@ -131,7 +131,19 @@ def main():
     parser.add_argument("--check", action="store_true", help="only report what would be installed")
     parser.add_argument("--tag", help="install this gateway-v<n> instead of the newest")
     parser.add_argument("--no-restart", action="store_true", help="switch `current` but do not restart the unit")
+    parser.add_argument("--json", action="store_true",
+                        help="with --check: print the newest release as one JSON line")
     options = parser.parse_args()
+    if options.check and options.json:
+        # Read only, so it needs no lock and answers while an update is running.
+        newest = releases()
+        if not newest:
+            log("no gateway release found")
+            return 1
+        tag = newest[0]["tag_name"]
+        print(json.dumps({"latest": tag, "installed": current_tag(),
+                          "failed": (ROOT / f"failed-{tag}").exists()}))
+        return 0
     ROOT.mkdir(parents=True, exist_ok=True)
     with open(ROOT / ".lock", "w") as lock:
         try:

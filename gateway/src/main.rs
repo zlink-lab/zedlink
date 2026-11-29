@@ -46,6 +46,7 @@ mod autopilot;
 mod codex_status;
 mod db;
 mod limits;
+mod self_update;
 mod unread;
 mod zed_control;
 mod zed_update;
@@ -2596,6 +2597,7 @@ fn allowed_rpc_method(method: &str) -> bool {
             | "zed.start"
             | "zed.restart"
             | "zed.update"
+            | "gateway.update"
             | "project.directory"
             | "project.file"
             | "project.search"
@@ -2637,6 +2639,7 @@ fn gateway_local_method(method: &str) -> bool {
         || method.starts_with("summary.")
         || method.starts_with("autopilot.")
         || method.starts_with("stats.")
+        || method == "gateway.update"
 }
 
 /// Bounds for the workspace/host methods. The native side validates again; the
@@ -2750,6 +2753,7 @@ async fn rpc(State(state): State<Gateway>, headers: HeaderMap, body: Bytes) -> i
             Some("summary") => state.summary_rpc(&method, device_id, target, params).await,
             Some("autopilot") => state.autopilot_rpc(&method, target, params).await,
             Some("stats") => state.stats_rpc(&method, target, params).await,
+            Some("gateway") => state.self_update_rpc(params).await,
             _ => (StatusCode::OK, Ok(state.limits_list().await)),
         };
         let body = match body {
