@@ -17,6 +17,7 @@ struct AutopilotSummarySection: View {
     @EnvironmentObject private var session: SessionManager
     @EnvironmentObject private var summary: SummaryStore
     @State private var issue = ""
+    @AppStorage("zedlink.summary.autopilotExpanded") private var expanded = false
 
     private struct JobRow: Identifiable {
         let gatewayID: String
@@ -52,32 +53,66 @@ struct AutopilotSummarySection: View {
     var body: some View {
         if !extras.autopilot.isEmpty {
             Section {
-                if jobs.isEmpty {
-                    Text(emptyText)
-                        .font(.footnote).foregroundStyle(ZLTheme.muted)
-                        .listRowBackground(ZLTheme.background)
-                }
-                ForEach(jobs) { row in
-                    jobRow(row)
-                        .listRowBackground(ZLTheme.background)
-                        .swipeActions(edge: .trailing) {
-                            Button("Отменить", role: .destructive) { cancel(row) }
-                        }
-                }
+                if expanded { expandedRows } else { collapsedRow }
                 if !issue.isEmpty {
                     Text(issue).font(.caption).foregroundStyle(ZLTheme.danger).listRowBackground(ZLTheme.background)
                 }
-                ForEach(log) { row in
-                    logRow(row).listRowBackground(ZLTheme.background)
-                }
-                NavigationLink(value: SummaryRoute.autopilotHistory) {
-                    Label("История автопилота", systemImage: "list.bullet.rectangle.portrait")
+                NavigationLink(value: SummaryRoute.autopilotSettings) {
+                    Label("Настройки автопилота", systemImage: "slider.horizontal.3")
                         .font(.footnote)
                 }
                 .listRowBackground(ZLTheme.background)
-                .accessibilityIdentifier("summary-autopilot-history")
-            } header: { SectionLabel("Автопилот · \(jobs.count)") }
+                .accessibilityIdentifier("summary-autopilot-settings")
+            } header: {
+                CollapsibleHeader(title: "Автопилот · \(jobs.count)", expanded: $expanded)
+                    .accessibilityIdentifier("summary-autopilot")
+            }
         }
+    }
+
+    /// What the autopilot is doing, in one row: the next job, else the last action.
+    private var collapsedRow: some View {
+        Button { withAnimation { expanded = true } } label: {
+            Group {
+                if let next = jobs.first {
+                    jobRow(next)
+                } else if let last = log.first {
+                    logRow(last)
+                } else {
+                    Text(disabledEverywhere ? "Автопилот выключен." : "Заданий нет.")
+                        .font(.footnote).foregroundStyle(ZLTheme.muted)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .listRowBackground(ZLTheme.background)
+        .accessibilityHint("Разворачивает задания и историю автопилота")
+    }
+
+    @ViewBuilder private var expandedRows: some View {
+        if jobs.isEmpty {
+            Text(emptyText)
+                .font(.footnote).foregroundStyle(ZLTheme.muted)
+                .listRowBackground(ZLTheme.background)
+        }
+        ForEach(jobs) { row in
+            jobRow(row)
+                .listRowBackground(ZLTheme.background)
+                .swipeActions(edge: .trailing) {
+                    Button("Отменить", role: .destructive) { cancel(row) }
+                }
+        }
+        ForEach(log) { row in
+            logRow(row).listRowBackground(ZLTheme.background)
+        }
+        NavigationLink(value: SummaryRoute.autopilotHistory) {
+            Label("История автопилота", systemImage: "list.bullet.rectangle.portrait")
+                .font(.footnote)
+        }
+        .listRowBackground(ZLTheme.background)
+        .accessibilityIdentifier("summary-autopilot-history")
     }
 
     private var emptyText: String {

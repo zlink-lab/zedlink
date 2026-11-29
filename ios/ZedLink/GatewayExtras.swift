@@ -679,6 +679,11 @@ struct LimitSample: Identifiable, Equatable {
     /// `SummaryEntry.id`-style key → latest autopilot actions of that thread (newest first).
     @Published private(set) var threadNotes: [String: [AutopilotLogEntry]] = [:]
 
+    /// Machines of every gateway, the gateway computer first (`metrics.hosts`).
+    @Published private(set) var machines: [Machine] = []
+    /// Notifications of every gateway, newest first (`notifications.list`).
+    @Published private(set) var feed: [FeedItem] = []
+
     private var unsupportedUntil: [String: Date] = [:]
     private var markTasks: [String: Task<Void, Never>] = [:]
     private var lastMarked: [String: Date] = [:]
@@ -751,6 +756,8 @@ struct LimitSample: Identifiable, Equatable {
             await loadUnread(profile, client: client)
             await loadLimits(profile, client: client)
             await loadAutopilot(profile, client: client)
+            await loadMachines(profile, client: client)
+            await loadFeed(profile, client: client)
         }
         await applyBadge()
     }
@@ -792,6 +799,8 @@ struct LimitSample: Identifiable, Equatable {
         unreadTotals = unreadTotals.filter { kept.contains($0.key) }
         limits.removeAll { !kept.contains($0.id) }
         autopilot = autopilot.filter { kept.contains($0.key) }
+        machines.removeAll { !kept.contains($0.gatewayID.lowercased()) }
+        feed.removeAll { !kept.contains($0.gatewayID.lowercased()) }
     }
 
     private func loadUnread(_ profile: ConnectionProfile, client: GatewayClient) async {
@@ -857,6 +866,70 @@ struct LimitSample: Identifiable, Equatable {
         }
     }
 
+    // MARK: Machines and notifications
+
+    func refreshMachines(_ profile: ConnectionProfile) async {
+        guard let client = try? await makeClient(profile) else { return }
+        await loadMachines(profile, client: client)
+    }
+
+    func machineHistory(profile: ConnectionProfile, hostID: String, hours: Int) async throws -> MachineHistory {
+        MachineHistory(try await makeClient(profile).rpc("metrics.history",
+                                                         params: ["host_id": hostID, "hours": min(720, max(1, hours))]))
+    }
+
+    func refreshFeed(profiles: [ConnectionProfile], preferring current: ConnectionProfile? = nil) async {
+        for profile in Self.gateways(profiles, preferring: current) {
+            guard let client = try? await makeClient(profile) else { continue }
+            await loadFeed(profile, client: client)
+        }
+    }
+
+    private func loadMachines(_ profile: ConnectionProfile, client: GatewayClient) async {
+        let gateway: String = profile.gatewayID.lowercased()
+        guard !isUnsupported(gateway, "metrics") else { return }
+        do {
+            let result = try await client.rpc("metrics.hosts")
+            markSupported(gateway, "metrics")
+            let loaded: [Machine] = (result["hosts"] as? [[String: Any]] ?? []).compactMap {
+                Machine($0, gatewayID: profile.gatewayID, connectionName: profile.name)
+            }
+            var next = machines.filter { $0.gatewayID.lowercased() != gateway }
+            next.append(contentsOf: loaded)
+            // A stable order: by connection, the gateway computer before its SSH hosts.
+            machines = next.sorted { (left: Machine, right: Machine) -> Bool in
+                if left.connectionName != right.connectionName { return left.connectionName < right.connectionName }
+                if left.isLocal != right.isLocal { return left.isLocal }
+                return left.label < right.label
+            }
+        } catch {
+            if GatewayFailure.isUnsupported(error) {
+                markUnsupported(gateway, "metrics")
+                machines.removeAll { $0.gatewayID.lowercased() == gateway }
+            }
+            // Unreachable: the last values stay and are shown as old.
+        }
+    }
+
+    private func loadFeed(_ profile: ConnectionProfile, client: GatewayClient) async {
+        let gateway: String = profile.gatewayID.lowercased()
+        guard !isUnsupported(gateway, "feed") else { return }
+        do {
+            let result = try await client.rpc("notifications.list", params: ["limit": 100])
+            markSupported(gateway, "feed")
+            var next = feed.filter { $0.gatewayID.lowercased() != gateway }
+            next.append(contentsOf: (result["items"] as? [[String: Any]] ?? []).compactMap {
+                FeedItem($0, gatewayID: profile.gatewayID)
+            })
+            feed = next.sorted { ($0.at, $0.number) > ($1.at, $1.number) }
+        } catch {
+            if GatewayFailure.isUnsupported(error) {
+                markUnsupported(gateway, "feed")
+                feed.removeAll { $0.gatewayID.lowercased() == gateway }
+            }
+        }
+    }
+
     // MARK: Read marks
 
     /// `summary.mark_read` for a thread on screen: at once, then at most every three seconds
@@ -913,6 +986,8 @@ struct LimitSample: Identifiable, Equatable {
     /// `gateway.update`: `check` also makes the computer look for a new Zed; `install` restarts
     /// the gateway into the newest release.
     func gatewayUpdate(profile: ConnectionProfile, action: String) async throws -> [String: Any] {
+        let serverActivity = ServerActivity.shared.begin("Проверяю обновления…")
+        defer { serverActivity.end() }
         try await makeClient(profile).rpc("gateway.update", params: ["action": action])
     }
 
@@ -920,6 +995,8 @@ struct LimitSample: Identifiable, Equatable {
 
     @discardableResult
     func schedule(profile: ConnectionProfile, targetID: String, threadID: String, at: Date, text: String?) async throws -> AutopilotJob? {
+        let serverActivity = ServerActivity.shared.begin("Планирую…")
+        defer { serverActivity.end() }
         var params: [String: Any] = ["target_id": targetID, "thread_id": threadID, "at": Int(at.timeIntervalSince1970.rounded())]
         if let text = text?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty { params["text"] = text }
         let result = try await makeClient(profile).rpc("autopilot.schedule", params: params)
@@ -930,6 +1007,8 @@ struct LimitSample: Identifiable, Equatable {
     /// A series: the first step at `at`, each next one after the thread is free again.
     func scheduleSequence(profile: ConnectionProfile, targetID: String, threadID: String, at: Date,
                           sequence: AutopilotSequence) async throws {
+        let serverActivity = ServerActivity.shared.begin("Планирую серию…")
+        defer { serverActivity.end() }
         let params: [String: Any] = ["target_id": targetID, "thread_id": threadID,
                                      "at": Int(at.timeIntervalSince1970.rounded()),
                                      "messages": sequence.messages, "cycles": sequence.cycles,
@@ -958,12 +1037,16 @@ struct LimitSample: Identifiable, Equatable {
 
     /// The gateway sends the job at once; a running turn is interrupted, as with Zed's Send Now.
     func runNow(profile: ConnectionProfile, jobID: String) async throws {
+        let serverActivity = ServerActivity.shared.begin("Отправляю сейчас…")
+        defer { serverActivity.end() }
         _ = try await makeClient(profile).rpc("autopilot.run_now", params: ["job_id": jobID])
         await refreshAutopilot(profile)
     }
 
     /// nil `text` keeps the current one. For a series it replaces the next step's message.
     func update(profile: ConnectionProfile, jobID: String, at: Date, text: String?) async throws {
+        let serverActivity = ServerActivity.shared.begin("Сохраняю задание…")
+        defer { serverActivity.end() }
         var params: [String: Any] = ["job_id": jobID, "at": Int(at.timeIntervalSince1970.rounded())]
         if let text, !text.isEmpty { params["text"] = text }
         _ = try await makeClient(profile).rpc("autopilot.update", params: params)
@@ -971,6 +1054,8 @@ struct LimitSample: Identifiable, Equatable {
     }
 
     func cancel(profile: ConnectionProfile, jobID: String) async throws {
+        let serverActivity = ServerActivity.shared.begin("Отменяю задание…")
+        defer { serverActivity.end() }
         let gateway: String = profile.gatewayID.lowercased()
         // The row leaves at once; a failure brings it back with the refresh below.
         autopilot[gateway]?.jobs.removeAll { $0.jobID == jobID }
@@ -979,12 +1064,16 @@ struct LimitSample: Identifiable, Equatable {
     }
 
     func setAutoContinue(profile: ConnectionProfile, targetID: String, threadID: String, on: Bool) async throws {
+        let serverActivity = ServerActivity.shared.begin("Переключаю автопилот…")
+        defer { serverActivity.end() }
         _ = try await makeClient(profile).rpc("autopilot.thread", params: ["target_id": targetID, "thread_id": threadID, "auto_continue": on])
         await refreshAutopilot(profile)
     }
 
     /// Sends only the fields that differ from `original` (the gateway's current values).
     func updateSettings(profile: ConnectionProfile, settings: AutopilotSettings, original: AutopilotSettings) async throws -> AutopilotSettings {
+        let serverActivity = ServerActivity.shared.begin("Сохраняю настройки…")
+        defer { serverActivity.end() }
         let changes: [String: Any] = settings.changes(from: original)
         guard !changes.isEmpty else { return original }
         let result = try await makeClient(profile).rpc("autopilot.settings", params: changes)

@@ -152,6 +152,10 @@ import Network
     @Published var notificationThreadID: String?
     /// A thread to push on the Summary tab's stack (Summary rows and push taps, §6.7).
     @Published var summaryThreadID: String?
+    /// The message a conversation opened from a notification should scroll to.
+    @Published var threadFocus: ThreadFocus?
+    /// A notification without a thread: Summary shows its text.
+    @Published var openedAlert: FeedItem?
     /// Changes when "go to workspace" narrowed the Sessions list; the app shows that list.
     @Published private(set) var workspaceRevealID: UUID?
     /// The tab the user is on; a thread created from a conversation opens on that tab's stack.
@@ -325,6 +329,8 @@ import Network
 
     func connect(_ nextProfile: ConnectionProfile, target requestedTargetID: String? = nil,
                  routeRetryAttempt: Int = 0) async {
+        let serverActivity = ServerActivity.shared.begin(routeRetryAttempt == 0 ? "Подключаюсь к gateway…" : nil)
+        defer { serverActivity.end() }
         let sameProfile = profile?.gatewayID.caseInsensitiveCompare(nextProfile.gatewayID) == .orderedSame
         let sameTarget = requestedTargetID == nil || requestedTargetID == targetID
         let previousThread = sameProfile && sameTarget ? selectedThreadID : nil
@@ -633,6 +639,8 @@ import Network
     }
 
     func testAPNs() async throws {
+        let serverActivity = ServerActivity.shared.begin("Отправляю тестовый пуш…")
+        defer { serverActivity.end() }
         guard state == .live, let client else { throw GatewayFailure.native("Reconnect to test native push.") }
         try await client.testAPNs()
     }
@@ -684,6 +692,8 @@ import Network
     /// A second caller for the same thread waits for the first instead of reopening it.
     @discardableResult
     func recoverThread(_ id: String) async -> Bool {
+        let serverActivity = ServerActivity.shared.begin("Открываю тред в Zed…")
+        defer { serverActivity.end() }
         if recoveringThreadID == id {
             for _ in 0..<120 where recoveringThreadID == id {
                 try? await Task.sleep(for: .milliseconds(500))
@@ -752,6 +762,8 @@ import Network
     }
 
     func refreshSessionControls() async {
+        let serverActivity = ServerActivity.shared.begin("Обновляю управление тредом…")
+        defer { serverActivity.end() }
         guard state == .live, let id = selectedThreadID else { return }
         let scope = operationScope
         do {
@@ -777,6 +789,8 @@ import Network
     }
 
     func refresh() async {
+        let serverActivity = ServerActivity.shared.begin(demoPreview || !foregroundActive || state != .live ? nil : "Обновляю данные…")
+        defer { serverActivity.end() }
         guard !demoPreview else { return }
         guard foregroundActive else { return }
         guard state != .connecting else { return }
@@ -906,6 +920,8 @@ import Network
     /// these and create the thread in the target's project). `contextPaths` are attached to the draft.
     func createThread(title: String, agentID: String, workspace: WorkspaceLocation? = nil,
                       contextPaths initialPaths: [String] = []) async -> String? {
+        let serverActivity = ServerActivity.shared.begin("Создаю тред…")
+        defer { serverActivity.end() }
         guard capabilities.contains("thread.create"), client != nil, instanceID != nil, epoch != nil,
               !creatingThread else { return nil }
         var location: WorkspaceLocation? = workspace
@@ -1107,6 +1123,8 @@ import Network
     }
 
     func select(_ id: String) async {
+        let serverActivity = ServerActivity.shared.begin("Загружаю переписку…")
+        defer { serverActivity.end() }
         localExposureStopped = false
         if !threads.contains(where: { $0.id == id }) {
             // Known from history or a saved copy, but not loaded in Zed: load it first.
@@ -1208,6 +1226,8 @@ import Network
     }
 
     func renameSelectedThread(to proposedTitle: String) async -> Bool {
+        let serverActivity = ServerActivity.shared.begin("Переименовываю тред…")
+        defer { serverActivity.end() }
         let title = proposedTitle.trimmingCharacters(in: .whitespacesAndNewlines)
         guard capabilities.contains("thread.rename"), !title.isEmpty,
               let client, let instanceID, let epoch, let threadID = selectedThreadID else { return false }
@@ -1227,6 +1247,8 @@ import Network
     }
 
     func unexposeSelectedThread() async -> Bool {
+        let serverActivity = ServerActivity.shared.begin("Закрываю доступ к треду…")
+        defer { serverActivity.end() }
         guard capabilities.contains("thread.unexpose"), let client, let instanceID, let epoch,
               let threadID = selectedThreadID else { return false }
         do {
@@ -1597,6 +1619,8 @@ import Network
     }
 
     func respondToElicitation(_ elicitation: NativeElicitation, action: String, content: [String: Any] = [:]) async {
+        let serverActivity = ServerActivity.shared.begin("Отправляю ответ…")
+        defer { serverActivity.end() }
         guard state == .live, capabilities.contains("elicitation.respond"), !isRespondingToElicitation(elicitation.id),
               let client, let threadID = selectedThreadID, elicitations.contains(where: { $0.id == elicitation.id }) else { return }
         let scope = operationScope
@@ -1615,6 +1639,8 @@ import Network
     }
 
     func clearQueue() async {
+        let serverActivity = ServerActivity.shared.begin("Очищаю очередь…")
+        defer { serverActivity.end() }
         guard let client, let threadID = selectedThreadID else { return }
         do {
             _ = try await client.rpc("thread.queue.clear", params: ["instance_id": instanceID ?? "", "epoch": epoch ?? "", "thread_id": threadID])
@@ -1639,6 +1665,8 @@ import Network
     }
 
     private func queueAction(_ method: String, _ entry: NativeQueueEntry, expecting: String) async -> Bool {
+        let serverActivity = ServerActivity.shared.begin("Меняю очередь…")
+        defer { serverActivity.end() }
         guard let client, let threadID = selectedThreadID, let entryID = entry.entryID else { return false }
         let scope = operationScope
         do {
@@ -1657,6 +1685,8 @@ import Network
     }
 
     func resolveEditReview(_ action: String) async {
+        let serverActivity = ServerActivity.shared.begin("Передаю решение по правкам…")
+        defer { serverActivity.end() }
         guard let client, let threadID = selectedThreadID else { return }
         do {
             _ = try await client.rpc("thread.edit_review.respond", params: ["instance_id": instanceID ?? "", "epoch": epoch ?? "", "thread_id": threadID, "action": action, "expected_last_sequence": snapshot?.lastSequence ?? 0])
@@ -1665,6 +1695,8 @@ import Network
     }
 
     func rewind(to point: NativeRewindPoint) async {
+        let serverActivity = ServerActivity.shared.begin("Откатываю тред…")
+        defer { serverActivity.end() }
         guard let client, let threadID = selectedThreadID else { return }
         do {
             _ = try await client.rpc("thread.rewind", params: [
@@ -1681,6 +1713,8 @@ import Network
     @Published private(set) var loadingChildHistory = false
 
     func loadEarlierSubagent(_ childID: String) async {
+        let serverActivity = ServerActivity.shared.begin("Загружаю историю агента…")
+        defer { serverActivity.end() }
         guard !loadingChildHistory, let client, let threadID = selectedThreadID,
               let child = snapshot?.subagents.first(where: { $0.id == childID }), child.entryStartIndex > 0 else { return }
         let scope = operationScope
@@ -1697,6 +1731,8 @@ import Network
     }
 
     func cancelSubagent(_ subagent: NativeSubagent) async {
+        let serverActivity = ServerActivity.shared.begin("Останавливаю агента…")
+        defer { serverActivity.end() }
         guard let client, let threadID = selectedThreadID, let turnID = subagent.currentTurnID else { return }
         do {
             _ = try await client.rpc("subagent.cancel", params: [
@@ -1719,6 +1755,8 @@ import Network
 
     func updateAgentSettings(model: NativeModelOption? = nil, profileID: String? = nil, thinking: Bool? = nil,
                              modeID: String? = nil, configOption: (id: String, value: String)? = nil) async {
+        let serverActivity = ServerActivity.shared.begin("Меняю настройки агента…")
+        defer { serverActivity.end() }
         guard state == .live, snapshot?.status == "Idle", !updatingModel, capabilities.contains("thread.settings.update"), let client, let threadID = selectedThreadID, snapshot?.threadID == threadID,
               let settings = threadSettings else { return }
         if let model, !settings.models.contains(where: { $0.id == model.id }) { return }
@@ -1748,6 +1786,8 @@ import Network
     }
 
     func loadProjectContext(page: WorkspacePage? = nil) async {
+        let serverActivity = ServerActivity.shared.begin("Загружаю проект…")
+        defer { serverActivity.end() }
         guard let client, let threadID = selectedThreadID else { return }
         let request = UUID(); workspaceRequest = request; workspaceLoading = true
         defer { if workspaceRequest == request { workspaceLoading = false } }
@@ -1842,6 +1882,8 @@ import Network
     }
 
     func runConfiguredTask(_ task: NativeConfiguredTask) async {
+        let serverActivity = ServerActivity.shared.begin("Запускаю задачу…")
+        defer { serverActivity.end() }
         guard state == .live, let client, capabilities.contains("task.run") else { return }
         let scope = operationScope
         do {
@@ -1855,6 +1897,8 @@ import Network
     }
 
     func controlDebugger(_ session: NativeDebuggerSession, action: String, thread: NativeDebuggerThread? = nil) async {
+        let serverActivity = ServerActivity.shared.begin("Отправляю команду отладчику…")
+        defer { serverActivity.end() }
         guard state == .live, let client, capabilities.contains("debugger.control") else { return }
         var params: [String: Any] = [
             "instance_id": instanceID ?? "", "epoch": epoch ?? "", "session_id": session.id, "action": action,
@@ -1870,6 +1914,8 @@ import Network
     }
 
     func launchDebugger(_ scenario: NativeDebugScenario) async {
+        let serverActivity = ServerActivity.shared.begin("Запускаю отладчик…")
+        defer { serverActivity.end() }
         guard state == .live, let client, capabilities.contains("debugger.launch") else { return }
         let scope = operationScope
         do {
@@ -1897,6 +1943,8 @@ import Network
     }
 
     func transferClipboard(_ text: String? = nil) async -> String? {
+        let serverActivity = ServerActivity.shared.begin("Обмениваюсь буфером…")
+        defer { serverActivity.end() }
         let method = text == nil ? "clipboard.read" : "clipboard.write"
         guard let client, capabilities.contains(method), let selectedThreadID else {
             issue = "Enable Remote Clipboard in desktop ZedLink settings."; return nil
@@ -1925,6 +1973,8 @@ import Network
     }
 
     func createTerminal() async {
+        let serverActivity = ServerActivity.shared.begin("Создаю терминал…")
+        defer { serverActivity.end() }
         guard state == .live, !creatingTerminal, capabilities.contains("terminal.create"),
               let client, let threadID = selectedThreadID else { return }
         let scope = terminalScope(threadID: threadID)
@@ -1960,6 +2010,8 @@ import Network
     }
 
     func loadTerminal(_ terminal: NativeTerminal, refresh: Bool = false) async {
+        let serverActivity = ServerActivity.shared.begin(refresh ? nil : "Загружаю терминал…")
+        defer { serverActivity.end() }
         if refresh && requestedTerminalID != terminal.id { return }
         if !refresh { requestedTerminalID = terminal.id }
         guard let client, capabilities.contains("terminal.snapshot") else { return }
@@ -2027,6 +2079,8 @@ import Network
     }
 
     func stopTerminalTask() async {
+        let serverActivity = ServerActivity.shared.begin("Останавливаю задачу…")
+        defer { serverActivity.end() }
         guard let client, let terminal = terminalSnapshot?.terminal,
               capabilities.contains("task.stop") else { return }
         let scope = operationScope
@@ -2076,6 +2130,8 @@ import Network
     func clearWorkspaceIssue() { workspaceIssue = "" }
 
     func loadWorkspaces() async {
+        let serverActivity = ServerActivity.shared.begin(workspaceLoaded ? nil : "Загружаю проекты…")
+        defer { serverActivity.end() }
         guard capabilities.contains("workspace.list"), let client else { return }
         let scope = workspaceScope
         do {
@@ -2094,6 +2150,8 @@ import Network
     /// Asks Zed to open a project the way its sidebar does (connecting over SSH itself), then polls
     /// `workspace.list` until the project reports `open`.
     func openWorkspace(host: WorkspaceHost, paths: [String], name: String) async -> Bool {
+        let serverActivity = ServerActivity.shared.begin("Открываю проект в Zed…")
+        defer { serverActivity.end() }
         guard capabilities.contains("workspace.open"), let client, workspaceProgress == nil, !paths.isEmpty else { return false }
         let scope = workspaceScope
         workspaceIssue = ""
@@ -2124,6 +2182,8 @@ import Network
 
     /// Loads an old thread in Zed if needed and returns its id once `thread.list` exposes it.
     func openHistoryThread(_ thread: WorkspaceHistoryThread) async -> String? {
+        let serverActivity = ServerActivity.shared.begin("Открываю тред из истории…")
+        defer { serverActivity.end() }
         if thread.loaded && threads.contains(where: { $0.id == thread.id }) { return thread.id }
         guard capabilities.contains("thread.open"), let client, workspaceProgress == nil else { return nil }
         let scope = workspaceScope
@@ -2150,6 +2210,8 @@ import Network
 
     /// One `host.directory` request. The caller repeats it (about every 700 ms) until `.ready`.
     func hostDirectory(hostID: String, path: String) async throws -> HostDirectoryState {
+        let serverActivity = ServerActivity.shared.begin("Читаю папку на хосте…")
+        defer { serverActivity.end() }
         guard capabilities.contains("host.directory"), let client else { throw GatewayFailure.native("UNSUPPORTED_CAPABILITY") }
         let result = try await client.rpc("host.directory", params: workspaceParams(["host_id": hostID, "path": path]))
         let phase: String = result["state"] as? String ?? ""
@@ -2175,6 +2237,8 @@ import Network
 
     /// Saves an SSH server in Zed from an `ssh user@host -p 2222` command and returns its host id.
     func addHost(command: String) async throws -> String {
+        let serverActivity = ServerActivity.shared.begin("Добавляю сервер…")
+        defer { serverActivity.end() }
         guard capabilities.contains("host.add"), let client else { throw GatewayFailure.native("UNSUPPORTED_CAPABILITY") }
         let result = try await client.rpc("host.add", params: workspaceParams(["command": command]))
         guard let hostID = result["host_id"] as? String, !hostID.isEmpty else { throw GatewayFailure.invalidResponse }
@@ -2200,6 +2264,8 @@ import Network
     }
 
     func loadDirectory(_ path: String) async {
+        let serverActivity = ServerActivity.shared.begin("Читаю папку…")
+        defer { serverActivity.end() }
         projectFolderEntries = nil; projectFolderTruncated = false
         guard capabilities.contains("project.directory"), let client, let thread = selectedThreadID else { return }
         let request = UUID(); directoryRequest = request
@@ -2223,6 +2289,8 @@ import Network
     }
 
     func previewFile(_ path: String) async {
+        let serverActivity = ServerActivity.shared.begin("Открываю файл…")
+        defer { serverActivity.end() }
         guard let client, let threadID = selectedThreadID else { return }
         let request = UUID(); previewRequest = request
         let scope = (profile?.id, targetID, instanceID, epoch, threadID)
@@ -2249,6 +2317,8 @@ import Network
     }
 
     func loadDiff() async {
+        let serverActivity = ServerActivity.shared.begin("Загружаю изменения…")
+        defer { serverActivity.end() }
         guard state == .live, capabilities.contains("changes.diff"), let client, let threadID = selectedThreadID, let revision = changesRevision else { return }
         let scope = operationScope; let request = UUID(); diffRequest = request
         diffLoading = true; diffContent = ""; diffTruncated = false
@@ -2273,6 +2343,8 @@ import Network
     }
 
     func searchProject(_ query: String) async throws -> (matches: [ProjectSearchMatch], truncated: Bool) {
+        let serverActivity = ServerActivity.shared.begin("Ищу по проекту…")
+        defer { serverActivity.end() }
         guard state == .live, capabilities.contains("project.search"), let client, let thread = selectedThreadID else { throw GatewayFailure.native("Project search is unavailable.") }
         let scope = operationScope; let request = UUID(); searchRequest = request
         for _ in 0..<40 {
@@ -2292,6 +2364,8 @@ import Network
     }
 
     func mutateChange(_ change: NativeChange) async {
+        let serverActivity = ServerActivity.shared.begin("Применяю изменение…")
+        defer { serverActivity.end() }
         guard state == .live, let client, let threadID = selectedThreadID, let revision = changesRevision else { return }
         let method = change.staging == "staged" ? "changes.unstage" : "changes.stage"
         let requestID = UUID().uuidString
@@ -2305,6 +2379,8 @@ import Network
     }
 
     func loadEarlierHistory() async {
+        let serverActivity = ServerActivity.shared.begin("Загружаю ранние сообщения…")
+        defer { serverActivity.end() }
         guard capabilities.contains("thread.history"), let client, let old = snapshot,
               old.threadID == selectedThreadID, old.entryStartIndex > 0 else { return }
         let scope = operationScope
@@ -2483,6 +2559,8 @@ import Network
     }
 
     func cancelCurrentTurn() async {
+        let serverActivity = ServerActivity.shared.begin("Останавливаю ход…")
+        defer { serverActivity.end() }
         guard canCancel, let client, let instanceID, let epoch,
               let threadID = selectedThreadID, let turnID = snapshot?.currentTurnID else { return }
         do {
@@ -2506,18 +2584,25 @@ import Network
             guard state == .connecting else { break }
             do { try await Task.sleep(nanoseconds: 250_000_000) } catch { return }
         }
+        // Alerts that belong to no thread open as text in Summary; "restart" still restarts.
+        if data["thread"]?.isEmpty != false, action != "restart_zed", let alert = FeedItem(alert: data) {
+            openedAlert = alert
+            return
+        }
         if data["type"] == "zed_hung", let gateway = data["gateway"] {
             await handleZedNotification(gatewayID: gateway, targetID: data["target"],
                                         restart: action == "restart_zed", profiles: profiles)
             return
         }
         guard state != .connecting else { issue = "Connection is still restoring. Open the session to review current requests."; return }
-        if data["type"] == "push_test" { return }
+        if ["push_test", "zed_update"].contains(data["type"] ?? "") { return }
         if data["type"] == "push" || data["type"] == "autopilot", let gateway = data["gateway"], let thread = data["thread"] {
             // Gateway pushes name the connection, workspace and thread; open it wherever it lives.
             _ = await openThread(gatewayID: gateway, targetID: data["target"], threadID: thread,
                                  hostID: data["host_id"], projectID: data["project_id"], profiles: profiles,
-                                 destination: .summary)
+                                 destination: .summary,
+                                 focus: ThreadFocus(threadID: thread, entryIndex: data["entry_index"].flatMap { Int($0) },
+                                                    event: data["event"]))
             return
         }
         if state != .live { await refresh() }
@@ -2554,7 +2639,9 @@ import Network
     /// Used by push taps and the Summary tab.
     func openThread(gatewayID: String, targetID requestedTarget: String?, threadID: String,
                     hostID: String?, projectID: String?, profiles: [ConnectionProfile],
-                    destination: ThreadDestination = .sessions) async -> Bool {
+                    destination: ThreadDestination = .sessions, focus: ThreadFocus? = nil) async -> Bool {
+        let serverActivity = ServerActivity.shared.begin("Открываю тред…")
+        defer { serverActivity.end() }
         let target: String? = requestedTarget.flatMap { $0.isEmpty ? nil : $0 }
         let sameGateway: Bool = profile?.gatewayID.caseInsensitiveCompare(gatewayID) == .orderedSame
         if !sameGateway || (target != nil && target != targetID) || state != .live {
@@ -2590,6 +2677,7 @@ import Network
             guard await recoverThread(threadID) else { notificationNeedsWorkspace = true; return false }
         }
         if notificationNeedsWorkspace { clearIssue() }
+        threadFocus = focus
         switch destination {
         case .sessions: notificationThreadID = threadID
         case .summary: summaryThreadID = threadID
@@ -2600,6 +2688,8 @@ import Network
     /// Connects to the thread's gateway and target if needed, narrows the Sessions list to the
     /// thread's workspace and shows it.
     func showWorkspace(of ref: ThreadRef, profiles: [ConnectionProfile]) async {
+        let serverActivity = ServerActivity.shared.begin("Перехожу в воркспейс…")
+        defer { serverActivity.end() }
         let sameGateway: Bool = profile?.gatewayID.caseInsensitiveCompare(ref.gatewayID) == .orderedSame
         if !sameGateway || ref.targetID != targetID || state != .live {
             let candidate: ConnectionProfile? = sameGateway ? profile
@@ -2635,6 +2725,8 @@ import Network
     }
 
     func respond(to approval: NativeApproval, with decision: NativeApprovalDecision) async {
+        let serverActivity = ServerActivity.shared.begin("Передаю решение…")
+        defer { serverActivity.end() }
         guard state == .live, capabilities.contains("approval.respond"), !resolvingApprovals.contains(approval.id), let client, let instanceID, let epoch,
               let threadID = selectedThreadID, let turnID = approval.turnID,
               snapshot?.pendingApprovals.contains(where: { $0.id == approval.id }) == true else { return }
@@ -2699,6 +2791,8 @@ import Network
     }
 
     func retryPending(interrupting: Bool = false) async {
+        let serverActivity = ServerActivity.shared.begin("Отправляю сообщение…")
+        defer { serverActivity.end() }
         guard state == .live, let client, let pending, pending.text != nil, pending.threadID == selectedThreadID,
               pending.instanceID == instanceID, pending.epoch == epoch else { return }
         let scope = operationScope
@@ -2855,6 +2949,8 @@ extension SessionManager {
     /// Zed's sidebar does (`workspace.open`), then reloads the file listing.
     @discardableResult
     func openSelectedThreadProject() async -> Bool {
+        let serverActivity = ServerActivity.shared.begin("Открываю проект в Zed…")
+        defer { serverActivity.end() }
         guard let threadID = selectedThreadID, let thread = threads.first(where: { $0.id == threadID }) else { return false }
         if supportsWorkspaces && workspaceHosts.isEmpty { await loadWorkspaces() }
         guard let location = workspaceLocation(for: thread) else {
@@ -2992,6 +3088,8 @@ extension SessionManager {
     }
 
     func startZed() async {
+        let serverActivity = ServerActivity.shared.begin("Запускаю Zed…")
+        defer { serverActivity.end() }
         guard canControlZed, zed.operation == .idle else { return }
         let scope = zedScope
         updateZed { $0.issue = ""; $0.operation = .starting }
@@ -3016,6 +3114,8 @@ extension SessionManager {
     /// `zed.update {"now": true}`: the gateway installs the staged release as soon as every
     /// thread has stopped, skipping its settle time. It never interrupts a running turn.
     func updateZedNow() async {
+        let serverActivity = ServerActivity.shared.begin("Обновляю Zed…")
+        defer { serverActivity.end() }
         guard canControlZed, let client = await zedClient() else { return }
         let scope = zedScope
         do {
@@ -3035,6 +3135,8 @@ extension SessionManager {
     /// `zed.restart`. `TURNS_RUNNING` reopens the confirmation with the running-agent count;
     /// after `accepted` the app waits for a fresh bridge, then resumes the session.
     func restartZed(force: Bool) async {
+        let serverActivity = ServerActivity.shared.begin("Перезапускаю Zed…")
+        defer { serverActivity.end() }
         guard zed.operation == .idle else { return }
         let scope = zedScope
         let previousEpoch: String? = zed.status?.epoch ?? epoch

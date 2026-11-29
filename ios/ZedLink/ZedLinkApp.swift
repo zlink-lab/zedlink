@@ -65,6 +65,11 @@ import SwiftUI
                 if requested { selectedTab = 2; session.showZedControl = false }
             }
             .modifier(ZedRestartDialog(session: session))
+            .onChange(of: session.openedAlert) { _, alert in
+                guard alert != nil else { return }
+                dismissZedLinkKeyboard()
+                selectedTab = 1
+            }
             .onChange(of: session.summaryThreadID) { _, thread in
                 guard let thread else { return }
                 dismissZedLinkKeyboard()

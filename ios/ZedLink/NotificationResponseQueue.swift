@@ -28,15 +28,18 @@ import Foundation
         // Gateway pushes (`push`, any `event` including wave 3 `autopilot`) only open their thread,
         // like the local review-only alerts. Their instance/epoch may be stale after a Zed restart,
         // so only the routing fields are required. A bare `type: autopilot` is accepted the same way.
-        let gatewayPush = ["push", "push_test", "autopilot"].contains(data["type"] ?? "")
+        let gatewayPush = ["push", "autopilot"].contains(data["type"] ?? "")
+        // The device test push and the Zed update report name no thread at all.
+        let notice = ["push_test", "zed_update"].contains(data["type"] ?? "")
         // `zed_hung` names a connection and Zed target only: no instance, epoch or thread.
         let zedAlert = data["type"] == "zed_hung"
-        let reviewOnly = gatewayPush || zedAlert || ["agent_error", "turn_status", "compaction", "input_needed"].contains(data["type"] ?? "")
+        let reviewOnly = gatewayPush || notice || zedAlert || ["agent_error", "turn_status", "compaction", "input_needed"].contains(data["type"] ?? "")
         // APNs reuses the collapse id (`<target>:zed_hung`, `<thread>:<event>`) as the request id
         // for every later alert of that kind; `created` tells a new alert apart from a replay.
-        let id = (zedAlert || gatewayPush) ? rawID + "@" + (data["created"] ?? "") : rawID
+        let id = (zedAlert || gatewayPush || notice) ? rawID + "@" + (data["created"] ?? "") : rawID
         let required: [String]
         if zedAlert { required = ["gateway", "target"] }
+        else if notice { required = ["gateway"] }
         else if gatewayPush { required = ["gateway", "thread"] }
         else { required = ["gateway", "target", "instance", "epoch", "thread"] + (reviewOnly ? [] : ["turn", "approval", "child"]) }
         guard id.utf8.count <= 2048, required.allSatisfy({ data[$0] != nil }),

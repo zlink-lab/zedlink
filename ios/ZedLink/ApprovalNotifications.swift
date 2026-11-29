@@ -333,15 +333,23 @@ final class ZedLinkAPNsDelegate: NSObject, UIApplicationDelegate {
 
     nonisolated func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse,
                                            withCompletionHandler completionHandler: @escaping () -> Void) {
-        let data = response.notification.request.content.userInfo.reduce(into: [String: String]()) { result, pair in
+        let content = response.notification.request.content
+        var data = content.userInfo.reduce(into: [String: String]()) { result, pair in
             // APNs payloads carry `created` as a number; `aps` and null fields are skipped.
             guard let key = pair.key as? String else { return }
             if let value = pair.value as? String { result[key] = value }
             else if let value = pair.value as? NSNumber { result[key] = value.stringValue }
         }
+        // An alert without a thread is opened as its own text.
+        if data["gateway"] != nil && data["thread"]?.isEmpty != false {
+            data["alert_title"] = String(content.title.prefix(200))
+            data["alert_body"] = String(content.body.prefix(500))
+            if !content.subtitle.isEmpty { data["alert_subtitle"] = String(content.subtitle.prefix(200)) }
+        }
+        let routing = data
         Task { @MainActor in
             if response.actionIdentifier != UNNotificationDismissActionIdentifier {
-                self.responses.enqueue(id: response.notification.request.identifier, data: data, action: self.enabled ? response.actionIdentifier : "review")
+                self.responses.enqueue(id: response.notification.request.identifier, data: routing, action: self.enabled ? response.actionIdentifier : "review")
             }
             // Acknowledge OS delivery promptly; network readiness is handled by the app.
             completionHandler()

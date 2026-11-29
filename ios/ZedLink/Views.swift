@@ -1278,8 +1278,14 @@ private struct SessionRow: View {
                 followsConversation = true
                 unreadEntries = 0; newActivityWhileReading = false
                 try? await Task.sleep(for: .milliseconds(120))
-                guard !Task.isCancelled, !snapshot.entries.isEmpty else { return }
+                guard !Task.isCancelled, !snapshot.entries.isEmpty,
+                      pendingFocus(snapshot.threadID) == nil else { return }
                 proxy.scrollTo("conversation-bottom", anchor: .bottom)
+            }
+            // Opened from a notification: go to its message once the live transcript is here.
+            .task(id: live ? pendingFocus(snapshot.threadID)?.id : nil) {
+                guard live, let focus = pendingFocus(snapshot.threadID) else { return }
+                await show(focus, with: proxy)
             }
             .onChange(of: snapshot.totalEntries) { old, new in
                 if !followsConversation { unreadEntries += max(0, new - old) }
@@ -1299,6 +1305,45 @@ private struct SessionRow: View {
                 searchJumpIndex = nil
             }
         }
+    }
+
+    private func pendingFocus(_ threadID: String) -> ThreadFocus? {
+        guard let focus = session.threadFocus, focus.threadID == threadID, focus.isCurrent else { return nil }
+        return focus
+    }
+
+    private func show(_ focus: ThreadFocus, with proxy: ScrollViewProxy) async {
+        // Older messages are paged in until the wanted one is loaded.
+        if let index = focus.entryIndex {
+            for _ in 0..<10 {
+                guard let current = session.snapshot, current.threadID == focus.threadID,
+                      current.hasOlderEntries, index < current.entryStartIndex else { break }
+                await session.loadEarlierHistory()
+                if Task.isCancelled { return }
+            }
+        }
+        try? await Task.sleep(for: .milliseconds(250))
+        guard !Task.isCancelled, let current = session.snapshot, current.threadID == focus.threadID else { return }
+        followScrollTask?.cancel()
+        let loaded = current.entryStartIndex..<(current.entryStartIndex + current.entries.count)
+        if focus.review, let approval = current.pendingApprovals.first {
+            followsConversation = false
+            if approval.subagentID == nil,
+               let offset = current.entryMeta.firstIndex(where: { $0?.callID == approval.id }) {
+                proxy.scrollTo(current.entryStartIndex + offset, anchor: .center)
+            } else {
+                proxy.scrollTo("pending-review", anchor: .center)
+            }
+        } else if focus.review, !session.elicitations.isEmpty {
+            followsConversation = false
+            proxy.scrollTo("pending-input", anchor: .center)
+        } else if let index = focus.entryIndex, loaded.contains(index) {
+            followsConversation = false
+            proxy.scrollTo(index, anchor: .top)
+        } else {
+            proxy.scrollTo("conversation-bottom", anchor: .bottom)
+        }
+        session.threadFocus = nil
     }
 
     private var reviewPosition: some View {

@@ -7,6 +7,9 @@ enum SummaryRoute: Hashable {
     case limits
     case statistics
     case autopilotHistory
+    case autopilotSettings
+    case machine(String)
+    case notifications
 }
 
 /// "Сводка": recent threads across every saved connection, host and workspace, newest first.
@@ -49,7 +52,9 @@ struct SummaryView: View {
         NavigationStack(path: $path) {
             List {
                 limitsSection
+                machinesSection
                 statusSection
+                NotificationSummarySection()
                 pinnedSection
                 AutopilotSummarySection()
                 statisticsLink
@@ -58,6 +63,7 @@ struct SummaryView: View {
             }
             .listStyle(.plain).scrollContentBackground(.hidden).background(ZLTheme.background)
             .sheet(item: $infoThread) { ThreadInfoSheet(ref: $0) }
+            .sheet(item: $session.openedAlert) { NotificationTextSheet(item: $0) }
             .searchable(text: $search, prompt: "Search all connections")
             .navigationTitle("Сводка").navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -83,6 +89,9 @@ struct SummaryView: View {
                 case .limits: LimitsView()
                 case .statistics: StatisticsView()
                 case .autopilotHistory: AutopilotHistoryView(scope: AutopilotHistoryScope())
+                case .autopilotSettings: AutopilotSettingsView()
+                case .machine(let machineID): MachineDetailView(machineID: machineID)
+                case .notifications: NotificationListView()
                 }
             }
         }
@@ -113,6 +122,21 @@ struct SummaryView: View {
                 .listRowBackground(ZLTheme.background)
                 .listRowSeparator(.hidden)
                 .accessibilityIdentifier("summary-limits")
+        }
+    }
+
+    /// CPU, memory, swap and disk of every machine, always under the limits.
+    @ViewBuilder private var machinesSection: some View {
+        let showsConnection: Bool = Set(extras.machines.map(\.gatewayID)).count > 1
+        ForEach(extras.machines) { machine in
+            // A button, not a link: the card draws its own chevron.
+            Button { path.append(.machine(machine.id)) } label: {
+                MachineCard(machine: machine, showsConnection: showsConnection)
+            }
+            .buttonStyle(.plain)
+            .listRowBackground(ZLTheme.background)
+            .listRowSeparator(.hidden)
+            .accessibilityIdentifier("summary-machine-" + machine.hostID)
         }
     }
 
