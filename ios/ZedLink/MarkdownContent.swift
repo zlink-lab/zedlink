@@ -266,6 +266,8 @@ private struct InlineSelectableMarkdownText: UIViewRepresentable {
         var dynamicTypeSize: DynamicTypeSize?
         var contentSizeCategory: UIContentSizeCategory?
         var interfaceStyle: UIUserInterfaceStyle?
+        /// Measured sizes by proposed width, for the current text.
+        var sizes: [CGFloat: CGSize] = [:]
 
         func matches(_ source: InlineSelectableMarkdownText, traits: UITraitCollection) -> Bool {
             value == source.value && style == source.style && markdown == source.markdown &&
@@ -281,6 +283,7 @@ private struct InlineSelectableMarkdownText: UIViewRepresentable {
             dynamicTypeSize = source.dynamicTypeSize
             contentSizeCategory = traits.preferredContentSizeCategory
             interfaceStyle = traits.userInterfaceStyle
+            sizes = [:]
         }
     }
 
@@ -316,10 +319,17 @@ private struct InlineSelectableMarkdownText: UIViewRepresentable {
         view.invalidateIntrinsicContentSize()
     }
 
+    /// Every proposal gets a real size. Stacks also ask with zero, unspecified and infinite
+    /// widths; falling back to the text view's own size there gave wrong row heights.
     func sizeThatFits(_ proposal: ProposedViewSize, uiView: UITextView, context: Context) -> CGSize? {
-        guard let width = proposal.width, width > 0 else { return nil }
-        let height = uiView.sizeThatFits(CGSize(width: width, height: .greatestFiniteMagnitude)).height
-        return CGSize(width: width, height: ceil(height))
+        let width = max(0, proposal.width ?? .infinity)
+        if let size = context.coordinator.sizes[width] { return size }
+        let bounded = width.isFinite && width > 0
+        let fitted = uiView.sizeThatFits(CGSize(width: bounded ? width : .greatestFiniteMagnitude,
+                                                height: .greatestFiniteMagnitude))
+        let size = CGSize(width: width.isFinite ? width : ceil(fitted.width), height: ceil(fitted.height))
+        context.coordinator.sizes[width] = size
+        return size
     }
 
     private static func styled(_ text: AttributedString, style: SelectableMarkdownStyle, traits: UITraitCollection) -> NSAttributedString {

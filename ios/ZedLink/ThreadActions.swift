@@ -122,11 +122,7 @@ struct ThreadInfoSheet: View {
                     }
                     row("ID треда", ref.threadID)
                 }
-                if let status = extras.autopilotStatus(gatewayID: ref.gatewayID) {
-                    Section("Автопилот") {
-                        Text(status.summary(targetID: ref.targetID, threadID: ref.threadID).statusText).font(.footnote)
-                    }
-                }
+                ThreadAutopilotSection(ref: ref, profile: profile)
                 Section {
                     Button(library.pins.contains(ref.pinKey) ? "Открепить" : "Закрепить", systemImage: "pin") {
                         library.toggle(ref.pinKey)
@@ -145,6 +141,12 @@ struct ThreadInfoSheet: View {
                 }
             }
             .navigationTitle("Параметры треда").navigationBarTitleDisplayMode(.inline)
+            .task {
+                // A list may open this sheet before the gateway's autopilot was ever loaded.
+                guard let profile, !session.demoPreview,
+                      extras.autopilotStatus(gatewayID: ref.gatewayID) == nil else { return }
+                await extras.refreshAutopilot(profile)
+            }
             .toolbar { ToolbarItem(placement: .topBarTrailing) { Button("Закрыть") { dismiss() } } }
         }
     }

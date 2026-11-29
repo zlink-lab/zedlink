@@ -190,14 +190,104 @@ struct AutopilotLogRow: View {
     }
 }
 
+/// Whether the autopilot strip is shown under thread headers. A setting of this phone.
+enum AutopilotStripVisibility {
+    static let key = "zedlink.thread.autopilotStrip"
+
+    /// A swipe up or far enough to a side dismisses the strip.
+    static func dismisses(_ translation: CGSize) -> Bool {
+        translation.height < -24 || abs(translation.width) > 80
+    }
+}
+
+/// "Продолжить в…" for one thread.
+struct ThreadContinueSheet: View {
+    @EnvironmentObject private var extras: GatewayExtrasStore
+    let profile: ConnectionProfile
+    let targetID: String
+    let threadID: String
+    let threadTitle: String
+    let defaultText: String
+
+    var body: some View {
+        ContinueAtSheet(threadTitle: threadTitle, defaultText: defaultText,
+                        scheduleSeries: { date, series in
+            await extras.scheduleSeriesFailure(profile: profile, targetID: targetID, threadID: threadID, at: date, series: series)
+        }) { date, text in
+            do {
+                try await extras.schedule(profile: profile, targetID: targetID, threadID: threadID, at: date, text: text)
+                await extras.loadThreadNotes(profile: profile, targetID: targetID, threadID: threadID)
+                return nil
+            } catch { return AutopilotText.failure(error) }
+        }
+    }
+}
+
+/// The autopilot of one thread in "Параметры треда". Hidden on gateways without `autopilot.status`.
+struct ThreadAutopilotSection: View {
+    @EnvironmentObject private var extras: GatewayExtrasStore
+    @EnvironmentObject private var session: SessionManager
+    @AppStorage(AutopilotStripVisibility.key) private var showsStrip = true
+    let ref: ThreadRef
+    let profile: ConnectionProfile?
+    @State private var busy = false
+    @State private var issue = ""
+    @State private var showingSchedule = false
+
+    var body: some View {
+        if let status = extras.autopilotStatus(gatewayID: ref.gatewayID) {
+            let state: AutopilotThreadSummary = status.summary(targetID: ref.targetID, threadID: ref.threadID)
+            Section {
+                Text(state.statusText).font(.footnote)
+                if let profile {
+                    Toggle("Автопродолжение", isOn: Binding(get: { state.autoContinue },
+                                                            set: { toggle(profile: profile, on: $0) }))
+                        .disabled(busy || session.demoPreview)
+                        .accessibilityIdentifier("thread-autopilot-toggle")
+                    Button("Продолжить в…", systemImage: "clock") { showingSchedule = true }
+                        .disabled(session.demoPreview)
+                        .accessibilityIdentifier("thread-autopilot-schedule")
+                        .sheet(isPresented: $showingSchedule) {
+                            ThreadContinueSheet(profile: profile, targetID: ref.targetID, threadID: ref.threadID,
+                                                threadTitle: ref.title, defaultText: status.settings.continueText)
+                                .environmentObject(extras)
+                        }
+                    NavigationLink {
+                        AutopilotHistoryView(scope: AutopilotHistoryScope(gatewayID: profile.gatewayID, targetID: ref.targetID, threadID: ref.threadID))
+                    } label: { Label("История", systemImage: "list.bullet.rectangle") }
+                }
+                Toggle("Полоса под шапкой треда", isOn: $showsStrip)
+                    .accessibilityIdentifier("thread-autopilot-strip-visible")
+                if !issue.isEmpty {
+                    Text(issue).font(.caption).foregroundStyle(ZLTheme.danger)
+                }
+            } header: { Text("Автопилот") } footer: {
+                Text("Общие настройки: Settings › Автопилот.")
+            }
+        }
+    }
+
+    private func toggle(profile: ConnectionProfile, on: Bool) {
+        busy = true; issue = ""
+        Task {
+            defer { busy = false }
+            do { try await extras.setAutoContinue(profile: profile, targetID: ref.targetID, threadID: ref.threadID, on: on) }
+            catch { issue = AutopilotText.failure(error) }
+        }
+    }
+}
+
 /// The autopilot strip under the thread header (§6.1): status, on/off, "Продолжить в…",
-/// "История" and token statistics. Hidden on gateways without `autopilot.status`.
+/// "История" and token statistics. Swiping it away hides it; "Параметры треда" has the same
+/// actions and brings it back. Hidden on gateways without `autopilot.status`.
 struct AutopilotThreadStrip: View {
     @EnvironmentObject private var extras: GatewayExtrasStore
     @EnvironmentObject private var session: SessionManager
     @EnvironmentObject private var summary: SummaryStore
     let threadID: String
     let threadTitle: String
+    @AppStorage(AutopilotStripVisibility.key) private var visible = true
+    @State private var dragOffset = CGSize.zero
     @State private var busy = false
     @State private var issue = ""
     @State private var showingSchedule = false
@@ -210,7 +300,7 @@ struct AutopilotThreadStrip: View {
     }
 
     var body: some View {
-        if let status, let profile = session.profile, let targetID = session.targetID {
+        if visible, let status, let profile = session.profile, let targetID = session.targetID {
             let state: AutopilotThreadSummary = status.summary(targetID: targetID, threadID: threadID)
             VStack(alignment: .leading, spacing: 6) {
                 HStack(spacing: 8) {
@@ -247,17 +337,27 @@ struct AutopilotThreadStrip: View {
             .background(ZLTheme.surface)
             .accessibilityElement(children: .contain)
             .accessibilityIdentifier("autopilot-strip")
-            .sheet(isPresented: $showingSchedule) {
-                ContinueAtSheet(threadTitle: threadTitle, defaultText: status.settings.continueText,
-                                scheduleSeries: { date, series in
-                    await extras.scheduleSeriesFailure(profile: profile, targetID: targetID, threadID: threadID, at: date, series: series)
-                }) { date, text in
-                    do {
-                        try await extras.schedule(profile: profile, targetID: targetID, threadID: threadID, at: date, text: text)
-                        await extras.loadThreadNotes(profile: profile, targetID: targetID, threadID: threadID)
-                        return nil
-                    } catch { return AutopilotText.failure(error) }
+            .accessibilityAction(named: "Скрыть полосу автопилота") { visible = false }
+            .contentShape(Rectangle())
+            .offset(dragOffset)
+            .gesture(DragGesture(minimumDistance: 16)
+                .onChanged { value in
+                    // Follow the finger along one axis; the strip cannot be pulled down.
+                    let sideways = abs(value.translation.width) > abs(value.translation.height)
+                    dragOffset = sideways ? CGSize(width: value.translation.width, height: 0)
+                        : CGSize(width: 0, height: min(0, value.translation.height))
                 }
+                .onEnded { value in
+                    withAnimation(.easeOut(duration: 0.2)) {
+                        if AutopilotStripVisibility.dismisses(value.translation) { visible = false }
+                        dragOffset = .zero
+                    }
+                })
+            .clipped()
+            .sheet(isPresented: $showingSchedule) {
+                ThreadContinueSheet(profile: profile, targetID: targetID, threadID: threadID,
+                                    threadTitle: threadTitle, defaultText: status.settings.continueText)
+                    .environmentObject(extras)
             }
             .sheet(isPresented: $showingHistory) {
                 NavigationStack {
@@ -272,11 +372,6 @@ struct AutopilotThreadStrip: View {
                         .toolbar { ToolbarItem(placement: .topBarTrailing) { Button("Закрыть") { showingStats = false } } }
                 }
                 .environmentObject(extras).environmentObject(session)
-            }
-            .onChange(of: session.autopilotNote) { _, note in
-                // A `/auto …` command changed the autopilot: show the new state.
-                guard note != nil else { return }
-                Task { await extras.refreshAutopilot(profile) }
             }
         }
     }
@@ -873,6 +968,7 @@ struct AutopilotSettingsView: View {
     @State private var loading = false
     @State private var result = ""
     @State private var failed = false
+    @AppStorage(AutopilotStripVisibility.key) private var showsStrip = true
 
     private var gateways: [ConnectionProfile] { GatewayExtrasStore.gateways(profiles.profiles, preferring: session.profile) }
     private var profile: ConnectionProfile? {
@@ -882,6 +978,12 @@ struct AutopilotSettingsView: View {
 
     var body: some View {
         Form {
+            Section {
+                Toggle("Полоса под шапкой треда", isOn: $showsStrip)
+                    .accessibilityIdentifier("autopilot-strip-visible")
+            } footer: {
+                Text("Только на этом телефоне. Полосу можно смахнуть вверх или в сторону.")
+            }
             if gateways.count > 1 {
                 Section {
                     Picker("Gateway", selection: $gatewayID) {
@@ -934,7 +1036,7 @@ struct AutopilotSettingsView: View {
                 Toggle("Автопилот включён", isOn: $draft.enabled)
                     .accessibilityIdentifier("autopilot-enabled")
             } footer: {
-                Text("Общий выключатель. Автопродолжение включено для каждого треда, пока его не выключить в полосе автопилота треда.")
+                Text("Общий выключатель. Автопродолжение включено для каждого треда, пока его не выключить в параметрах треда.")
             }
         }
         Section {

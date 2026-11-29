@@ -642,18 +642,19 @@ private struct SessionRow: View {
     @State private var unreadEntries = 0
     @State private var newActivityWhileReading = false
     @State private var dismissedSlashDraft = ""
-    @State private var followsConversation = true
+    @StateObject private var scroll = TranscriptScrollController()
+    /// Oldest entry the reader asked to see; nil shows the tail (`TranscriptWindow`).
+    @State private var windowFloor: Int?
+    /// The row that was first when earlier messages were requested; it keeps its place.
+    @State private var anchorIndex: Int?
     @State private var scrollHeight: CGFloat = 0
     @State private var pendingReviewVisible = false
-    @State private var userScrolling = false
-    @State private var followScrollTask: Task<Void, Never>?
     @State private var proposedTitle = ""
     @State private var rewindPoint: NativeRewindPoint?
     @State private var composerPhoto: PhotosPickerItem?
     @State private var showingPhotoPicker = false
     @State private var showingFileImporter = false
     @State private var clipboardHasImage = false
-    @State private var cachedVisibleCount = 24
     @State private var imageToReview: UIImage?
     @State private var editingAttachmentID: UUID?
     @FocusState private var composerFocused: Bool
@@ -679,36 +680,36 @@ private struct SessionRow: View {
         VStack(spacing: 0) {
             ZedControlBanner()
             SessionIssueBanner()
-            if let snapshot = session.snapshot, snapshot.threadID == threadID {
-                if session.state != .live {
-                    let message = session.lastSnapshotAt.map {
-                        "Last known conversation · updated \($0.formatted(date: .abbreviated, time: .shortened))"
-                    } ?? "Last known conversation · update time unknown"
-                    savedConversationBanner(message)
-                }
-                conversation(snapshot)
-                    .onAppear { session.markConversationVisible() }
-                if session.state == .live, let error = snapshot.agentError {
-                    agentErrorBanner(error)
-                }
-                if session.state == .live && session.editReview != nil { nativeControls }
-                if session.state == .live { ThreadOutboxBar(threadID: threadID) }
-            } else if let cached = session.cachedConversation(threadID) {
-                savedConversationBanner("Saved copy from \(cached.updatedAt.formatted(date: .abbreviated, time: .shortened)). \(cachedConversationDetail)")
-                if cached.entries.count > cachedVisibleCount {
-                    Button("Show earlier saved messages · \(cached.entries.count - cachedVisibleCount) remaining") {
-                        followsConversation = false
-                        cachedVisibleCount += 24
+            if let shown = shownConversation {
+                if let banner = shown.banner { savedConversationBanner(banner) }
+                // One call site for live and saved transcripts: switching between them must not
+                // rebuild the scroll view and lose the reader's place.
+                conversation(shown.snapshot)
+                    .task(id: shown.isSaved) { session.markConversationVisible() }
+                if !shown.isSaved {
+                    if session.state == .live, let error = shown.snapshot.agentError {
+                        agentErrorBanner(error)
                     }
-                    .font(.footnote).padding(.horizontal, 16).padding(.vertical, 8)
-                    .frame(maxWidth: .infinity, alignment: .leading)
+                    if session.state == .live && session.editReview != nil { nativeControls }
+                    if session.state == .live { ThreadOutboxBar(threadID: threadID) }
                 }
-                conversation(cached.displaySnapshot(visibleCount: cachedVisibleCount))
-                    .onAppear { session.markConversationVisible() }
             } else {
                 unavailableState
             }
         }
+    }
+
+    private var shownConversation: (snapshot: ThreadSnapshot, isSaved: Bool, banner: String?)? {
+        if let snapshot = session.snapshot, snapshot.threadID == threadID {
+            guard session.state != .live else { return (snapshot, false, nil) }
+            let message = session.lastSnapshotAt.map {
+                "Last known conversation · updated \($0.formatted(date: .abbreviated, time: .shortened))"
+            } ?? "Last known conversation · update time unknown"
+            return (snapshot, false, message)
+        }
+        guard let cached = session.cachedConversation(threadID) else { return nil }
+        return (cached.displaySnapshot(visibleCount: cached.entries.count), true,
+                "Saved copy from \(cached.updatedAt.formatted(date: .abbreviated, time: .shortened)). \(cachedConversationDetail)")
     }
 
     private var isExposed: Bool { session.threads.contains(where: { $0.id == threadID }) }
@@ -811,6 +812,11 @@ private struct SessionRow: View {
             appearedOnce = true
         }
         .task(id: readMarkKey) { markRead() }
+        .onChange(of: session.autopilotNote) { _, note in
+            // A `/auto …` command changed the autopilot: load the new state.
+            guard note != nil, let profile = session.profile, !session.demoPreview else { return }
+            Task { await extras.refreshAutopilot(profile) }
+        }
         .task(id: session.profile?.gatewayID ?? "") {
             // The autopilot strip needs `autopilot.status`; Summary usually loaded it already.
             guard let profile = session.profile, !session.demoPreview,
@@ -855,12 +861,12 @@ private struct SessionRow: View {
         .sheet(isPresented: $showingAgentHistory) { SubagentHistoryView() }
         .sheet(isPresented: $showingConversationSearch) {
             ConversationSearchSheet(threadID: threadID) { index in
-                followsConversation = false
+                scroll.stopFollowing()
                 searchJumpIndex = index
                 showingConversationSearch = false
             }
         }
-        .onDisappear { composerFocused = false; followScrollTask?.cancel(); followScrollTask = nil }
+        .onDisappear { composerFocused = false }
         .sheet(isPresented: Binding(get: { selectedChildID != nil }, set: { if !$0 { selectedChildID = nil } })) {
             if let id = selectedChildID { SubagentReader(childID: id) }
         }
@@ -1186,9 +1192,14 @@ private struct SessionRow: View {
             matchingReviewIndex = snapshot.entryMeta.firstIndex { $0?.elicitationID == question.id }
         }
         let reviewIndex = live ? matchingReviewIndex.map { snapshot.entryStartIndex + $0 } : nil
+        let loaded = snapshot.entryStartIndex..<(snapshot.entryStartIndex + snapshot.entries.count)
+        let start = TranscriptWindow.start(loaded: loaded, floor: windowFloor)
+        let canShowEarlier = start > loaded.lowerBound || (snapshot.hasOlderEntries && live)
         return ScrollViewReader { proxy in
             ScrollView {
-                LazyVStack(alignment: .leading, spacing: 0) {
+                // Not lazy: a lazy stack guesses the height of rows it has not laid out, and rows
+                // here differ by thousands of points.
+                VStack(alignment: .leading, spacing: 0) {
                     if snapshot.entries.isEmpty {
                         ContentUnavailableView(snapshot.totalEntries == 0 ? "No messages yet" : "Conversation is loading", systemImage: "bubble.left", description: Text(snapshot.totalEntries == 0 ? "Send a message to begin this native Zed session." : "The latest messages will appear here when desktop Zed returns them."))
                             .frame(maxWidth: .infinity, minHeight: 260)
@@ -1214,19 +1225,21 @@ private struct SessionRow: View {
                             Hairline()
                         }
                     }
-                    if snapshot.hasOlderEntries && session.state == .live && session.snapshot?.threadID == snapshot.threadID {
-                        Button("Load earlier conversation · \(snapshot.entryStartIndex) remaining") {
-                            followsConversation = false
-                            Task { await session.loadEarlierHistory() }
+                    if canShowEarlier {
+                        Button("Load earlier conversation · \(start) remaining") {
+                            showEarlier(loaded: loaded, start: start)
                         }
                         .font(.footnote).foregroundStyle(ZLTheme.muted)
                         .padding(.horizontal, 16).padding(.vertical, 12)
                     }
-                    ForEach(snapshot.entryStartIndex..<(snapshot.entryStartIndex + snapshot.entries.count), id: \.self) { entryIndex in
-                        transcriptRow(snapshot, index: entryIndex, live: live)
-                            .id(entryIndex)
-                            .background { if entryIndex == reviewIndex { reviewPosition } }
-                        Hairline().padding(.horizontal, 14)
+                    ForEach(start..<loaded.upperBound, id: \.self) { entryIndex in
+                        VStack(alignment: .leading, spacing: 0) {
+                            transcriptRow(snapshot, index: entryIndex, live: live)
+                                .background { if entryIndex == reviewIndex { reviewPosition } }
+                            Hairline().padding(.horizontal, 14)
+                        }
+                        .background { if entryIndex == anchorIndex { anchorPosition } }
+                        .id(entryIndex)
                     }
                     AutopilotThreadNotes(threadID: snapshot.threadID,
                                          trigger: [snapshot.status, String(snapshot.currentTurnID ?? -1), String(snapshot.totalEntries)].joined(separator: "|"))
@@ -1238,62 +1251,59 @@ private struct SessionRow: View {
                         elicitationStack(fallbackQuestions).id("pending-input")
                             .background { if reviewIndex == nil && fallbackApprovals.isEmpty { reviewPosition } }
                     }
-                    Color.clear.frame(height: 1).id("conversation-bottom")
-                        .background(GeometryReader { geometry in
-                            Color.clear.preference(key: ConversationScrollMetrics.self, value: ["bottom": geometry.frame(in: .named("conversation-scroll")).maxY])
-                        })
                 }
+                .coordinateSpace(name: "conversation-content")
+                .background { TranscriptScrollAttachment(controller: scroll) }
+                .environment(\.transcriptScroll, scroll)
             }
             .coordinateSpace(name: "conversation-scroll")
-            .background(GeometryReader { geometry in Color.clear.preference(key: ConversationScrollMetrics.self, value: ["height": geometry.size.height]) })
+            .background(GeometryReader { geometry in
+                Color.clear.preference(key: ConversationScrollMetrics.self, value: ["height": geometry.size.height])
+                    // The keyboard and the composer resize the transcript.
+                    .onChange(of: geometry.size) { _, _ in scroll.layoutChanged() }
+                    .onChange(of: geometry.safeAreaInsets) { _, _ in scroll.layoutChanged() }
+            })
             .onPreferenceChange(ConversationScrollMetrics.self) { metrics in
                 if let height = metrics["height"] { scrollHeight = height }
                 if let top = metrics["reviewTop"], let bottom = metrics["reviewBottom"], scrollHeight > 0 {
                     pendingReviewVisible = min(bottom, scrollHeight) - max(top, 0) >= 44
                 } else { pendingReviewVisible = false }
-                if userScrolling, let bottom = metrics["bottom"], scrollHeight > 0 {
-                    followsConversation = bottom >= 0 && bottom <= scrollHeight + 50
-                    if followsConversation { unreadEntries = 0; newActivityWhileReading = false }
-                }
             }
-            .simultaneousGesture(DragGesture().onChanged { _ in userScrolling = true; followsConversation = false }.onEnded { _ in userScrolling = false })
             .scrollDismissesKeyboard(.interactively)
-            .safeAreaInset(edge: .bottom, spacing: 0) {
-                if live && !pendingReviewVisible && (reviewIndex != nil || !fallbackApprovals.isEmpty || !fallbackQuestions.isEmpty) {
-                    Button {
-                        composerFocused = false
-                        if let reviewIndex { proxy.scrollTo(reviewIndex, anchor: .center) }
-                        else { proxy.scrollTo(fallbackApprovals.isEmpty ? "pending-input" : "pending-review", anchor: .center) }
-                    } label: {
-                        Label("Review pending action", systemImage: "hand.raised")
-                            .font(.caption).frame(maxWidth: .infinity, minHeight: 44)
-                    }.buttonStyle(.plain).background(ZLTheme.warning.opacity(0.1))
-                }
-                if !followsConversation {
-                    HStack {
-                        Spacer()
+            // An overlay, so that these buttons never resize the transcript.
+            .overlay(alignment: .bottom) {
+                VStack(spacing: 8) {
+                    if !scroll.follows {
+                        HStack {
+                            Spacer()
+                            Button {
+                                dismissZedLinkKeyboard()
+                                windowFloor = nil; anchorIndex = nil
+                                scroll.jumpToLatest()
+                            } label: {
+                                Label(unreadEntries > 0 ? "Latest · \(unreadEntries) new" : newActivityWhileReading ? "Latest · new activity" : "Latest", systemImage: "arrow.down")
+                                    .font(.caption).padding(.horizontal, 14).frame(minHeight: 44)
+                                    .background(ZLTheme.raised, in: Capsule())
+                                    .overlay(Capsule().stroke(ZLTheme.line, lineWidth: 1))
+                            }
+                                .buttonStyle(.plain).accessibilityIdentifier("jump-to-latest")
+                                .accessibilityHint("Scrolls to the newest Agent message")
+                        }.padding(.horizontal, 16)
+                    }
+                    if live && !pendingReviewVisible && (reviewIndex != nil || !fallbackApprovals.isEmpty || !fallbackQuestions.isEmpty) {
                         Button {
-                            followScrollTask?.cancel()
-                            followsConversation = true; unreadEntries = 0; newActivityWhileReading = false
-                            dismissZedLinkKeyboard()
-                            proxy.scrollTo("conversation-bottom", anchor: .bottom)
+                            composerFocused = false
+                            scroll.stopFollowing()
+                            if let reviewIndex {
+                                reveal(reviewIndex, loaded: loaded)
+                                Task { @MainActor in proxy.scrollTo(reviewIndex, anchor: .center) }
+                            } else { proxy.scrollTo(fallbackApprovals.isEmpty ? "pending-input" : "pending-review", anchor: .center) }
                         } label: {
-                            Label(unreadEntries > 0 ? "Latest · \(unreadEntries) new" : newActivityWhileReading ? "Latest · new activity" : "Latest", systemImage: "arrow.down")
-                                .font(.caption).frame(minHeight: 44)
-                        }
-                            .buttonStyle(.plain).accessibilityIdentifier("jump-to-latest")
-                            .accessibilityHint("Scrolls to the newest Agent message")
-                    }.padding(.horizontal, 16).background(ZLTheme.background)
-                        .overlay(alignment: .top) { Hairline() }
-                }
-            }
-            .task(id: [snapshot.instanceID, snapshot.epoch, snapshot.threadID]) {
-                followsConversation = true
-                unreadEntries = 0; newActivityWhileReading = false
-                try? await Task.sleep(for: .milliseconds(120))
-                guard !Task.isCancelled, !snapshot.entries.isEmpty,
-                      pendingFocus(snapshot.threadID) == nil else { return }
-                proxy.scrollTo("conversation-bottom", anchor: .bottom)
+                            Label("Review pending action", systemImage: "hand.raised")
+                                .font(.caption).frame(maxWidth: .infinity, minHeight: 44)
+                        }.buttonStyle(.plain).background(ZLTheme.warning.opacity(0.1)).background(ZLTheme.background)
+                    }
+                }.padding(.bottom, scroll.follows ? 0 : 8)
             }
             // Opened from a notification: go to its message once the live transcript is here.
             .task(id: live ? pendingFocus(snapshot.threadID)?.id : nil) {
@@ -1301,21 +1311,47 @@ private struct SessionRow: View {
                 await show(focus, with: proxy)
             }
             .onChange(of: snapshot.totalEntries) { old, new in
-                if !followsConversation { unreadEntries += max(0, new - old) }
+                // At the end the window slides with new messages; a reader's window stays put.
+                if scroll.follows { windowFloor = nil; anchorIndex = nil }
+                else { unreadEntries += max(0, new - old) }
             }
             .onChange(of: snapshot.entries.last) { _, _ in
-                guard followsConversation else { newActivityWhileReading = true; return }
-                followScrollTask?.cancel()
-                followScrollTask = Task { @MainActor in
-                    try? await Task.sleep(for: .milliseconds(90))
-                    guard !Task.isCancelled, followsConversation else { return }
-                    proxy.scrollTo("conversation-bottom", anchor: .bottom)
-                }
+                if !scroll.follows { newActivityWhileReading = true }
+            }
+            .onChange(of: scroll.follows) { _, follows in
+                if follows { unreadEntries = 0; newActivityWhileReading = false }
+                // Hold the first row on screen while new messages arrive below.
+                else if windowFloor == nil { windowFloor = start }
             }
             .onChange(of: searchJumpIndex) { _, index in
                 guard let index else { return }
-                proxy.scrollTo(index, anchor: .center)
+                reveal(index, loaded: loaded)
                 searchJumpIndex = nil
+                // The row may only exist after the window has widened.
+                Task { @MainActor in
+                    try? await Task.sleep(for: .milliseconds(60))
+                    proxy.scrollTo(index, anchor: .center)
+                }
+            }
+        }
+    }
+
+    /// Widens the window by one page, first over loaded entries, then by loading more.
+    private func showEarlier(loaded: Range<Int>, start: Int) {
+        scroll.stopFollowing()
+        anchorIndex = start
+        windowFloor = max(0, start - TranscriptWindow.page)
+        if start == loaded.lowerBound { Task { await session.loadEarlierHistory() } }
+    }
+
+    private func reveal(_ index: Int, loaded: Range<Int>) {
+        if index < TranscriptWindow.start(loaded: loaded, floor: windowFloor) { windowFloor = index }
+    }
+
+    private var anchorPosition: some View {
+        GeometryReader { geometry in
+            Color.clear.onChange(of: geometry.frame(in: .named("conversation-content")).minY) { old, new in
+                scroll.shift(by: new - old)
             }
         }
     }
@@ -1335,12 +1371,22 @@ private struct SessionRow: View {
                 if Task.isCancelled { return }
             }
         }
+        guard let page = session.snapshot, page.threadID == focus.threadID else { return }
+        let pageRange = page.entryStartIndex..<(page.entryStartIndex + page.entries.count)
+        // Lay out the wanted row before scrolling to it.
+        if focus.review, let approval = page.pendingApprovals.first, approval.subagentID == nil,
+           let offset = page.entryMeta.firstIndex(where: { $0?.callID == approval.id }) {
+            scroll.stopFollowing()
+            reveal(page.entryStartIndex + offset, loaded: pageRange)
+        } else if let index = focus.entryIndex, pageRange.contains(index) {
+            scroll.stopFollowing()
+            reveal(index, loaded: pageRange)
+        }
         try? await Task.sleep(for: .milliseconds(250))
         guard !Task.isCancelled, let current = session.snapshot, current.threadID == focus.threadID else { return }
-        followScrollTask?.cancel()
         let loaded = current.entryStartIndex..<(current.entryStartIndex + current.entries.count)
         if focus.review, let approval = current.pendingApprovals.first {
-            followsConversation = false
+            scroll.stopFollowing()
             if approval.subagentID == nil,
                let offset = current.entryMeta.firstIndex(where: { $0?.callID == approval.id }) {
                 proxy.scrollTo(current.entryStartIndex + offset, anchor: .center)
@@ -1348,13 +1394,13 @@ private struct SessionRow: View {
                 proxy.scrollTo("pending-review", anchor: .center)
             }
         } else if focus.review, !session.elicitations.isEmpty {
-            followsConversation = false
+            scroll.stopFollowing()
             proxy.scrollTo("pending-input", anchor: .center)
         } else if let index = focus.entryIndex, loaded.contains(index) {
-            followsConversation = false
+            scroll.stopFollowing()
             proxy.scrollTo(index, anchor: .top)
         } else {
-            proxy.scrollTo("conversation-bottom", anchor: .bottom)
+            scroll.jumpToLatest()
         }
         session.threadFocus = nil
     }
@@ -2308,6 +2354,7 @@ private struct ThinkingDisclosure: View {
     let thought: String
     let live: Bool
     @State private var expanded: Bool
+    @Environment(\.transcriptScroll) private var transcriptScroll
 
     init(thought: String, live: Bool) {
         self.thought = thought
@@ -2316,7 +2363,7 @@ private struct ThinkingDisclosure: View {
     }
 
     var body: some View {
-        DisclosureGroup(isExpanded: $expanded) {
+        DisclosureGroup(isExpanded: Binding(get: { expanded }, set: { transcriptScroll?.holdForExpansion(); expanded = $0 })) {
             NativeMarkdownView(markdown: thought).padding(.top, 8)
         } label: {
             HStack(spacing: 7) {
@@ -2340,11 +2387,12 @@ private struct ToolMessageView: View {
     let message: NativeEntryPresentation
     let copyText: String
     @State private var expanded = false
+    @Environment(\.transcriptScroll) private var transcriptScroll
 
     var body: some View {
         VStack(alignment: .leading, spacing: 9) {
             HStack(spacing: 0) {
-                Button { expanded.toggle() } label: {
+                Button { transcriptScroll?.holdForExpansion(); expanded.toggle() } label: {
                     HStack(spacing: 9) {
                         Image(systemName: "terminal").foregroundStyle(ZLTheme.muted)
                         VStack(alignment: .leading, spacing: 3) {
