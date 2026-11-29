@@ -683,6 +683,7 @@ struct LimitSample: Identifiable, Equatable {
     @Published private(set) var machines: [Machine] = []
     /// Notifications of every gateway, newest first (`notifications.list`).
     @Published private(set) var feed: [FeedItem] = []
+    @Published private(set) var feedRead = FeedReadState.load()
 
     private var unsupportedUntil: [String: Date] = [:]
     private var markTasks: [String: Task<Void, Never>] = [:]
@@ -968,6 +969,40 @@ struct LimitSample: Identifiable, Equatable {
                 await applyBadge()
             }
         }
+    }
+
+    /// Every given thread (`SummaryEntry.id` keys), one request after another.
+    func markAllRead(_ keys: [String], profiles: [ConnectionProfile], preferring current: ConnectionProfile? = nil) async {
+        let serverActivity = ServerActivity.shared.begin("Отмечаю прочитанным…")
+        defer { serverActivity.end() }
+        for key in keys {
+            let parts: [String] = key.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
+            guard parts.count == 3,
+                  let profile = Self.route(gatewayID: parts[0], in: profiles, preferring: current) else { continue }
+            await sendMarkRead(profile: profile, targetID: parts[1], threadID: parts[2], entry: key)
+        }
+    }
+
+    func isUnread(_ item: FeedItem) -> Bool {
+        let gateway: String = item.gatewayID.lowercased()
+        var threadUnread: Int?
+        if let thread = item.threadID, unreadTotals[gateway] != nil {
+            threadUnread = unreadCount([gateway, item.targetID, thread].joined(separator: "\n"))
+        }
+        return feedRead.isUnread(item, threadUnread: threadUnread)
+    }
+
+    var unreadFeedCount: Int { feed.filter { isUnread($0) }.count }
+
+    func markFeedRead(_ items: [FeedItem]) {
+        feedRead.markOpened(items)
+        feedRead.save()
+    }
+
+    func markWholeFeedRead() {
+        guard let newest = feed.map(\.at).max() else { return }
+        feedRead.markAll(through: newest)
+        feedRead.save()
     }
 
     /// The app icon badge follows `summary.unread` when at least one gateway supports it;

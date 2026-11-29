@@ -61,6 +61,32 @@ final class MachinesAndNotificationsTests: XCTestCase {
         XCTAssertEqual(ServerActivity.banner(for: operations, now: start.addingTimeInterval(7))?.slow, true)
     }
 
+    func testNotificationReadStateAndRetap() throws {
+        func item(_ number: Int, _ event: String, thread: String?) throws -> FeedItem {
+            var row: [String: Any] = ["id": number, "at": 100 + number, "event": event, "body": "b"]
+            if let thread { row["thread_id"] = thread }
+            return try XCTUnwrap(FeedItem(row, gatewayID: "g"))
+        }
+        let done = try item(1, "done", thread: "t")
+        let autopilot = try item(2, "autopilot", thread: "t")
+        let update = try item(3, "zed_update", thread: nil)
+        var state = FeedReadState()
+        XCTAssertTrue(state.isUnread(done, threadUnread: 1))
+        // The thread was read elsewhere; autopilot reports are not counted per thread.
+        XCTAssertFalse(state.isUnread(done, threadUnread: 0))
+        XCTAssertTrue(state.isUnread(autopilot, threadUnread: 0))
+        state.markOpened([update])
+        XCTAssertFalse(state.isUnread(update, threadUnread: nil))
+        state.markAll(through: autopilot.at)
+        XCTAssertFalse(state.isUnread(autopilot, threadUnread: 0))
+        XCTAssertTrue(state.isUnread(update, threadUnread: nil))
+        XCTAssertTrue(FeedFilter.system.matches(update, unread: false))
+        XCTAssertFalse(FeedFilter.new.matches(update, unread: false))
+        XCTAssertEqual(SummaryScope.all.afterRetap(unreadThreads: 2, newNotifications: 1), .unread)
+        XCTAssertEqual(SummaryScope.all.afterRetap(unreadThreads: 0, newNotifications: 1), .notifications)
+        XCTAssertEqual(SummaryScope.unread.afterRetap(unreadThreads: 2, newNotifications: 0), .all)
+    }
+
     @MainActor func testAlertsWithoutThreadReachTheApp() throws {
         let suite = "notification-test-\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))

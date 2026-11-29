@@ -232,6 +232,74 @@ struct FeedItem: Identifiable, Equatable {
     }
 }
 
+/// Which notifications this iPhone has already shown. A notification about a thread also counts
+/// as read once the thread itself has nothing unread.
+struct FeedReadState: Codable, Equatable {
+    /// Everything up to this moment is read ("Прочитать всё").
+    var through = Date.distantPast
+    /// Newer ones that were opened one by one (`FeedItem.id`), oldest first.
+    var opened: [String] = []
+
+    static let key = "zedlink.feedRead"
+    private static let openedLimit = 500
+    /// Events the gateway also counts per thread (`summary.unread`).
+    private static let threadEvents: Set<String> = ["approval", "input", "done", "error", "stopped"]
+
+    /// `threadUnread`: the thread's `summary.unread` count, nil when the gateway does not count.
+    func isUnread(_ item: FeedItem, threadUnread: Int?) -> Bool {
+        if item.at <= through || opened.contains(item.id) { return false }
+        if item.threadID != nil && threadUnread == 0 && Self.threadEvents.contains(item.event) { return false }
+        return true
+    }
+
+    mutating func markOpened(_ items: [FeedItem]) {
+        for item in items where item.at > through && !opened.contains(item.id) { opened.append(item.id) }
+        if opened.count > Self.openedLimit { opened.removeFirst(opened.count - Self.openedLimit) }
+    }
+
+    mutating func markAll(through date: Date) {
+        through = max(through, date)
+        opened = []
+    }
+
+    static func load(_ defaults: UserDefaults = .standard) -> FeedReadState {
+        defaults.data(forKey: key).flatMap { try? JSONDecoder().decode(FeedReadState.self, from: $0) } ?? FeedReadState()
+    }
+
+    func save(_ defaults: UserDefaults = .standard) {
+        if let data = try? JSONEncoder().encode(self) { defaults.set(data, forKey: Self.key) }
+    }
+}
+
+/// The chips of the notification list.
+enum FeedFilter: String, CaseIterable, Identifiable {
+    case all, new, decisions, done, problems, system
+
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .all: "Все"
+        case .new: "Новые"
+        case .decisions: "Ждут меня"
+        case .done: "Готово"
+        case .problems: "Проблемы"
+        case .system: "Система"
+        }
+    }
+
+    func matches(_ item: FeedItem, unread: Bool) -> Bool {
+        switch self {
+        case .all: true
+        case .new: unread
+        case .decisions: ["approval", "input"].contains(item.event)
+        case .done: item.event == "done"
+        case .problems: ["error", "stopped", "zed_hung"].contains(item.event)
+        case .system: ["autopilot", "zed_update", "zed_hung"].contains(item.event)
+        }
+    }
+}
+
 /// Where a conversation should scroll when it was opened from a notification.
 struct ThreadFocus: Equatable {
     let id = UUID()

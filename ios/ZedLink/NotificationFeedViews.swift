@@ -4,6 +4,7 @@ import SwiftUI
 struct FeedRow: View {
     let item: FeedItem
     var opening = false
+    var unread = false
 
     var body: some View {
         HStack(alignment: .top, spacing: 10) {
@@ -13,12 +14,17 @@ struct FeedRow: View {
             }
             .frame(width: 22)
             VStack(alignment: .leading, spacing: 3) {
-                Text(item.title).font(.subheadline.weight(.medium)).foregroundStyle(ZLTheme.ink).lineLimit(1)
+                Text(item.title).font(.subheadline.weight(unread ? .semibold : .regular))
+                    .foregroundStyle(ZLTheme.ink).lineLimit(1)
                 Text(item.body).font(.footnote).foregroundStyle(ZLTheme.ink).lineLimit(2)
                 Text([item.subtitle, ExtrasFormat.time(item.at)].compactMap { $0 }.joined(separator: " · "))
                     .font(.caption).foregroundStyle(ZLTheme.muted).lineLimit(1)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
+            if unread {
+                Circle().fill(ZLTheme.focus).frame(width: 8, height: 8).padding(.top, 5)
+                    .accessibilityLabel("Новое")
+            }
             Image(systemName: item.threadID == nil ? "doc.text" : "chevron.right")
                 .font(.caption).foregroundStyle(ZLTheme.muted)
         }
@@ -33,11 +39,14 @@ struct FeedRow: View {
 struct FeedButton: View {
     @EnvironmentObject private var session: SessionManager
     @EnvironmentObject private var profiles: ProfileStore
+    @EnvironmentObject private var extras: GatewayExtrasStore
     let item: FeedItem
     @State private var opening = false
 
     var body: some View {
-        Button {
+        let unread: Bool = extras.isUnread(item)
+        return Button {
+            extras.markFeedRead([item])
             guard let threadID = item.threadID else { session.openedAlert = item; return }
             opening = true
             Task {
@@ -49,34 +58,12 @@ struct FeedButton: View {
                 // The thread is gone or unreachable: the text is still readable.
                 if !opened { session.openedAlert = item }
             }
-        } label: { FeedRow(item: item, opening: opening) }
+        } label: { FeedRow(item: item, opening: opening, unread: unread) }
         .buttonStyle(.plain)
         .disabled(opening)
         .listRowBackground(ZLTheme.background)
-    }
-}
-
-/// "Уведомления" in Summary: collapsed to the newest one.
-struct NotificationSummarySection: View {
-    @EnvironmentObject private var extras: GatewayExtrasStore
-    @AppStorage("zedlink.summary.notificationsExpanded") private var expanded = false
-
-    var body: some View {
-        let items: [FeedItem] = extras.feed
-        if !items.isEmpty {
-            Section {
-                ForEach(items.prefix(expanded ? 6 : 1)) { FeedButton(item: $0) }
-                if expanded {
-                    NavigationLink(value: SummaryRoute.notifications) {
-                        Label("Все уведомления", systemImage: "bell").font(.footnote)
-                    }
-                    .listRowBackground(ZLTheme.background)
-                    .accessibilityIdentifier("summary-notifications-all")
-                }
-            } header: {
-                CollapsibleHeader(title: "Уведомления", expanded: $expanded)
-                    .accessibilityIdentifier("summary-notifications")
-            }
+        .swipeActions(edge: .trailing) {
+            if unread { Button("Прочитано") { extras.markFeedRead([item]) }.tint(ZLTheme.focus) }
         }
     }
 }
@@ -101,32 +88,21 @@ struct CollapsibleHeader: View {
     }
 }
 
-/// Every notification of the last 30 days.
-struct NotificationListView: View {
-    @EnvironmentObject private var extras: GatewayExtrasStore
-    @EnvironmentObject private var profiles: ProfileStore
-    @EnvironmentObject private var session: SessionManager
-
-    var body: some View {
-        List {
-            if extras.feed.isEmpty {
-                Text("Уведомлений пока нет.").foregroundStyle(ZLTheme.muted)
-            }
-            ForEach(extras.feed) { FeedButton(item: $0) }
-        }
-        .listStyle(.plain).scrollContentBackground(.hidden).background(ZLTheme.background)
-        .navigationTitle("Уведомления").navigationBarTitleDisplayMode(.inline)
-        .refreshable { await extras.refreshFeed(profiles: profiles.profiles, preferring: session.profile) }
-        .task { await extras.refreshFeed(profiles: profiles.profiles, preferring: session.profile) }
-    }
-}
-
 /// The full text of a notification that leads to no thread.
 struct NotificationTextSheet: View {
     @Environment(\.dismiss) private var dismiss
     @EnvironmentObject private var session: SessionManager
     @EnvironmentObject private var profiles: ProfileStore
+    @EnvironmentObject private var extras: GatewayExtrasStore
     let item: FeedItem
+
+    /// The feed row of this alert (a tapped push carries no feed id).
+    private var feedRows: [FeedItem] {
+        extras.feed.filter { row in
+            row.gatewayID.caseInsensitiveCompare(item.gatewayID) == .orderedSame && row.title == item.title
+                && abs(row.at.timeIntervalSince(item.at)) < 120
+        }
+    }
 
     var body: some View {
         NavigationStack {
@@ -156,5 +132,6 @@ struct NotificationTextSheet: View {
             .toolbar { ToolbarItem(placement: .topBarTrailing) { Button("Закрыть") { dismiss() } } }
         }
         .presentationDetents([.medium, .large])
+        .onAppear { extras.markFeedRead(feedRows) }
     }
 }

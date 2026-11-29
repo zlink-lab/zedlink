@@ -15,6 +15,7 @@ import SwiftUI
     @State private var sessionsPath: [String] = []
     /// The Summary tab's own stack: threads opened from Summary or a push pop back to Summary.
     @State private var summaryPath: [SummaryRoute] = []
+    @State private var summaryScope = SummaryScope.all
     @State private var connectionDraft = ConnectionDraft()
     @State private var showingConnections = false
 
@@ -26,10 +27,22 @@ import SwiftUI
         }
     }
 
+    /// A second tap on "Сводка" opens what is unread, the next one returns to everything.
+    private var tabSelection: Binding<Int> {
+        Binding(get: { selectedTab }, set: { tab in
+            if tab == 1 && selectedTab == 1 {
+                if !summaryPath.isEmpty { summaryPath = [] }
+                else { summaryScope = summaryScope.afterRetap(unreadThreads: extras.unread.count,
+                                                              newNotifications: extras.unreadFeedCount) }
+            }
+            selectedTab = tab
+        })
+    }
+
     var body: some Scene {
         WindowGroup {
-            TabView(selection: $selectedTab) {
-                SummaryView(path: $summaryPath)
+            TabView(selection: tabSelection) {
+                SummaryView(path: $summaryPath, scope: $summaryScope)
                     .tabItem { Label("Сводка", systemImage: "list.bullet.rectangle") }.tag(1)
                     .badge(extras.unreadTotal)
                 SessionsView(navigationPath: $sessionsPath)

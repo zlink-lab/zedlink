@@ -9,7 +9,6 @@ enum SummaryRoute: Hashable {
     case autopilotHistory
     case autopilotSettings
     case machine(String)
-    case notifications
 }
 
 /// "Сводка": recent threads across every saved connection, host and workspace, newest first.
@@ -22,6 +21,9 @@ struct SummaryView: View {
     @EnvironmentObject private var library: SessionLibrary
     @State private var infoThread: ThreadRef?
     @Binding var path: [SummaryRoute]
+    /// "Все", the unread threads or the notifications; a second tap on the tab switches it too.
+    @Binding var scope: SummaryScope
+    @State private var feedFilter = FeedFilter.all
     @State private var search = ""
     @State private var historyLimit = 40
     @State private var opening: String?
@@ -51,17 +53,29 @@ struct SummaryView: View {
     var body: some View {
         NavigationStack(path: $path) {
             List {
-                limitsSection
-                machinesSection
-                statusSection
-                NotificationSummarySection()
-                pinnedSection
-                AutopilotSummarySection()
-                statisticsLink
-                recentSection
-                historySection
+                switch scope {
+                case .all:
+                    limitsSection
+                    machinesSection
+                    statusSection
+                    pinnedSection
+                    AutopilotSummarySection()
+                    statisticsLink
+                    recentSection
+                    historySection
+                case .unread:
+                    openIssueRow
+                    unreadSection
+                case .notifications:
+                    openIssueRow
+                    NotificationInbox(filter: $feedFilter, search: search)
+                }
             }
             .listStyle(.plain).scrollContentBackground(.hidden).background(ZLTheme.background)
+            .safeAreaInset(edge: .top, spacing: 0) {
+                SummaryScopeBar(scope: $scope, unreadThreads: unreadKeys.count,
+                                newNotifications: extras.unreadFeedCount)
+            }
             .sheet(item: $infoThread) { ThreadInfoSheet(ref: $0) }
             .sheet(item: $session.openedAlert) { NotificationTextSheet(item: $0) }
             .searchable(text: $search, prompt: "Search all connections")
@@ -91,7 +105,6 @@ struct SummaryView: View {
                 case .autopilotHistory: AutopilotHistoryView(scope: AutopilotHistoryScope())
                 case .autopilotSettings: AutopilotSettingsView()
                 case .machine(let machineID): MachineDetailView(machineID: machineID)
-                case .notifications: NotificationListView()
                 }
             }
         }
@@ -145,6 +158,18 @@ struct SummaryView: View {
             Text("Pair a gateway in Settings › Connections to see its threads here.")
                 .font(.subheadline).foregroundStyle(ZLTheme.muted)
         }
+        openIssueRow
+        ForEach(summary.issues.keys.sorted(), id: \.self) { name in
+            Label("\(name): \(summary.issues[name] ?? "") · showing last known", systemImage: "wifi.exclamationmark")
+                .font(.caption).foregroundStyle(ZLTheme.warning)
+        }
+        if summary.entries.isEmpty && !profiles.profiles.isEmpty {
+            Text(summary.refreshing ? "Loading threads from your connections…" : "No threads yet.")
+                .font(.subheadline).foregroundStyle(ZLTheme.muted)
+        }
+    }
+
+    @ViewBuilder private var openIssueRow: some View {
         if !openIssue.isEmpty {
             Button { openIssue = "" } label: {
                 Label(openIssue, systemImage: "exclamationmark.triangle")
@@ -154,14 +179,44 @@ struct SummaryView: View {
             .buttonStyle(.plain)
             .accessibilityHint("Скрывает сообщение")
         }
-        ForEach(summary.issues.keys.sorted(), id: \.self) { name in
-            Label("\(name): \(summary.issues[name] ?? "") · showing last known", systemImage: "wifi.exclamationmark")
-                .font(.caption).foregroundStyle(ZLTheme.warning)
+    }
+
+    /// Every thread with unread events, also one the list no longer knows.
+    private var unreadKeys: [String] { extras.unread.filter { $0.value > 0 }.keys.sorted() }
+
+    @ViewBuilder private var unreadSection: some View {
+        let rows: [SummaryEntry] = matching.filter { extras.unreadCount($0.id) > 0 }
+        let known: Set<String> = Set(summary.entries.map(\.id))
+        let unknown: Int = unreadKeys.filter { !known.contains($0) }.count
+        if unreadKeys.isEmpty {
+            Text("Всё прочитано.").font(.subheadline).foregroundStyle(ZLTheme.muted)
+                .listRowBackground(ZLTheme.background)
+        } else {
+            Section {
+                ForEach(rows) { entry in
+                    row(entry)
+                        .swipeActions(edge: .trailing) {
+                            Button("Прочитано") { markRead([entry.id]) }.tint(ZLTheme.focus)
+                        }
+                }
+                if unknown > 0 {
+                    Text("Ещё тредов, которых нет в списке: \(unknown)")
+                        .font(.footnote).foregroundStyle(ZLTheme.muted)
+                        .listRowBackground(ZLTheme.background)
+                }
+                // With a search, only what is shown.
+                Button(search.isEmpty ? "Прочитать всё" : "Прочитать найденное", systemImage: "checkmark.circle") {
+                    markRead(search.isEmpty ? unreadKeys : rows.map(\.id))
+                }
+                .font(.footnote)
+                .listRowBackground(ZLTheme.background)
+                .accessibilityIdentifier("summary-mark-all-read")
+            } header: { SectionLabel("Непрочитанные · \(unreadKeys.count)") }
         }
-        if summary.entries.isEmpty && !profiles.profiles.isEmpty {
-            Text(summary.refreshing ? "Loading threads from your connections…" : "No threads yet.")
-                .font(.subheadline).foregroundStyle(ZLTheme.muted)
-        }
+    }
+
+    private func markRead(_ keys: [String]) {
+        Task { await extras.markAllRead(keys, profiles: profiles.profiles, preferring: session.profile) }
     }
 
     @ViewBuilder private var pinnedSection: some View {
