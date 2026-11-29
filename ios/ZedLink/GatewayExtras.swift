@@ -1023,7 +1023,7 @@ struct LimitSample: Identifiable, Equatable {
     func gatewayUpdate(profile: ConnectionProfile, action: String) async throws -> [String: Any] {
         let serverActivity = ServerActivity.shared.begin("Проверяю обновления…")
         defer { serverActivity.end() }
-        try await makeClient(profile).rpc("gateway.update", params: ["action": action])
+        return try await makeClient(profile).rpc("gateway.update", params: ["action": action])
     }
 
     // MARK: Autopilot actions
