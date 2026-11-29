@@ -30,6 +30,42 @@ enum DictationLanguage {
     }
 }
 
+/// Keeps everything said during one dictation. After a pause the recognizer starts its
+/// transcription over, so finished utterances are stored here and new ones go after them.
+struct DictationTranscript {
+    private var pieces: [String] = []
+    private var partial = ""
+
+    var text: String { (pieces + [partial]).filter { !$0.isEmpty }.joined(separator: " ") }
+
+    mutating func add(_ incoming: String, endsUtterance: Bool, isFinal: Bool) {
+        let incoming = incoming.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !incoming.isEmpty else {
+            if endsUtterance { commit() }
+            return
+        }
+        // The closing result may repeat the utterance that was just stored.
+        if isFinal, partial.isEmpty, let last = pieces.last, Self.words(last) == Self.words(incoming) { return }
+        // Fallback for a restart that arrived without an end-of-utterance mark.
+        let old = Self.words(partial), new = Self.words(incoming)
+        if old.count >= 3, incoming.count * 2 < partial.count, old.first != new.first { commit() }
+        // Some iOS versions return the whole session text: do not append it twice.
+        let stored = Self.words(pieces.joined(separator: " "))
+        if stored.count >= 3, new.starts(with: stored) { pieces = [] }
+        partial = incoming
+        if endsUtterance { commit() }
+    }
+
+    private mutating func commit() {
+        if !partial.isEmpty { pieces.append(partial) }
+        partial = ""
+    }
+
+    private static func words(_ value: String) -> [String] {
+        value.lowercased().split { !$0.isLetter && !$0.isNumber }.map(String.init)
+    }
+}
+
 @MainActor
 private final class DraftDictation: ObservableObject {
     @Published var listening = false
@@ -45,6 +81,9 @@ private final class DraftDictation: ObservableObject {
     private var generation = UUID()
     private var finishTimeout: Task<Void, Never>?
     private var audioActive = false
+    private var history = DictationTranscript()
+    /// Whether the current request has returned any text.
+    private var heard = false
 
     func start() async {
         guard !starting, !finishing else { return }
@@ -71,32 +110,52 @@ private final class DraftDictation: ObservableObject {
             return
         }
         self.recognizer = recognizer
-        transcript = ""; issue = ""
+        transcript = ""; issue = ""; history = DictationTranscript()
         do {
             let audio = AVAudioSession.sharedInstance()
             try audio.setCategory(.record, mode: .measurement)
             try audio.setActive(true)
             audioActive = true
-            let request = SFSpeechAudioBufferRecognitionRequest()
-            // Prefer on-device recognition; otherwise Apple's speech service transcribes the audio.
-            request.requiresOnDeviceRecognition = recognizer.supportsOnDeviceRecognition
-            request.shouldReportPartialResults = true
-            self.request = request
-            let node = engine.inputNode
-            let format = node.outputFormat(forBus: 0)
-            guard format.sampleRate > 0 else { throw NSError(domain: "Dictation", code: 1, userInfo: [NSLocalizedDescriptionKey: "Microphone is unavailable."]) }
-            node.installTap(onBus: 0, bufferSize: 1024, format: format) { buffer, _ in request.append(buffer) }
-            tapped = true
-            engine.prepare(); try engine.start(); listening = true
-            task = recognizer.recognitionTask(with: request) { [weak self] result, error in
-                Task { @MainActor in
-                    guard let self, self.generation == current else { return }
-                    if let result { self.transcript = result.bestTranscription.formattedString }
-                    if let error { self.issue = error.localizedDescription }
-                    if result?.isFinal == true || error != nil { self.stop() }
+            try listen(with: recognizer, session: current)
+            listening = true
+        } catch { issue = error.localizedDescription; stop() }
+    }
+    /// Starts one recognition request; called again if iOS closes it while the user is still dictating.
+    private func listen(with recognizer: SFSpeechRecognizer, session current: UUID) throws {
+        let request = SFSpeechAudioBufferRecognitionRequest()
+        // Prefer on-device recognition; otherwise Apple's speech service transcribes the audio.
+        request.requiresOnDeviceRecognition = recognizer.supportsOnDeviceRecognition
+        request.shouldReportPartialResults = true
+        self.request = request
+        let node = engine.inputNode
+        let format = node.outputFormat(forBus: 0)
+        guard format.sampleRate > 0 else { throw NSError(domain: "Dictation", code: 1, userInfo: [NSLocalizedDescriptionKey: "Microphone is unavailable."]) }
+        if tapped { node.removeTap(onBus: 0); tapped = false }
+        node.installTap(onBus: 0, bufferSize: 1024, format: format) { buffer, _ in request.append(buffer) }
+        tapped = true
+        if !engine.isRunning { engine.prepare(); try engine.start() }
+        heard = false
+        task = recognizer.recognitionTask(with: request) { [weak self] result, error in
+            Task { @MainActor in
+                // Late callbacks from a replaced request are ignored.
+                guard let self, self.generation == current, self.request === request else { return }
+                if let result {
+                    let text = result.bestTranscription.formattedString
+                    if !text.isEmpty { self.heard = true }
+                    self.history.add(text, endsUtterance: result.isFinal || result.speechRecognitionMetadata != nil, isFinal: result.isFinal)
+                    self.transcript = self.history.text
+                }
+                if let error {
+                    // Stopping during silence is not a failure if text was already captured.
+                    if !(self.finishing && !self.transcript.isEmpty) { self.issue = error.localizedDescription }
+                    self.stop()
+                } else if result?.isFinal == true {
+                    guard self.listening, self.heard else { self.stop(); return }
+                    do { try self.listen(with: recognizer, session: current) }
+                    catch { self.issue = error.localizedDescription; self.stop() }
                 }
             }
-        } catch { issue = error.localizedDescription; stop() }
+        }
     }
     func finish() {
         guard listening, !finishing else { return }
