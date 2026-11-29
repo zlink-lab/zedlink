@@ -218,6 +218,12 @@ struct GatewayClient {
         return object
     }
 
+    /// The running gateway's release (`gateway-v8+<commit>`); nil on gateways that do not say.
+    func gatewayBuild() async throws -> String? {
+        let object = try await call("/v1/gateway", at: activeEndpoint, freshTransport: true)
+        return object["build"] as? String
+    }
+
     /// The `gateway_id` at one exact address (the connection editor's "Test" buttons).
     func gatewayID(at endpoint: String) async throws -> String {
         let object = try await call("/v1/gateway", at: endpoint, freshTransport: true)
