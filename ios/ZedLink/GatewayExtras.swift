@@ -904,6 +904,18 @@ struct LimitSample: Identifiable, Equatable {
         try? await UNUserNotificationCenter.current().setBadgeCount(unreadTotal)
     }
 
+    // MARK: Updates
+
+    func gatewayBuild(profile: ConnectionProfile) async throws -> String? {
+        try await makeClient(profile).gatewayBuild()
+    }
+
+    /// `gateway.update`: `check` also makes the computer look for a new Zed; `install` restarts
+    /// the gateway into the newest release.
+    func gatewayUpdate(profile: ConnectionProfile, action: String) async throws -> [String: Any] {
+        try await makeClient(profile).rpc("gateway.update", params: ["action": action])
+    }
+
     // MARK: Autopilot actions
 
     @discardableResult

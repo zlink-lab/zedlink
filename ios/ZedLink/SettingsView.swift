@@ -40,6 +40,7 @@ struct SettingsView: View {
                     NavigationLink("Diagnostics") { ConnectionDiagnosticsView() }
                     NavigationLink("Resume timing") { ResumeTimingView() }
                 }
+                VersionsSection()
                 Section {
                     NavigationLink("Help & about") { SettingsHelpView() }
                 }
@@ -81,15 +82,165 @@ private struct ZedSettingsRow: View {
                 Text(session.zedIssue).font(.caption).foregroundStyle(ZLTheme.danger)
                     .fixedSize(horizontal: false, vertical: true)
             }
-            if let update = session.zedStatus?.update {
-                ZedUpdateRow(update: update)
-            }
             if session.canControlZed {
                 ZedControlButton()
             } else if session.zedStatus != nil {
                 Text("Запуск и перезапуск не настроены на gateway.").font(.caption).foregroundStyle(ZLTheme.muted)
             }
         }.padding(.vertical, 4)
+    }
+}
+
+/// Versions of the app, the gateway and Zed, with one button that checks for updates and says
+/// next to each version where it stands.
+private struct VersionsSection: View {
+    @EnvironmentObject private var session: SessionManager
+    @EnvironmentObject private var extras: GatewayExtrasStore
+    @State private var build: String?
+    @State private var gatewayStatus = ""
+    @State private var updateAvailable = false
+    @State private var zedStatus = ""
+    @State private var busy = false
+
+    var body: some View {
+        Section("Версии и обновления") {
+            VStack(alignment: .leading, spacing: 4) {
+                LabeledContent("Приложение", value: appVersion)
+                Text("Новые сборки приходят через TestFlight.").font(.caption).foregroundStyle(ZLTheme.muted)
+            }
+            VStack(alignment: .leading, spacing: 4) {
+                LabeledContent("Gateway", value: build.map(Self.short) ?? "—")
+                if !gatewayStatus.isEmpty {
+                    Text(gatewayStatus).font(.caption)
+                        .foregroundStyle(updateAvailable ? ZLTheme.warning : ZLTheme.muted)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .accessibilityIdentifier("settings-gateway-update")
+                }
+                if updateAvailable {
+                    Button("Обновить gateway") { Task { await install() } }
+                        .font(.caption).buttonStyle(.bordered).disabled(busy)
+                }
+            }
+            VStack(alignment: .leading, spacing: 4) {
+                Text("Zed").foregroundStyle(ZLTheme.ink)
+                if let update = session.zedStatus?.update { ZedUpdateRow(update: update) }
+                else { Text("Gateway не сообщает версию Zed.").font(.caption).foregroundStyle(ZLTheme.muted) }
+                if !zedStatus.isEmpty {
+                    Text(zedStatus).font(.caption).foregroundStyle(ZLTheme.muted)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            Button { Task { await check() } } label: {
+                HStack {
+                    Text("Проверить обновления")
+                    Spacer()
+                    if busy { ProgressView().controlSize(.small) }
+                }
+            }
+            .disabled(busy || session.profile == nil || session.demoPreview)
+            .accessibilityIdentifier("settings-check-updates")
+        }
+        .task(id: session.profile?.gatewayID ?? "") {
+            build = nil; gatewayStatus = ""; zedStatus = ""; updateAvailable = false
+            guard let profile = session.profile, !session.demoPreview else { return }
+            build = try? await extras.gatewayBuild(profile: profile)
+        }
+    }
+
+    private var appVersion: String {
+        let info = Bundle.main.infoDictionary
+        let version = info?["CFBundleShortVersionString"] as? String ?? "—"
+        let number = info?["CFBundleVersion"] as? String ?? "—"
+        return "\(version) (\(number))"
+    }
+
+    /// `gateway-v8+0123abcd` → `v8`.
+    private static func short(_ build: String) -> String {
+        let tag = build.split(separator: "+").first.map(String.init) ?? build
+        return tag.hasPrefix("gateway-") ? String(tag.dropFirst(8)) : tag
+    }
+
+    /// True while the selected connection is still the one the request was made for.
+    private func isCurrent(_ profile: ConnectionProfile) -> Bool {
+        session.profile?.gatewayID == profile.gatewayID
+    }
+
+    private func check() async {
+        guard let profile = session.profile, !busy else { return }
+        busy = true; updateAvailable = false; zedStatus = ""
+        gatewayStatus = "Проверяю…"
+        defer { busy = false }
+        do {
+            let running: String? = try await extras.gatewayBuild(profile: profile)
+            guard isCurrent(profile) else { return }
+            build = running
+            let result = try await extras.gatewayUpdate(profile: profile, action: "check")
+            guard isCurrent(profile) else { return }
+            let latest: String = (result["latest"] as? String).map(Self.short) ?? "?"
+            switch result["state"] as? String {
+            case "current": gatewayStatus = "Установлена последняя версия."
+            case "available":
+                gatewayStatus = "Доступна \(latest)."
+                updateAvailable = true
+            case "failed_earlier": gatewayStatus = "\(latest) не запустилась при прошлой установке, оставлена текущая."
+            default: gatewayStatus = "Gateway ответил непонятно."
+            }
+            if result["zed_checked"] as? Bool == true {
+                zedStatus = "Ищу новый Zed на компьютере…"
+                try? await Task.sleep(for: .seconds(15))
+                _ = await session.refreshZedStatus()
+                guard isCurrent(profile) else { return }
+                zedStatus = session.zedStatus?.update?.pendingTag == nil
+                    ? "Новой версии пока не видно. Если она есть, то появится здесь после загрузки." : ""
+            } else {
+                zedStatus = "Автообновление Zed на компьютере не настроено."
+            }
+        } catch {
+            guard isCurrent(profile) else { return }
+            gatewayStatus = Self.failureText(error)
+        }
+    }
+
+    private func install() async {
+        guard let profile = session.profile, !busy else { return }
+        busy = true
+        defer { busy = false }
+        let previous: String? = build
+        do {
+            _ = try await extras.gatewayUpdate(profile: profile, action: "install")
+        } catch {
+            if isCurrent(profile) { gatewayStatus = Self.failureText(error) }
+            return
+        }
+        updateAvailable = false
+        gatewayStatus = "Устанавливаю, gateway перезапустится…"
+        for _ in 0..<20 {
+            do { try await Task.sleep(for: .seconds(3)) } catch { return }
+            // Unreachable while it restarts.
+            let now: String? = try? await extras.gatewayBuild(profile: profile)
+            guard isCurrent(profile) else { return }
+            if let now, now != previous {
+                build = now
+                gatewayStatus = "Обновлён до \(Self.short(now))."
+                return
+            }
+        }
+        gatewayStatus = "Версия пока не изменилась. Проверьте ещё раз позже или посмотрите журнал на компьютере."
+    }
+
+    private static func failureText(_ error: Error) -> String {
+        if GatewayFailure.isUnsupported(error) {
+            return "Этот gateway ещё не умеет проверять обновления. Один раз обновите его на компьютере."
+        }
+        if case GatewayFailure.native(let code) = error {
+            switch code {
+            case "UPDATER_MISSING": return "Gateway установлен вручную: обновление из приложения недоступно."
+            case "UPDATE_UNIT_MISSING": return "На компьютере не настроена служба обновления gateway."
+            case "UPDATE_CHECK_FAILED": return "Не удалось получить список версий с GitHub."
+            default: break
+            }
+        }
+        return error.localizedDescription
     }
 }
 
