@@ -248,6 +248,23 @@ struct NativeEntryMeta: Equatable {
     }
 }
 
+/// When a transcript entry appeared and last changed, as the gateway saw it.
+struct NativeEntryTime: Codable, Equatable {
+    let at: Date
+    let updatedAt: Date
+
+    static func page(_ raw: Any?) -> [Int: NativeEntryTime] {
+        var times: [Int: NativeEntryTime] = [:]
+        for row in raw as? [[String: Any]] ?? [] {
+            guard let index = row["index"] as? Int, let at = row["at"] as? Double,
+                  let updated = row["updated_at"] as? Double else { continue }
+            times[index] = NativeEntryTime(at: Date(timeIntervalSince1970: at),
+                                           updatedAt: Date(timeIntervalSince1970: updated))
+        }
+        return times
+    }
+}
+
 struct NativeQueueEntry: Identifiable, Equatable {
     let id: Int
     let preview: String
@@ -473,6 +490,8 @@ struct ThreadSnapshot: Equatable {
     let subagents: [NativeSubagent]
     var agentError: NativeAgentError? = nil
     var entryMeta: [NativeEntryMeta?] = []
+    /// By entry index; entries from before the gateway recorded times have none.
+    var entryTimes: [Int: NativeEntryTime] = [:]
 
     var isBusy: Bool { status == "Generating" || currentTurnID != nil }
 }

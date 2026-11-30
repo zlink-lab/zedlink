@@ -11,6 +11,8 @@ struct CachedConversation: Codable, Identifiable {
     let entryStartIndex: Int
     let totalEntries: Int
     let updatedAt: Date
+    /// Absent in copies saved by earlier versions.
+    var entryTimes: [Int: NativeEntryTime]? = nil
 
     var id: String { [gatewayID, targetID, threadID].joined(separator: "\n") }
 
@@ -33,6 +35,8 @@ struct CachedConversation: Codable, Identifiable {
         self.entryStartIndex = snapshot.entryStartIndex + snapshot.entries.count - suffix.count
         self.totalEntries = snapshot.totalEntries
         self.updatedAt = updatedAt
+        let first = entryStartIndex
+        entryTimes = snapshot.entryTimes.filter { $0.key >= first }
     }
 
     var displaySnapshot: ThreadSnapshot { displaySnapshot(visibleCount: 24) }
@@ -44,7 +48,8 @@ struct CachedConversation: Codable, Identifiable {
                        instanceID: "", epoch: "", lastSequence: 0, entries: visible,
                        entryStartIndex: visibleStart, totalEntries: totalEntries,
                        hasOlderEntries: visibleStart > 0, activityEntries: [], truncated: visibleStart > 0,
-                       activityTruncated: false, pendingApprovals: [], rewindPoints: [], subagents: [])
+                       activityTruncated: false, pendingApprovals: [], rewindPoints: [], subagents: [],
+                       entryTimes: entryTimes ?? [:])
     }
 }
 
@@ -117,7 +122,8 @@ actor ConversationCache {
             if previous.title == conversation.title,
                previous.entryStartIndex == conversation.entryStartIndex,
                previous.totalEntries == conversation.totalEntries,
-               previous.entries == conversation.entries { return }
+               previous.entries == conversation.entries,
+               previous.entryTimes == conversation.entryTimes { return }
         }
         next.removeAll { $0.id == conversation.id }
         next.insert(conversation, at: 0)

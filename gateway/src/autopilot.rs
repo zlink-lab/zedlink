@@ -117,6 +117,37 @@ impl Sequence {
         let index = self.position as usize % self.messages.len();
         self.messages.get(index).map(String::as_str)
     }
+
+    /// This series with a new plan. Finished cycles stay finished; `next_step` is the message of
+    /// the current cycle that goes out next (the message count itself: the next cycle starts),
+    /// by default the same step as before. None when the new plan has nothing left to send.
+    fn replanned(&self, mut plan: Sequence, next_step: Option<u32>) -> Option<Sequence> {
+        let old_count = u32::try_from(self.messages.len()).ok()?.max(1);
+        let count = u32::try_from(plan.messages.len()).ok()?;
+        let step = next_step.unwrap_or(self.position % old_count);
+        if next_step.is_some_and(|step| step > count) {
+            return None;
+        }
+        plan.position = (self.position / old_count)
+            .checked_mul(count)?
+            .checked_add(step.min(count))?;
+        plan.text()?;
+        Some(plan)
+    }
+}
+
+/// A new plan for a waiting series, made against the step the phone was showing.
+struct SeriesEdit {
+    plan: Sequence,
+    position: u32,
+    next_step: Option<u32>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum EditError {
+    /// The series moved on since the phone read it.
+    Changed,
+    Invalid,
 }
 
 impl Job {
@@ -149,6 +180,26 @@ impl Job {
             self.attempts = 0;
         }
         self.reason = "user".to_owned();
+    }
+
+    /// Replaces the plan of a series and, with `at`, moves its next message.
+    fn replan(&mut self, edit: SeriesEdit, at: Option<i64>) -> Result<(), EditError> {
+        let sequence = self.sequence.as_ref().ok_or(EditError::Invalid)?;
+        if sequence.position != edit.position {
+            return Err(EditError::Changed);
+        }
+        let next = sequence
+            .replanned(edit.plan, edit.next_step)
+            .ok_or(EditError::Invalid)?;
+        let text = next.text().ok_or(EditError::Invalid)?.to_owned();
+        if text != self.text {
+            self.text = text;
+            // The bridge refuses a reused id with different content.
+            self.request_id = format!("autopilot:{}", Uuid::new_v4());
+        }
+        self.sequence = Some(next);
+        self.edit(None, at);
+        Ok(())
     }
 
     /// Moves a series to its next step; false when there is none.
@@ -202,6 +253,8 @@ pub(super) struct Runtime {
     exempt_until: HashMap<String, Instant>,
     /// `target:thread` → the turn a hard stop already cancelled.
     stopped_turns: HashMap<String, u64>,
+    /// Request ids of series steps whose "waits for you" push was sent.
+    asked_user: HashSet<String>,
     /// `target:thread` → the reset whose hard-stop push was sent.
     stop_pushed: HashMap<String, i64>,
 }
@@ -216,6 +269,32 @@ pub(super) struct AutopilotState {
     pub(super) jobs: Vec<Job>,
     pub(super) threads: Vec<ThreadFlags>,
     pub(super) log: Vec<LogEntry>,
+    /// Series whose last message went out and whose completion is not announced yet.
+    pub(super) finished_series: Vec<FinishedSeries>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub(super) struct FinishedSeries {
+    pub(super) target_id: String,
+    pub(super) thread_id: String,
+    pub(super) at: i64,
+    pub(super) messages: u64,
+}
+
+/// An idle thread this long after the last message has finished it, even if no turn was seen.
+const SERIES_SETTLE: i64 = 60;
+/// A completion that could not be announced for this long is forgotten.
+const SERIES_ANNOUNCE_TTL: i64 = 86_400;
+
+/// How a thread's series changes the "turn finished" alerts.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum SeriesAlert {
+    /// No series says anything about this moment.
+    Usual,
+    /// A step of a running series finished: nobody needs to know yet.
+    Silent,
+    /// All cycles are done: announce it once.
+    Completed(u64),
 }
 
 fn today() -> String {
@@ -234,6 +313,51 @@ fn default_flags(target_id: &str, thread_id: &str, day: &str) -> ThreadFlags {
 }
 
 impl AutopilotState {
+    /// Decides about one monitor observation of a thread, and forgets an announced series.
+    fn series_alert(
+        &mut self,
+        target_id: &str,
+        thread_id: &str,
+        event: Option<NotificationEvent>,
+        settled_idle: bool,
+        now: i64,
+    ) -> SeriesAlert {
+        self.finished_series
+            .retain(|series| now - series.at < SERIES_ANNOUNCE_TTL);
+        let running = self.jobs.iter().any(|job| {
+            job.target_id == target_id
+                && job.thread_id == thread_id
+                && job
+                    .sequence
+                    .as_ref()
+                    .is_some_and(|sequence| sequence.position > 0)
+        });
+        if running {
+            return if event == Some(NotificationEvent::Done) {
+                SeriesAlert::Silent
+            } else {
+                SeriesAlert::Usual
+            };
+        }
+        let Some(index) = self
+            .finished_series
+            .iter()
+            .position(|series| series.target_id == target_id && series.thread_id == thread_id)
+        else {
+            return SeriesAlert::Usual;
+        };
+        match event {
+            Some(NotificationEvent::Done) => {}
+            None if settled_idle && now - self.finished_series[index].at >= SERIES_SETTLE => {}
+            // The last turn was cut short: its own alert says so.
+            Some(NotificationEvent::Stopped(_)) => {
+                self.finished_series.remove(index);
+                return SeriesAlert::Usual;
+            }
+            _ => return SeriesAlert::Usual,
+        }
+        SeriesAlert::Completed(self.finished_series.remove(index).messages)
+    }
     /// A thread without a record is on (wave 3 §6.1).
     pub(super) fn auto_continue(&self, target_id: &str, thread_id: &str) -> bool {
         self.flags(target_id, thread_id)
@@ -402,6 +526,26 @@ pub(super) fn parse_sequence(params: &Value) -> Option<Sequence> {
         cycles: number("cycles", 1, 1..=MAX_SEQUENCE_CYCLES)?,
         position: 0,
         pause_minutes: number("pause_minutes", 0, 0..=MAX_SEQUENCE_PAUSE_MINUTES)?,
+    })
+}
+
+/// `autopilot.update` with `messages`: the whole plan (`cycles` is required), the `position`
+/// the phone edited and optionally the `next_step` of the current cycle.
+fn parse_series_edit(params: &Value) -> Option<SeriesEdit> {
+    let number = |name: &str| {
+        params[name]
+            .as_u64()
+            .and_then(|value| u32::try_from(value).ok())
+    };
+    number("cycles")?;
+    let next_step = match params.get("next_step").filter(|value| !value.is_null()) {
+        None => None,
+        Some(_) => Some(number("next_step")?),
+    };
+    Some(SeriesEdit {
+        plan: parse_sequence(params)?,
+        position: number("position")?,
+        next_step,
     })
 }
 
@@ -1297,6 +1441,13 @@ impl Gateway {
             } => {
                 let exhausted = counted && job.attempts + 1 >= MAX_DEFERS;
                 self.mutate_persisted(|state| {
+                    // Moved or rewritten while this attempt ran: the user's change stands.
+                    if state.autopilot.jobs.iter().any(|item| {
+                        item.job_id == job.job_id
+                            && (item.at != job.at || item.request_id != job.request_id)
+                    }) {
+                        return;
+                    }
                     if exhausted {
                         state
                             .autopilot
@@ -1336,17 +1487,74 @@ impl Gateway {
         }
     }
 
+    /// Monitor hook: whether a series silences this alert or ends with this observation.
+    pub(super) async fn autopilot_series_alert(
+        &self,
+        target_id: &str,
+        thread_id: &str,
+        event: Option<NotificationEvent>,
+        settled_idle: bool,
+    ) -> SeriesAlert {
+        {
+            let persisted = self.0.persisted.lock().await;
+            let autopilot = &persisted.autopilot;
+            // Nothing to decide, nothing to save: this runs for every thread on every poll.
+            if autopilot.finished_series.is_empty()
+                && !autopilot.jobs.iter().any(|job| job.sequence.is_some())
+            {
+                return SeriesAlert::Usual;
+            }
+            let mut next = autopilot.clone();
+            let alert = next.series_alert(target_id, thread_id, event, settled_idle, now_seconds());
+            if next.finished_series == autopilot.finished_series {
+                return alert;
+            }
+        }
+        let now = now_seconds();
+        self.change_persisted(|state| {
+            let before = state.autopilot.finished_series.len();
+            let alert =
+                state
+                    .autopilot
+                    .series_alert(target_id, thread_id, event, settled_idle, now);
+            (state.autopilot.finished_series.len() != before, alert)
+        })
+        .await
+    }
+
     /// A delivered job goes away; a series moves to its next step under the same `job_id`.
     async fn complete_step(&self, job: &Job) {
         let now = now_seconds();
         self.mutate_persisted(|state| {
             let jobs = &mut state.autopilot.jobs;
-            if let Some(index) = jobs.iter().position(|item| item.job_id == job.job_id)
-                && !jobs[index].advance(now)
-            {
-                jobs.remove(index);
+            if let Some(index) = jobs.iter().position(|item| item.job_id == job.job_id) {
+                let item = &mut jobs[index];
+                if item.sequence.is_some() && item.request_id != job.request_id {
+                    // The waiting message was replaced while the old one was on its way:
+                    // the new one is still to be sent.
+                    let pause = item
+                        .sequence
+                        .as_ref()
+                        .map_or(0, |sequence| i64::from(sequence.pause_minutes) * 60);
+                    item.at = item.at.max(now + pause.max(SEQUENCE_RECHECK));
+                } else if !item.advance(now) {
+                    let finished = jobs.remove(index);
+                    if let Some(sequence) = finished.sequence {
+                        let series = &mut state.autopilot.finished_series;
+                        series.retain(|item| {
+                            item.target_id != finished.target_id
+                                || item.thread_id != finished.thread_id
+                        });
+                        series.push(FinishedSeries {
+                            target_id: finished.target_id,
+                            thread_id: finished.thread_id,
+                            at: now,
+                            messages: sequence.messages.len() as u64 * u64::from(sequence.cycles),
+                        });
+                    }
+                }
             }
-            jobs.sort_by_key(|item| item.at);
+            state.autopilot.jobs.sort_by_key(|item| item.at);
         })
         .await;
     }
@@ -1497,7 +1705,16 @@ impl Gateway {
             })
             .unwrap_or(0);
         if !pending_approval_keys(&snapshot).is_empty() || inputs > 0 {
-            if job.attempts == 0 {
+            // A series never counts attempts, so it remembers that it already asked.
+            let first = if job.sequence.is_some() {
+                self.0
+                    .autopilot_runtime
+                    .lock()
+                    .is_ok_and(|mut runtime| runtime.asked_user.insert(job.request_id.clone()))
+            } else {
+                job.attempts == 0
+            };
+            if first {
                 self.autopilot_push(
                     &job.target_id,
                     &job.thread_id,
@@ -1704,8 +1921,11 @@ impl Gateway {
         })
         .await;
         self.job_log(job, action, "").await;
-        self.autopilot_push(&job.target_id, &job.thread_id, &snapshot, body)
-            .await;
+        // A series is announced once, when all its cycles are done.
+        if !in_series {
+            self.autopilot_push(&job.target_id, &job.thread_id, &snapshot, body)
+                .await;
+        }
         Outcome::Sent
     }
 
@@ -1810,7 +2030,14 @@ impl Gateway {
                         _ => return bad_request(),
                     },
                 };
-                if !run_now && text.is_none() && at.is_none() {
+                let series = match given("messages") {
+                    None => None,
+                    Some(_) => match parse_series_edit(params) {
+                        Some(edit) if !run_now && text.is_none() => Some(edit),
+                        _ => return bad_request(),
+                    },
+                };
+                if !run_now && text.is_none() && at.is_none() && series.is_none() {
                     return bad_request();
                 }
                 let job = self
@@ -1819,17 +2046,26 @@ impl Gateway {
                         let job = jobs.iter_mut().find(|job| job.job_id == job_id).map(|job| {
                             if run_now {
                                 job.send_now(now);
+                            } else if let Some(edit) = series {
+                                job.replan(edit, at)?;
                             } else {
                                 job.edit(text, at);
                             }
-                            job.clone()
+                            Ok(job.clone())
                         });
                         jobs.sort_by_key(|job| job.at);
-                        (job.is_some(), job)
+                        (matches!(job, Some(Ok(_))), job)
                     })
                     .await;
-                let Some(job) = job else {
-                    return (StatusCode::NOT_FOUND, Err(json!({"code": "UNKNOWN_JOB"})));
+                let job = match job {
+                    Some(Ok(job)) => job,
+                    Some(Err(EditError::Changed)) => {
+                        return (StatusCode::CONFLICT, Err(json!({"code": "JOB_CHANGED"})));
+                    }
+                    Some(Err(EditError::Invalid)) => return bad_request(),
+                    None => {
+                        return (StatusCode::NOT_FOUND, Err(json!({"code": "UNKNOWN_JOB"})));
+                    }
                 };
                 if run_now {
                     // `ok()` at once: the guard must not live across an await.
@@ -2228,6 +2464,124 @@ mod tests {
         }
         assert_eq!(sent, ["/compact", "дальше", "/compact", "дальше"]);
         assert!(!new_job("d", "t", "continue", 0, "a", "user", 0).advance(0));
+    }
+
+    #[test]
+    fn a_series_can_be_replanned_while_it_waits() {
+        let mut job = new_job("d", "t", "continue", 500, "a", "rate_limit", 0);
+        job.sequence = parse_sequence(&json!({"messages": ["a", "b"], "cycles": 3}));
+        for now in 1..=3 {
+            assert!(job.advance(now));
+        }
+        // Second cycle, the second message is next.
+        assert_eq!(job.text, "b");
+        let id = job.request_id.clone();
+        let edit = |value: Value| parse_series_edit(&value).expect("valid edit");
+
+        let stale = edit(json!({"messages": ["a"], "cycles": 3, "position": 2}));
+        assert_eq!(job.replan(stale, None), Err(EditError::Changed));
+
+        let longer = edit(json!({"messages": ["x", "b", "y"], "cycles": 4,
+            "pause_minutes": 7, "position": 3}));
+        assert_eq!(job.replan(longer, Some(900)), Ok(()));
+        let sequence = job.sequence.clone().expect("series");
+        assert_eq!(
+            (sequence.position, sequence.cycles, sequence.pause_minutes),
+            (4, 4, 7)
+        );
+        assert_eq!(
+            (job.at, job.text.as_str(), job.reason.as_str()),
+            (900, "b", "user")
+        );
+        // The same message keeps its delivery id.
+        assert_eq!(job.request_id, id);
+
+        // The waiting message and everything after it removed: the next cycle starts.
+        let shorter = edit(json!({"messages": ["x"], "cycles": 3, "position": 4, "next_step": 1}));
+        assert_eq!(job.replan(shorter, None), Ok(()));
+        assert_eq!(
+            job.sequence.as_ref().map(|sequence| sequence.position),
+            Some(2)
+        );
+        assert_eq!((job.at, job.text.as_str()), (900, "x"));
+        assert_ne!(job.request_id, id);
+
+        // Fewer cycles than are already done leave nothing to send.
+        let over = edit(json!({"messages": ["x"], "cycles": 2, "position": 2}));
+        assert_eq!(job.replan(over, None), Err(EditError::Invalid));
+        let beyond = edit(json!({"messages": ["x"], "cycles": 5, "position": 2, "next_step": 2}));
+        assert_eq!(job.replan(beyond, None), Err(EditError::Invalid));
+
+        for bad in [
+            json!({"messages": ["a"], "position": 0}),
+            json!({"messages": ["a"], "cycles": 1}),
+            json!({"messages": [""], "cycles": 1, "position": 0}),
+        ] {
+            assert!(parse_series_edit(&bad).is_none(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_series_is_announced_once_when_it_is_over() {
+        let done = Some(NotificationEvent::Done);
+        let mut state = AutopilotState::default();
+        let mut job = new_job("d", "t", "continue", 0, "a", "user", 0);
+        job.sequence = parse_sequence(&json!({"messages": ["a"], "cycles": 3}));
+        assert!(job.advance(0));
+        state.jobs.push(job);
+        assert_eq!(
+            state.series_alert("d", "t", done, false, 10),
+            SeriesAlert::Silent
+        );
+        let failed = Some(NotificationEvent::Error);
+        assert_eq!(
+            state.series_alert("d", "t", failed, false, 10),
+            SeriesAlert::Usual
+        );
+        assert_eq!(
+            state.series_alert("d", "other", done, false, 10),
+            SeriesAlert::Usual
+        );
+
+        state.jobs.clear();
+        let finished = FinishedSeries {
+            target_id: "d".to_owned(),
+            thread_id: "t".to_owned(),
+            at: 100,
+            messages: 3,
+        };
+        state.finished_series.push(finished.clone());
+        // Idle right after the send: the last turn may not have started yet.
+        assert_eq!(
+            state.series_alert("d", "t", None, true, 101),
+            SeriesAlert::Usual
+        );
+        assert_eq!(
+            state.series_alert("d", "t", done, false, 102),
+            SeriesAlert::Completed(3)
+        );
+        assert_eq!(
+            state.series_alert("d", "t", done, false, 103),
+            SeriesAlert::Usual
+        );
+
+        // No turn was seen (it was too short, or `/compact` was skipped).
+        state.finished_series.push(finished.clone());
+        assert_eq!(
+            state.series_alert("d", "t", None, false, 200),
+            SeriesAlert::Usual
+        );
+        assert_eq!(
+            state.series_alert("d", "t", None, true, 200),
+            SeriesAlert::Completed(3)
+        );
+
+        state.finished_series.push(finished);
+        let late = 100 + SERIES_ANNOUNCE_TTL;
+        assert_eq!(
+            state.series_alert("d", "t", done, true, late),
+            SeriesAlert::Usual
+        );
     }
 
     #[test]

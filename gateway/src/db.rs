@@ -42,6 +42,12 @@ const MIGRATIONS: &[&str] = &[
         id INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER NOT NULL, event TEXT NOT NULL,
         title TEXT NOT NULL, subtitle TEXT, body TEXT NOT NULL, target TEXT NOT NULL,
         thread TEXT NOT NULL, project TEXT, host TEXT, entry_index INTEGER);",
+    // 3: when each transcript entry appeared and last changed, as the gateway saw it.
+    "CREATE TABLE entry_times(
+        target TEXT NOT NULL, thread TEXT NOT NULL, entry INTEGER NOT NULL,
+        at INTEGER NOT NULL, updated INTEGER NOT NULL,
+        PRIMARY KEY(target, thread, entry)) WITHOUT ROWID;
+     CREATE INDEX entry_times_at ON entry_times(at);",
 ];
 
 pub(super) fn migrate(connection: &mut Connection) -> rusqlite::Result<()> {
@@ -173,10 +179,81 @@ pub(super) fn insert_log(connection: &Connection, row: &LogRow) -> rusqlite::Res
 pub(super) fn prune(connection: &Connection, now: i64) -> rusqlite::Result<usize> {
     let cutoff = now - RETENTION_DAYS * 86_400;
     let mut removed = 0;
-    for table in ["turn_usage", "limit_samples", "autopilot_log"] {
+    for table in [
+        "turn_usage",
+        "limit_samples",
+        "autopilot_log",
+        "entry_times",
+    ] {
         removed += connection.execute(&format!("DELETE FROM {table} WHERE at < ?1"), [cutoff])?;
     }
     Ok(removed)
+}
+
+/// What a bridge event says about a transcript entry.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum EntryChange {
+    Added(u64),
+    Updated(u64),
+    /// This entry and all later ones are gone.
+    RemovedFrom(u64),
+}
+
+pub(super) fn record_entry_changes(
+    connection: &Connection,
+    target_id: &str,
+    thread_id: &str,
+    now: i64,
+    changes: &[EntryChange],
+) -> rusqlite::Result<()> {
+    for change in changes {
+        match *change {
+            // An index used again (after a rewind) is a new entry.
+            EntryChange::Added(entry) => connection.execute(
+                "INSERT OR REPLACE INTO entry_times (target, thread, entry, at, updated)
+                 VALUES (?1, ?2, ?3, ?4, ?4)",
+                params![target_id, thread_id, sql_i64(entry), now],
+            )?,
+            // An entry whose appearance was not seen stays without a time.
+            EntryChange::Updated(entry) => connection.execute(
+                "UPDATE entry_times SET updated = ?4
+                 WHERE target = ?1 AND thread = ?2 AND entry = ?3",
+                params![target_id, thread_id, sql_i64(entry), now],
+            )?,
+            EntryChange::RemovedFrom(entry) => connection.execute(
+                "DELETE FROM entry_times WHERE target = ?1 AND thread = ?2 AND entry >= ?3",
+                params![target_id, thread_id, sql_i64(entry)],
+            )?,
+        };
+    }
+    Ok(())
+}
+
+/// Known times of the entries in `start..end`.
+pub(super) fn entry_times(
+    connection: &Connection,
+    target_id: &str,
+    thread_id: &str,
+    start: u64,
+    end: u64,
+) -> rusqlite::Result<Vec<Value>> {
+    let mut statement = connection.prepare(
+        "SELECT entry, at, updated FROM entry_times
+         WHERE target = ?1 AND thread = ?2 AND entry >= ?3 AND entry < ?4
+         ORDER BY entry DESC LIMIT 1024",
+    )?;
+    statement
+        .query_map(
+            params![target_id, thread_id, sql_i64(start), sql_i64(end)],
+            |row| {
+                Ok(json!({
+                    "index": row.get::<_, i64>(0)?,
+                    "at": row.get::<_, i64>(1)?,
+                    "updated_at": row.get::<_, i64>(2)?,
+                }))
+            },
+        )?
+        .collect()
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -588,6 +665,37 @@ mod tests {
         let mut connection = Connection::open_in_memory().unwrap();
         migrate(&mut connection).unwrap();
         connection
+    }
+
+    #[test]
+    fn entry_times_follow_the_transcript() {
+        let connection = memory();
+        let record = |now, changes: &[EntryChange]| {
+            record_entry_changes(&connection, "d", "t", now, changes).unwrap();
+        };
+        record(10, &[EntryChange::Added(4), EntryChange::Added(5)]);
+        // Entry 3 appeared before the gateway looked: no time is invented for it.
+        record(20, &[EntryChange::Updated(3), EntryChange::Updated(5)]);
+        let times = |start, end| entry_times(&connection, "d", "t", start, end).unwrap();
+        assert_eq!(
+            times(0, 10),
+            [
+                json!({"index": 5, "at": 10, "updated_at": 20}),
+                json!({"index": 4, "at": 10, "updated_at": 10}),
+            ]
+        );
+        assert_eq!(times(0, 5).len(), 1);
+        record(30, &[EntryChange::RemovedFrom(5)]);
+        record(40, &[EntryChange::Added(4)]);
+        assert_eq!(
+            times(0, 10),
+            [json!({"index": 4, "at": 40, "updated_at": 40})]
+        );
+        assert!(
+            entry_times(&connection, "d", "other", 0, 10)
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]

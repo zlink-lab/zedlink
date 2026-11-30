@@ -240,6 +240,9 @@ struct AutopilotSequence: Equatable {
     var position: Int = 0
 
     var total: Int { messages.count * cycles }
+    var completedCycles: Int { position / max(1, messages.count) }
+    /// Index among `messages` of the one that goes out next.
+    var nextStep: Int { position % max(1, messages.count) }
 
     init(messages: [String], cycles: Int, pauseMinutes: Int, position: Int = 0) {
         self.messages = messages
@@ -258,6 +261,50 @@ struct AutopilotSequence: Equatable {
     var progressLabel: String {
         "шаг \(min(position + 1, total)) из \(total) · цикл \(min(position / messages.count + 1, cycles)) из \(cycles)"
     }
+}
+
+/// Changes to a waiting series. Each step remembers where it was, so the series goes on from the
+/// right message after steps are removed or added.
+struct AutopilotSeriesEdit: Equatable {
+    struct Step: Identifiable, Equatable {
+        let id = UUID()
+        var text: String
+        /// Index in the series being edited; nil for a new step.
+        var original: Int? = nil
+    }
+
+    let base: AutopilotSequence
+    var steps: [Step]
+    var cycles: Int
+    var pauseMinutes: Int
+
+    init(_ base: AutopilotSequence) {
+        self.base = base
+        steps = base.messages.enumerated().map { Step(text: $0.element, original: $0.offset) }
+        cycles = base.cycles
+        pauseMinutes = base.pauseMinutes
+    }
+
+    /// Where the series goes on in the current cycle; `steps.count` means with the next cycle.
+    var nextStep: Int { steps.filter { ($0.original ?? Int.max) < base.nextStep }.count }
+
+    /// Finished cycles stay, and at least one message must remain to be sent.
+    var minimumCycles: Int { base.completedCycles + (nextStep >= steps.count ? 2 : 1) }
+
+    var messages: [String] { steps.map { $0.text.trimmingCharacters(in: .whitespacesAndNewlines) } }
+
+    var isValid: Bool {
+        !steps.isEmpty && !messages.contains("") && minimumCycles <= AutopilotSequence.maximumCycles
+    }
+
+    /// The series as the gateway will store it.
+    var result: AutopilotSequence {
+        let total: Int = max(cycles, minimumCycles)
+        return AutopilotSequence(messages: messages, cycles: total, pauseMinutes: pauseMinutes,
+                                 position: base.completedCycles * steps.count + nextStep)
+    }
+
+    var changed: Bool { result != base }
 }
 
 /// The gateway took a series for a single message (it is older than the series).
@@ -858,7 +905,9 @@ struct LimitSample: Identifiable, Equatable {
         do {
             let result = try await client.rpc("autopilot.status")
             markSupported(gateway, "autopilot")
-            autopilot[gateway] = AutopilotStatus(result)
+            let status = AutopilotStatus(result)
+            autopilot[gateway] = status
+            ApprovalNotifications.shared.updateSeries(gateway: gateway, jobs: status.jobs)
         } catch {
             if GatewayFailure.isUnsupported(error) {
                 markUnsupported(gateway, "autopilot")
@@ -1086,6 +1135,38 @@ struct LimitSample: Identifiable, Equatable {
         if let text, !text.isEmpty { params["text"] = text }
         _ = try await makeClient(profile).rpc("autopilot.update", params: params)
         await refreshAutopilot(profile)
+    }
+
+    /// Saves a whole series and, with `at`, moves its next message.
+    func updateSeries(profile: ConnectionProfile, jobID: String, at: Date?, edit: AutopilotSeriesEdit) async throws {
+        let serverActivity = ServerActivity.shared.begin("Сохраняю серию…")
+        defer { serverActivity.end() }
+        let expected: AutopilotSequence = edit.result
+        var params: [String: Any] = ["job_id": jobID]
+        if let at { params["at"] = Int(at.timeIntervalSince1970.rounded()) }
+        if edit.changed {
+            params["messages"] = expected.messages
+            params["cycles"] = expected.cycles
+            params["pause_minutes"] = expected.pauseMinutes
+            params["position"] = edit.base.position
+            params["next_step"] = edit.nextStep
+        }
+        let result: [String: Any]
+        do { result = try await makeClient(profile).rpc("autopilot.update", params: params) }
+        catch {
+            // The job may have moved on or gone: show what the gateway has now.
+            await refreshAutopilot(profile)
+            throw error
+        }
+        await refreshAutopilot(profile)
+        guard edit.changed else { return }
+        // An older gateway moves the time and ignores the messages. `/compact` may come back
+        // spelled differently, so the text itself is not compared.
+        let saved: AutopilotSequence? = (result["job"] as? [String: Any]).flatMap { AutopilotJob($0) }?.sequence
+        guard let saved, saved.messages.count == expected.messages.count, saved.cycles == expected.cycles,
+              saved.pauseMinutes == expected.pauseMinutes, saved.position == expected.position,
+              zip(saved.messages, expected.messages).allSatisfy({ $0 == $1 || $0 == "/compact" })
+        else { throw AutopilotSequenceUnsupported() }
     }
 
     func cancel(profile: ConnectionProfile, jobID: String) async throws {

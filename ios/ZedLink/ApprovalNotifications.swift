@@ -30,6 +30,8 @@ final class ZedLinkAPNsDelegate: NSObject, UIApplicationDelegate {
     }
     private var currentIDs: Set<String> = []
     private var turnIDs: Set<String> = []
+    /// `target:thread` of running series by gateway: their steps are not announced.
+    private var seriesThreads: [String: Set<String>] = [:]
     private let turnReceipts = TurnNotificationReceipts()
     private var scope = ""
     @Published private(set) var status = "Checking permission…"
@@ -157,6 +159,14 @@ final class ZedLinkAPNsDelegate: NSObject, UIApplicationDelegate {
         scope = ""
     }
 
+    /// A series that has started or is due. The gateway announces it once, after the last cycle.
+    func updateSeries(gateway: String, jobs: [AutopilotJob], now: Date = Date()) {
+        seriesThreads[gateway.lowercased()] = Set(jobs.compactMap { job in
+            guard let sequence = job.sequence, sequence.position > 0 || job.at <= now else { return nil }
+            return job.targetID + ":" + job.threadID
+        })
+    }
+
     func notifyTurnEvents(gateway: String, target: String, instance: String, epoch: String,
                           thread: String, events: [[String: Any]]) {
         guard enabled, permitted else { return }
@@ -167,6 +177,7 @@ final class ZedLinkAPNsDelegate: NSObject, UIApplicationDelegate {
             guard let sequence = event["sequence"] as? Int,
                   let reason = event["stop_reason"] as? String,
                   turnReceipts.claim(scope: eventScope, sequence: sequence, reason: reason) else { continue }
+            if reason == "completed", seriesThreads[gateway.lowercased()]?.contains(target + ":" + thread) == true { continue }
             let content = UNMutableNotificationContent()
             switch reason {
             case "completed":

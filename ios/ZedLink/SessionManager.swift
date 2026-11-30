@@ -1428,6 +1428,11 @@ import Network
         if let index = threads.firstIndex(where: { $0.id == id }), threads[index].activity != nextActivity {
             threads[index].activity = nextActivity
         }
+        // The gateway sends the times it knows for the whole loaded range.
+        var entryTimes: [Int: NativeEntryTime] = [:]
+        if let old = snapshot, old.threadID == id, old.epoch == (epoch ?? "") { entryTimes = old.entryTimes }
+        entryTimes.merge(NativeEntryTime.page(result["entry_times"])) { _, next in next }
+        entryTimes = entryTimes.filter { $0.key < totalEntries }
         let nextSnapshot = ThreadSnapshot(threadID: id,
                                   title: title,
                                   status: nativeStatus,
@@ -1440,7 +1445,9 @@ import Network
                                   truncated: result["truncated"] as? Bool ?? false,
                                   activityTruncated: delta ? mergedStart > 0 : (result["activity_truncated"] as? Bool ?? false),
                                   pendingApprovals: approvals, rewindPoints: rewindPoints, subagents: uniqueSubagents,
-                                  agentError: NativeAgentError(snapshot: result), entryMeta: mergedMeta)
+                                  agentError: NativeAgentError(snapshot: result), entryMeta: mergedMeta,
+                                  entryTimes: entryTimes)
+        let turnEnded = snapshot?.threadID == id && snapshot?.isBusy == true && !nextSnapshot.isBusy
         let snapshotChanged = snapshot != nextSnapshot
         if snapshotChanged {
             snapshot = nextSnapshot
@@ -1455,6 +1462,14 @@ import Network
                 activity: liveActivity, turnID: nativeTurnID, agentError: snapshot?.agentError)
         }
         lastFastSnapshot = Date()
+        if turnEnded {
+            // The gateway notes the answer's final time on its own poll, a moment later.
+            Task { [weak self] in
+                try? await Task.sleep(for: .seconds(4))
+                guard let self, scope == self.operationScope else { return }
+                try? await self.loadSnapshot(id, refreshAuxiliary: false)
+            }
+        }
         if refreshAuxiliary {
             do {
                 try await loadAuxiliaryState(id)
@@ -2432,7 +2447,8 @@ import Network
                                       truncated: start > 0, activityTruncated: current.activityTruncated,
                                       pendingApprovals: current.pendingApprovals, rewindPoints: current.rewindPoints,
                                       subagents: current.subagents, agentError: current.agentError,
-                                      entryMeta: pageMeta + currentMeta)
+                                      entryMeta: pageMeta + currentMeta,
+                                      entryTimes: current.entryTimes.merging(NativeEntryTime.page(result["entry_times"])) { known, _ in known })
             scheduleCacheSave()
         } catch {
             if scope == operationScope { issue = error.localizedDescription }
@@ -2508,7 +2524,7 @@ import Network
                                              truncated: old.truncated, activityTruncated: old.activityTruncated,
                                              pendingApprovals: old.pendingApprovals, rewindPoints: old.rewindPoints,
                                              subagents: old.subagents, agentError: old.agentError,
-                                             entryMeta: old.entryMeta)
+                                             entryMeta: old.entryMeta, entryTimes: old.entryTimes)
                         snapshot = old
                     }
                 } else {
