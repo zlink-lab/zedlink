@@ -10,7 +10,7 @@ import SwiftUI
     @StateObject private var extras = GatewayExtrasStore()
     @Environment(\.scenePhase) private var scenePhase
     @AppStorage("zedlink.appearance") private var appearance = "dark"
-    /// Tags: 0 Sessions, 1 Сводка (shown first and selected at launch), 2 Settings.
+    /// Tags: 0 Sessions, 1 Сводка (shown first and selected at launch), 2 Settings, 3 Автопилот.
     @State private var selectedTab = 1
     @State private var sessionsPath: [String] = []
     /// The Summary tab's own stack: threads opened from Summary or a push pop back to Summary.
@@ -47,6 +47,8 @@ import SwiftUI
                     .badge(extras.unreadTotal)
                 SessionsView(navigationPath: $sessionsPath)
                     .tabItem { Label("Sessions", systemImage: "bubble.left.and.bubble.right") }.tag(0)
+                AutopilotTabView()
+                    .tabItem { Label("Автопилот", systemImage: "clock.arrow.circlepath") }.tag(3)
                 SettingsView(connectionDraft: $connectionDraft, showingConnections: $showingConnections)
                     .tabItem { Label("Settings", systemImage: "gearshape") }.tag(2)
             }

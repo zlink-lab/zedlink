@@ -45,7 +45,7 @@ final class SessionWorkspaceUITests: XCTestCase {
         XCTAssertTrue(app.tabBars.buttons["Сводка"].waitForExistence(timeout: 5))
         let thread = ProcessInfo.processInfo.environment["ZEDLINK_E2E_THREAD_ID"]!
         XCTAssertTrue(app.buttons["thread-" + thread].waitForExistence(timeout: 5),
-                      "Recently opened sessions must keep the same accessible entry point.")
+                      "An opened session must keep the same accessible entry point in the list.")
     }
 
     func testComposerKeyboardDismissesOnWorkspaceNavigation() throws {

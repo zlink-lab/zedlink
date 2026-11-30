@@ -47,6 +47,16 @@ enum ExtrasFormat {
         Calendar.current.isDateInToday(date) ? clock.string(from: date) : dayClock.string(from: date)
     }
 
+    /// Age of a thread's last message: "только что", "12 мин назад", "5 ч 12 мин назад", "3 дн 5 ч назад".
+    static func ago(_ date: Date, now: Date = Date()) -> String {
+        let minutes: Int = max(0, Int(now.timeIntervalSince(date) / 60))
+        if minutes < 1 { return "только что" }
+        if minutes < 60 { return "\(minutes) мин назад" }
+        let hours: Int = minutes / 60
+        if hours < 24 { return minutes % 60 == 0 ? "\(hours) ч назад" : "\(hours) ч \(minutes % 60) мин назад" }
+        return hours % 24 == 0 ? "\(hours / 24) дн назад" : "\(hours / 24) дн \(hours % 24) ч назад"
+    }
+
     static func reset(_ date: Date) -> String { "сброс в " + time(date) }
 
     static func percent(_ value: Double) -> String { "\(Int(value.rounded())) %" }

@@ -25,29 +25,16 @@ struct SummaryView: View {
     @Binding var scope: SummaryScope
     @State private var feedFilter = FeedFilter.all
     @State private var search = ""
-    @State private var historyLimit = 40
+    @State private var threadLimit = 40
     @State private var opening: String?
     /// Why the last tapped thread could not be opened (the Sessions tab shows the full issue).
     @State private var openIssue = ""
-
-    private let recentWindow: TimeInterval = 3 * 24 * 60 * 60
+    @AppStorage(ThreadGrouping.key) private var grouping = ThreadGrouping.time
+    @AppStorage(ThreadGrouping.collapsedKey) private var collapsedProjects = ""
+    @AppStorage("zedlink.summary.statisticsExpanded") private var statisticsExpanded = false
 
     private var matching: [SummaryEntry] {
         summary.entries.filter { search.isEmpty || $0.searchText.localizedCaseInsensitiveContains(search) }
-    }
-
-    private func isPinned(_ entry: SummaryEntry) -> Bool { library.pins.contains(ThreadRef(entry: entry).pinKey) }
-
-    private var pinned: [SummaryEntry] { matching.filter { isPinned($0) } }
-
-    private var recent: [SummaryEntry] {
-        let now = Date()
-        return matching.filter { now.timeIntervalSince($0.updatedAt) <= recentWindow && !isPinned($0) }
-    }
-
-    private var history: [SummaryEntry] {
-        let now = Date()
-        return matching.filter { now.timeIntervalSince($0.updatedAt) > recentWindow && !isPinned($0) }
     }
 
     var body: some View {
@@ -55,14 +42,9 @@ struct SummaryView: View {
             List {
                 switch scope {
                 case .all:
-                    limitsSection
-                    machinesSection
                     statusSection
-                    pinnedSection
-                    AutopilotSummarySection()
-                    statisticsLink
-                    recentSection
-                    historySection
+                    statisticsSpoiler
+                    threadsSection
                 case .unread:
                     openIssueRow
                     unreadSection
@@ -96,7 +78,7 @@ struct SummaryView: View {
                     try? await Task.sleep(for: .seconds(60))
                 }
             }
-            .onChange(of: search) { _, _ in historyLimit = 40 }
+            .onChange(of: search) { _, _ in threadLimit = 40 }
             .navigationDestination(for: SummaryRoute.self) { route in
                 switch route {
                 case .thread(let threadID): ConversationView(threadID: threadID)
@@ -106,6 +88,22 @@ struct SummaryView: View {
                 case .autopilotSettings: AutopilotSettingsView()
                 case .machine(let machineID): MachineDetailView(machineID: machineID)
                 }
+            }
+        }
+    }
+
+    /// Limits, machines and token statistics, folded away until asked for.
+    @ViewBuilder private var statisticsSpoiler: some View {
+        if extras.allLimitAgents > 0 || !extras.machines.isEmpty || !extras.autopilot.isEmpty {
+            Section {
+                if statisticsExpanded {
+                    limitsSection
+                    machinesSection
+                    statisticsLink
+                }
+            } header: {
+                CollapsibleHeader(title: "Статистика", expanded: $statisticsExpanded)
+                    .accessibilityIdentifier("summary-statistics-section")
             }
         }
     }
@@ -138,7 +136,7 @@ struct SummaryView: View {
         }
     }
 
-    /// CPU, memory, swap and disk of every machine, always under the limits.
+    /// CPU, memory, swap and disk of every machine, under the limits.
     @ViewBuilder private var machinesSection: some View {
         let showsConnection: Bool = Set(extras.machines.map(\.gatewayID)).count > 1
         ForEach(extras.machines) { machine in
@@ -219,35 +217,35 @@ struct SummaryView: View {
         Task { await extras.markAllRead(keys, profiles: profiles.profiles, preferring: session.profile) }
     }
 
-    @ViewBuilder private var pinnedSection: some View {
-        let rows: [SummaryEntry] = pinned
+    /// Every thread: one history by last message, or grouped by project.
+    @ViewBuilder private var threadsSection: some View {
+        let rows: [SummaryEntry] = matching
+        let severalGateways: Bool = Set(rows.map { $0.gatewayID.lowercased() }).count > 1
+        let collapsed: Set<String> = search.isEmpty ? CollapsedProjects.set(collapsedProjects) : []
         if !rows.isEmpty {
-            Section {
-                ForEach(rows) { entry in row(entry) }
-            } header: { SectionLabel("Закреплённые · \(rows.count)") }
+            ThreadGroupingPicker(grouping: $grouping)
+                .listRowBackground(ZLTheme.background)
+                .listRowSeparator(.hidden)
         }
-    }
-
-    @ViewBuilder private var recentSection: some View {
-        let rows: [SummaryEntry] = recent
-        if !rows.isEmpty {
-            Section {
-                ForEach(rows) { entry in row(entry) }
-            } header: { SectionLabel("Last 3 days · \(rows.count)") }
+        let items: [ThreadListItem<SummaryEntry>] = ThreadListItem.list(
+            rows, grouping: grouping, collapsed: collapsed, limit: threadLimit) { entry in
+            ProjectKey(scope: entry.gatewayID.lowercased() + "/" + entry.targetID, host: entry.hostLabel,
+                       project: entry.workspaceLabel, connection: severalGateways ? entry.connectionName : nil)
         }
-    }
-
-    @ViewBuilder private var historySection: some View {
-        let rows: [SummaryEntry] = history
-        if !rows.isEmpty {
-            Section {
-                ForEach(rows.prefix(historyLimit)) { entry in row(entry) }
-                if rows.count > historyLimit {
-                    Button("Show more · \(rows.count - historyLimit) remaining") { historyLimit += 40 }
-                        .font(.footnote)
-                        .onAppear { historyLimit += 40 }
-                }
-            } header: { SectionLabel("История · \(rows.count)") }
+        ForEach(items) { item in
+            switch item {
+            case .header(let project, let count, let expanded):
+                ProjectGroupHeader(project: project, count: count, expanded: expanded) {
+                    collapsedProjects = CollapsedProjects.toggled(collapsedProjects, project.id)
+                }.listRowBackground(ZLTheme.surface)
+            case .thread(let entry, _):
+                row(entry)
+            }
+        }
+        if grouping == .time && rows.count > threadLimit {
+            Button("Show more · \(rows.count - threadLimit) remaining") { threadLimit += 40 }
+                .font(.footnote)
+                .onAppear { threadLimit += 40 }
         }
     }
 
@@ -302,7 +300,7 @@ private struct SummaryRow: View {
             VStack(alignment: .leading, spacing: 4) {
                 PlaceBadge(host: entry.hostLabel, workspace: entry.workspaceLabel)
                 Text(entry.title).font(.body.weight(.medium)).foregroundStyle(ZLTheme.ink).lineLimit(2)
-                Text(meta).font(.caption).foregroundStyle(ZLTheme.muted).lineLimit(1)
+                Text(meta).font(.caption).foregroundStyle(ZLTheme.muted).lineLimit(2)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             if unread > 0 {
@@ -324,7 +322,7 @@ private struct SummaryRow: View {
     private var meta: String {
         var parts: [String] = [entry.status.label, entry.connectionName]
         if let agent = entry.agent, !agent.isEmpty { parts.append(agent) }
-        parts.append(entry.updatedAt.formatted(.relative(presentation: .named)))
+        parts.append(ExtrasFormat.ago(entry.activityAt))
         return parts.joined(separator: " · ")
     }
 }

@@ -229,6 +229,17 @@ pub(super) fn record_entry_changes(
     Ok(())
 }
 
+/// When each thread of a target last got or changed a message, as far as the gateway saw.
+pub(super) fn last_message_times(
+    connection: &Connection,
+    target_id: &str,
+) -> rusqlite::Result<HashMap<String, i64>> {
+    connection
+        .prepare("SELECT thread, MAX(updated) FROM entry_times WHERE target = ?1 GROUP BY thread")?
+        .query_map(params![target_id], |row| Ok((row.get(0)?, row.get(1)?)))?
+        .collect()
+}
+
 /// Known times of the entries in `start..end`.
 pub(super) fn entry_times(
     connection: &Connection,
@@ -686,6 +697,10 @@ mod tests {
         record(10, &[EntryChange::Added(4), EntryChange::Added(5)]);
         // Entry 3 appeared before the gateway looked: no time is invented for it.
         record(20, &[EntryChange::Updated(3), EntryChange::Updated(5)]);
+        let latest = last_message_times(&connection, "d").unwrap();
+        assert_eq!(latest.len(), 1);
+        assert!(latest.contains_key("t"));
+        assert!(last_message_times(&connection, "x").unwrap().is_empty());
         let times = |start, end| entry_times(&connection, "d", "t", start, end).unwrap();
         assert_eq!(
             times(0, 10),

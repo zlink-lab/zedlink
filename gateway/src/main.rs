@@ -522,6 +522,28 @@ fn entry_changes(events: &Value, after: u64, through: u64, busy: bool) -> Vec<db
         .collect()
 }
 
+fn set_last_message_times(result: &mut Value, times: &HashMap<String, i64>) {
+    let set = |threads: &mut Value| {
+        for thread in threads.as_array_mut().into_iter().flatten() {
+            if let Some(at) = thread["thread_id"].as_str().and_then(|id| times.get(id)) {
+                thread["last_message_at"] = json!(at);
+            }
+        }
+    };
+    if let Some(threads) = result.get_mut("threads") {
+        set(threads);
+    }
+    let hosts = result.get_mut("hosts").and_then(Value::as_array_mut);
+    for host in hosts.into_iter().flatten() {
+        let projects = host.get_mut("projects").and_then(Value::as_array_mut);
+        for project in projects.into_iter().flatten() {
+            if let Some(threads) = project.get_mut("threads") {
+                set(threads);
+            }
+        }
+    }
+}
+
 /// Bridge `turn.stopped` events in `(after, through]` that carry token usage.
 fn turn_usages(events: &Value, after: u64, through: u64) -> Vec<(u64, db::TurnUsage)> {
     events
@@ -2088,6 +2110,23 @@ impl Gateway {
             .await;
     }
 
+    /// Adds `last_message_at` to every thread row of a `thread.list` or `workspace.list`
+    /// result whose messages the gateway has seen.
+    async fn attach_last_message_times(&self, target_id: Option<&str>, result: &mut Value) {
+        let Ok(target) = self.target(target_id) else {
+            return;
+        };
+        let target_id = target.id.clone();
+        let times = self
+            .0
+            .database
+            .run(move |connection| db::last_message_times(connection, &target_id))
+            .await;
+        if let Some(times) = times {
+            set_last_message_times(result, &times);
+        }
+    }
+
     /// Adds `entry_times` to a transcript result: for every entry from `known_start` (what the
     /// phone already shows) to the end of the result.
     async fn attach_entry_times(
@@ -3080,6 +3119,9 @@ async fn rpc(State(state): State<Gateway>, headers: HeaderMap, body: Bytes) -> i
             "threads": list["threads"], "snapshot": snapshot, "pending_status": pending_status,
         });
         state.hide_service_threads(&mut result).await;
+        state
+            .attach_last_message_times(Some(target_id), &mut result)
+            .await;
         if result["snapshot"].is_object() {
             state
                 .attach_entry_times(Some(target_id), None, &mut result["snapshot"])
@@ -3174,6 +3216,9 @@ async fn rpc(State(state): State<Gateway>, headers: HeaderMap, body: Bytes) -> i
             ) && let Some(result) = response.get_mut("result")
             {
                 state.hide_service_threads(result).await;
+                state
+                    .attach_last_message_times(target_id.as_deref(), result)
+                    .await;
             }
             if matches!(method.as_str(), "thread.snapshot" | "thread.history")
                 && let Some(result) = response.get_mut("result")
@@ -3347,6 +3392,22 @@ mod tests {
             {"sequence": 2, "kind": "turn.stopped"},
         ]);
         assert_eq!(entry_changes(&finished, 0, 2, false), [Added(0)]);
+    }
+
+    #[test]
+    fn last_message_times_reach_thread_and_workspace_lists() {
+        let times = HashMap::from([("a".to_owned(), 42)]);
+        let mut list = json!({"threads": [{"thread_id": "a"}, {"thread_id": "b"}]});
+        set_last_message_times(&mut list, &times);
+        assert_eq!(list["threads"][0]["last_message_at"], 42);
+        assert!(list["threads"][1].get("last_message_at").is_none());
+        let mut workspaces = json!({"hosts": [{"projects": [{"threads": [{"thread_id": "a"}]}]}]});
+        set_last_message_times(&mut workspaces, &times);
+        assert_eq!(
+            workspaces["hosts"][0]["projects"][0]["threads"][0]["last_message_at"],
+            42
+        );
+        assert!(workspaces.get("threads").is_none());
     }
 
     #[test]

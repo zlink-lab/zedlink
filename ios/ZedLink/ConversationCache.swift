@@ -13,6 +13,8 @@ struct CachedConversation: Codable, Identifiable {
     let updatedAt: Date
     /// Absent in copies saved by earlier versions.
     var entryTimes: [Int: NativeEntryTime]? = nil
+    /// The newest message time in the copy, else when the copy was saved.
+    var lastMessageAt: Date { entryTimes?.values.map(\.updatedAt).max() ?? updatedAt }
 
     var id: String { [gatewayID, targetID, threadID].joined(separator: "\n") }
 

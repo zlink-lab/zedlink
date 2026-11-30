@@ -16,11 +16,9 @@ enum SessionActivity: String, CaseIterable {
     }
     var attention: Bool { [.approval, .input, .failed].contains(self) }
     var running: Bool { [.compacting, .generating, .retrying].contains(self) }
-    /// Idle and saved threads have no group; they are listed under "Recent in Zed" / "История".
-    var group: String? { attention ? "Needs attention" : running ? "Running" : nil }
 }
 
-/// Order of the Sessions list: latest activity first. A thread without a date is a live one
+/// Order of the Sessions list: latest message first. A thread without a date is a live one
 /// Zed has not saved to history yet, so it counts as the newest. Ties keep a stable order.
 enum ThreadOrder {
     static func precedes(_ left: Date?, _ leftID: String, _ right: Date?, _ rightID: String) -> Bool {

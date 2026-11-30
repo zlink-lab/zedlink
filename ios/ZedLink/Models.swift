@@ -574,8 +574,13 @@ struct WorkspaceHistoryThread: Identifiable, Equatable {
     let id: String
     let title: String?
     let agent: String
+    /// Zed's own time; it also moves when Zed merely loads the thread.
     let updatedAt: Date?
     let loaded: Bool
+    /// When the gateway last saw a message; nil on older gateways and for unseen threads.
+    var lastMessageAt: Date? = nil
+
+    var activityAt: Date? { lastMessageAt ?? updatedAt }
 }
 
 struct WorkspaceProject: Identifiable, Equatable {
@@ -638,7 +643,7 @@ struct WorkspaceFilter: Codable, Equatable {
         return name == project.name || project.paths.contains(where: { HostPath.lastComponent($0) == name })
     }
 
-    /// Narrows `hosts` to the selected host and workspace (used for the "Recent in Zed" list).
+    /// Narrows `hosts` to the selected host and workspace (used for the thread list).
     func narrow(_ hosts: [WorkspaceHost]) -> [WorkspaceHost] {
         hosts.filter { $0.id == hostID }.map { host in
             guard let projectID else { return host }
@@ -656,7 +661,7 @@ struct WorkspaceLocation: Identifiable, Equatable {
     var id: String { host.id + "\n" + project.id }
 }
 
-/// A history thread with the project it belongs to, for the "Recent in Zed" list.
+/// A history thread with the project it belongs to, for the thread list.
 struct RecentHistoryThread: Identifiable, Equatable {
     let thread: WorkspaceHistoryThread
     let project: String
@@ -672,7 +677,7 @@ struct RecentHistoryThread: Identifiable, Equatable {
         var parts: [String] = [project]
         if let host { parts.append(host) }
         parts.append(thread.agent)
-        if let date = thread.updatedAt { parts.append(date.formatted(.relative(presentation: .named))) }
+        if let date = thread.activityAt { parts.append(ExtrasFormat.ago(date)) }
         return parts.joined(separator: " · ")
     }
 
@@ -687,7 +692,7 @@ struct RecentHistoryThread: Identifiable, Equatable {
                 }
             }
         }
-        return rows.sorted { ($0.thread.updatedAt ?? .distantPast) > ($1.thread.updatedAt ?? .distantPast) }
+        return rows.sorted { ($0.thread.activityAt ?? .distantPast) > ($1.thread.activityAt ?? .distantPast) }
     }
 }
 
@@ -698,7 +703,8 @@ extension WorkspaceHistoryThread {
         let title: String? = (row["title"] as? String).flatMap { $0.isEmpty ? nil : $0 }
         self.init(id: id, title: title, agent: WorkspaceHistoryThread.agentName(row["agent"]),
                   updatedAt: WorkspaceHistoryThread.date(row["updated_at"] as? String),
-                  loaded: row["loaded"] as? Bool ?? false)
+                  loaded: row["loaded"] as? Bool ?? false,
+                  lastMessageAt: (row["last_message_at"] as? Double).map { Date(timeIntervalSince1970: $0) })
     }
 
     /// `agent` is a name or id string, or `{id, name}` from newer bridges (e.g. `claude-acp`).

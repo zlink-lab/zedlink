@@ -233,7 +233,7 @@ private struct WorkspaceProjectRow: View {
         if project.threads.isEmpty {
             Text("No agent threads in this project.").font(.subheadline).foregroundStyle(ZLTheme.muted)
         }
-        ForEach(project.threads) { thread in
+        ForEach(project.threads.sorted { ($0.activityAt ?? .distantPast) > ($1.activityAt ?? .distantPast) }) { thread in
             Button { onOpenThread(thread) } label: { WorkspaceThreadLabel(thread: thread) }
                 .buttonStyle(.plain)
                 .disabled(!canOpen(thread))
@@ -254,7 +254,7 @@ private struct WorkspaceThreadLabel: View {
 
     private var meta: String {
         var parts: [String] = [session.agentDisplayName(thread.agent)]
-        if let date = thread.updatedAt { parts.append(date.formatted(.relative(presentation: .named))) }
+        if let date = thread.activityAt { parts.append(ExtrasFormat.ago(date)) }
         if !thread.loaded { parts.append("Not loaded") }
         return parts.joined(separator: " · ")
     }

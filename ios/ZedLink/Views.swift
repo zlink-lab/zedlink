@@ -20,9 +20,9 @@ struct SessionsView: View {
     @State private var createdThreadID: String?
     @State private var historyLimit = 30
     @State private var infoThread: ThreadRef?
+    @AppStorage(ThreadGrouping.key) private var grouping = ThreadGrouping.time
+    @AppStorage(ThreadGrouping.collapsedKey) private var collapsedProjects = ""
     @Binding var navigationPath: [String]
-    private let groups = ["Needs attention", "Running"]
-    private let recentWindow: TimeInterval = 3 * 24 * 60 * 60
     private func key(_ thread: NativeThread) -> String { key(thread.id) }
     private func key(_ threadID: String) -> String {
         SessionLibrary.key(profile: session.profile?.gatewayID ?? "", target: session.targetID ?? "", thread: threadID)
@@ -33,34 +33,6 @@ struct SessionsView: View {
             session.matchesWorkspaceFilter(thread) &&
                 (search.isEmpty || thread.searchText.localizedCaseInsensitiveContains(search))
         }
-    }
-    /// Threads for the "Needs attention" and "Running" sections under the selected tab.
-    private var visibleThreads: [NativeThread] {
-        guard filter != "Recent" else { return [] }
-        let dates: [String: Date] = activityDates
-        return baseThreads.filter { thread in
-            let activity = SessionActivity(thread)
-            return filter == "All" || filter == "Needs attention" && activity.attention || filter == "Running" && activity.running || filter == "Pinned" && library.pins.contains(key(thread))
-        }.sorted { left, right in
-            let lp = library.pins.contains(key(left)), rp = library.pins.contains(key(right))
-            if lp != rp { return lp }
-            return ThreadOrder.precedes(dates[left.id], left.id, dates[right.id], right.id)
-        }
-    }
-    /// When each thread was last active: Zed's history time, otherwise the saved copy's.
-    private var activityDates: [String: Date] {
-        var dates: [String: Date] = [:]
-        for thread in baseThreads { dates[thread.id] = session.cachedConversation(thread.id)?.updatedAt }
-        for item in RecentHistoryThread.recent(in: session.workspaceHosts) {
-            if let date = item.thread.updatedAt { dates[item.id] = date }
-        }
-        return dates
-    }
-    private var recentThreads: [NativeThread] {
-        guard search.isEmpty, filter == "All", session.state == .live else { return [] }
-        return library.recent.compactMap { recentKey in
-            session.threads.first { key($0) == recentKey && session.matchesWorkspaceFilter($0) }
-        }.prefix(3).map { $0 }
     }
     var body: some View {
         NavigationStack(path: $navigationPath) {
@@ -94,11 +66,9 @@ struct SessionsView: View {
                 sessionNotices
                 filterBar
                 Hairline()
-                recentSection
+                ThreadGroupingPicker(grouping: $grouping).padding(.horizontal, 16).padding(.vertical, 8)
                 emptyState
-                groupedSections
-                recentInZedSection
-                olderHistorySection
+                threadList
             }.padding(.bottom, 16)
         }.background(ZLTheme.background).scrollDismissesKeyboard(.interactively)
             .searchable(text: $search, placement: .navigationBarDrawer(displayMode: .always), prompt: "Search sessions, agents and history")
@@ -118,7 +88,7 @@ struct SessionsView: View {
                 if let thread { dismissZedLinkKeyboard(); navigationPath = [thread]; session.notificationThreadID = nil }
             }
             .task(id: session.supportsWorkspaces && session.state == .live) {
-                // The header breadcrumb and the "Recent in Zed" list both read workspace.list.
+                // The header breadcrumb and the thread list both read workspace.list.
                 while !Task.isCancelled && session.supportsWorkspaces && session.state == .live {
                     await session.loadWorkspaces()
                     try? await Task.sleep(for: .seconds(30))
@@ -163,71 +133,80 @@ struct SessionsView: View {
         }
     }
 
-    private var filterLabels: [String] {
-        session.supportsRecentHistory ? ["All", "Needs attention", "Running", "Recent", "Pinned"] : ["All", "Needs attention", "Running", "Pinned"]
-    }
+    private var filterLabels: [String] { ["All", "Needs attention", "Running", "Pinned"] }
 
-    // MARK: Recent in Zed (last 3 days) and История (older)
+    // MARK: Thread list
 
-    /// Idle, saved and history threads of the selected workspace, newest first; nothing is cut off.
-    private var historyRows: [SessionHistoryRow] {
-        guard ["All", "Recent", "Pinned"].contains(filter) else { return [] }
+    /// Every thread of the selected workspace under the selected tab (exposed, saved and
+    /// history-only alike) in one list, latest message first.
+    private var rows: [SessionRowItem] {
         let base: [NativeThread] = baseThreads
         let byID: [String: NativeThread] = Dictionary(base.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
-        var seen: Set<String> = Set(base.filter { SessionActivity($0).group != nil }.map(\.id))
-        seen.formUnion(recentThreads.map(\.id))
-        var rows: [SessionHistoryRow] = []
+        var seen: Set<String> = []
+        var rows: [SessionRowItem] = []
         if session.supportsWorkspaces {
             for item in RecentHistoryThread.recent(in: session.filteredWorkspaceHosts) where !seen.contains(item.id) {
-                seen.insert(item.id)
                 let thread: NativeThread? = byID[item.id]
                 guard thread != nil || search.isEmpty || item.searchText.localizedCaseInsensitiveContains(search) else { continue }
-                rows.append(SessionHistoryRow(id: item.id, date: item.thread.updatedAt, thread: thread, history: item))
+                seen.insert(item.id)
+                rows.append(SessionRowItem(id: item.id, date: item.thread.activityAt, thread: thread, history: item))
             }
         }
         for thread in base where !seen.contains(thread.id) {
             seen.insert(thread.id)
-            rows.append(SessionHistoryRow(id: thread.id, date: session.cachedConversation(thread.id)?.updatedAt, thread: thread, history: nil))
+            // A thread hidden from the narrowed history by the workspace filter keeps its date.
+            let date: Date? = session.historyThread(thread.id)?.thread.activityAt ?? session.cachedConversation(thread.id)?.lastMessageAt
+            rows.append(SessionRowItem(id: thread.id, date: date, thread: thread, history: nil))
         }
-        if filter == "Pinned" { rows = rows.filter { $0.thread != nil && library.pins.contains(key($0.id)) } }
-        // Threads missing from Zed's history were appended last: merge them in by date.
-        return rows.sorted { ThreadOrder.precedes($0.date, $0.id, $1.date, $1.id) }
+        return rows.filter { matchesTab($0) }
+            .sorted { ThreadOrder.precedes($0.date, $0.id, $1.date, $1.id) }
     }
 
-    private func isRecent(_ row: SessionHistoryRow) -> Bool {
-        guard let date = row.date else { return true }
-        return Date().timeIntervalSince(date) <= recentWindow
+    private func matchesTab(_ row: SessionRowItem) -> Bool {
+        if filter == "All" { return true }
+        guard let thread = row.thread else { return false }
+        if filter == "Pinned" { return library.pins.contains(key(thread)) }
+        let activity = SessionActivity(thread)
+        return filter == "Needs attention" ? activity.attention : activity.running
     }
 
-    @ViewBuilder private var recentInZedSection: some View {
-        let rows: [SessionHistoryRow] = historyRows.filter { isRecent($0) }
-        if !rows.isEmpty {
-            HStack { SectionLabel("Recent in Zed"); Spacer(); Text("\(rows.count)").font(.caption.monospaced()).foregroundStyle(ZLTheme.muted) }
-                .padding(.horizontal, 16).padding(.top, 18).padding(.bottom, 6)
-            ForEach(SectionItem.list("recent-in-zed", rows)) { historyRow($0.value) }
-        }
-    }
-
-    @ViewBuilder private var olderHistorySection: some View {
-        let rows: [SessionHistoryRow] = historyRows.filter { !isRecent($0) }
-        if !rows.isEmpty {
-            HStack { SectionLabel("История"); Spacer(); Text("\(rows.count)").font(.caption.monospaced()).foregroundStyle(ZLTheme.muted) }
-                .padding(.horizontal, 16).padding(.top, 18).padding(.bottom, 6)
-            ForEach(SectionItem.list("older", Array(rows.prefix(historyLimit)))) { historyRow($0.value) }
-            if rows.count > historyLimit {
-                // Pages in as the list scrolls; the button states what is still below.
-                Button("Show more · \(rows.count - historyLimit) remaining") { historyLimit += 30 }
-                    .font(.footnote).padding(.horizontal, 16).frame(minHeight: 44)
-                    .onAppear { historyLimit += 30 }
-                    .accessibilityIdentifier("history-show-more")
+    @ViewBuilder private var threadList: some View {
+        let rows: [SessionRowItem] = self.rows
+        // A search looks into collapsed projects too.
+        let collapsed: Set<String> = search.isEmpty ? CollapsedProjects.set(collapsedProjects) : []
+        let items: [ThreadListItem<SessionRowItem>] = ThreadListItem.list(
+            rows, grouping: grouping, collapsed: collapsed, limit: historyLimit) { projectKey($0) }
+        ForEach(items) { item in
+            switch item {
+            case .header(let project, let count, let expanded):
+                ProjectGroupHeader(project: project, count: count, expanded: expanded) {
+                    collapsedProjects = CollapsedProjects.toggled(collapsedProjects, project.id)
+                }.padding(.horizontal, 16).background(ZLTheme.surface)
+            case .thread(let row, _):
+                historyRow(row)
             }
         }
+        if grouping == .time && rows.count > historyLimit {
+            // Pages in as the list scrolls; the button states what is still below.
+            Button("Show more · \(rows.count - historyLimit) remaining") { historyLimit += 30 }
+                .font(.footnote).padding(.horizontal, 16).frame(minHeight: 44)
+                .onAppear { historyLimit += 30 }
+                .accessibilityIdentifier("history-show-more")
+        }
     }
 
-    @ViewBuilder private func historyRow(_ row: SessionHistoryRow) -> some View {
+    private func projectKey(_ row: SessionRowItem) -> ProjectKey {
+        if let item = row.history {
+            return ProjectKey(host: item.hostLabel.isEmpty ? item.host : item.hostLabel, project: item.project)
+        }
+        let spot: (host: String?, workspace: String?) = row.thread.map { place($0) } ?? (nil, nil)
+        return ProjectKey(host: spot.host, project: spot.workspace)
+    }
+
+    @ViewBuilder private func historyRow(_ row: SessionRowItem) -> some View {
         if let thread = row.thread {
             HStack(spacing: 0) {
-                sessionLink(thread)
+                sessionLink(thread, lastMessageAt: row.date)
                 pinButton(thread)
             }
         } else if let item = row.history {
@@ -279,11 +258,11 @@ struct SessionsView: View {
         return (host, workspace)
     }
 
-    private func sessionLink(_ thread: NativeThread) -> some View {
+    private func sessionLink(_ thread: NativeThread, lastMessageAt: Date?) -> some View {
         let spot: (host: String?, workspace: String?) = place(thread)
         return NavigationLink(value: thread.id) {
             SessionRow(thread: thread, live: isLive(thread), updated: library.updated.contains(key(thread)),
-                       host: spot.host, workspace: spot.workspace)
+                       host: spot.host, workspace: spot.workspace, lastMessageAt: lastMessageAt)
         }.buttonStyle(.plain).accessibilityIdentifier("thread-" + thread.id)
             .allowsHitTesting(!session.demoPreview)
             .simultaneousGesture(TapGesture().onEnded { dismissZedLinkKeyboard(); library.opened(key(thread)) })
@@ -296,17 +275,7 @@ struct SessionsView: View {
                          title: item.thread.title ?? "Untitled thread", connectionName: profile.name,
                          hostID: item.hostID, hostLabel: item.hostLabel, projectID: item.projectID,
                          workspaceLabel: item.project, agent: session.agentDisplayName(item.thread.agent),
-                         updated: item.thread.updatedAt)
-    }
-
-    @ViewBuilder private var recentSection: some View {
-        if !recentThreads.isEmpty {
-            SectionLabel("Recently opened").padding(.horizontal, 16).padding(.top, 8)
-            ForEach(SectionItem.list("recently-opened", recentThreads)) { item in
-                sessionLink(item.value)
-                Hairline().padding(.leading, 16)
-            }
-        }
+                         updated: item.thread.activityAt)
     }
 
     private var emptyTitle: String {
@@ -330,7 +299,7 @@ struct SessionsView: View {
     }
 
     @ViewBuilder private var emptyState: some View {
-        if visibleThreads.isEmpty && historyRows.isEmpty && recentThreads.isEmpty {
+        if rows.isEmpty {
             VStack(alignment: .leading, spacing: 8) {
                 Text(emptyTitle).font(.headline)
                 Text(emptyDetail).font(.subheadline).foregroundStyle(ZLTheme.muted)
@@ -351,38 +320,12 @@ struct SessionsView: View {
         }
     }
 
-    private func rows(in group: String) -> [NativeThread] {
-        visibleThreads.filter { thread in
-            SessionActivity(thread).group == group && !recentThreads.contains { $0.id == thread.id }
-        }
-    }
-
     private func pinButton(_ thread: NativeThread) -> some View {
         let pinned: Bool = library.pins.contains(key(thread))
         return Button { library.toggle(key(thread)) } label: {
             Image(systemName: pinned ? "pin.fill" : "pin")
                 .foregroundStyle(pinned ? ZLTheme.focus : ZLTheme.muted).frame(width: 44, height: 44)
         }.accessibilityLabel(pinned ? "Unpin session" : "Pin session").accessibilityIdentifier("pin-" + thread.id)
-    }
-
-    private var groupedSections: some View {
-        ForEach(groups, id: \.self) { group in
-            groupSection(group, rows: rows(in: group))
-        }
-    }
-
-    @ViewBuilder private func groupSection(_ group: String, rows: [NativeThread]) -> some View {
-        if !rows.isEmpty {
-            HStack { SectionLabel(group); Spacer(); Text("\(rows.count)").font(.caption.monospaced()).foregroundStyle(ZLTheme.muted) }
-                .padding(.horizontal, 16).padding(.top, 18).padding(.bottom, 6)
-            ForEach(SectionItem.list(group, rows)) { item in
-                HStack(spacing: 0) {
-                    sessionLink(item.value)
-                    pinButton(item.value)
-                }
-                Hairline().padding(.leading, 16)
-            }
-        }
     }
 
     @ToolbarContentBuilder private var sessionsToolbar: some ToolbarContent {
@@ -440,22 +383,10 @@ struct SessionsView: View {
     }
 }
 
-/// Row identity inside one section of the Sessions list. A thread moves between sections
-/// (history, "Recently opened", "Running"), and a LazyVStack that sees the same id move
-/// from one ForEach to another can leave the row blank.
-private struct SectionItem<Value: Identifiable>: Identifiable where Value.ID == String {
-    let section: String
-    let value: Value
-    var id: String { section + "/" + value.id }
-
-    static func list(_ section: String, _ values: [Value]) -> [SectionItem] {
-        values.map { SectionItem(section: section, value: $0) }
-    }
-}
-
-/// A row of "Recent in Zed" / "История": an exposed or saved thread, or a history-only thread.
-private struct SessionHistoryRow: Identifiable {
+/// A row of the Sessions list: an exposed or saved thread, or a history-only thread.
+private struct SessionRowItem: Identifiable {
     let id: String
+    /// Last message; nil for a live thread Zed has not saved to history yet.
     let date: Date?
     let thread: NativeThread?
     let history: RecentHistoryThread?
@@ -468,7 +399,7 @@ private struct HistoryThreadRow: View {
 
     private var meta: String {
         var parts: [String] = [agent]
-        if let date = item.thread.updatedAt { parts.append(date.formatted(.relative(presentation: .named))) }
+        if let date = item.thread.activityAt { parts.append(ExtrasFormat.ago(date)) }
         if !item.thread.loaded { parts.append("Not loaded") }
         return parts.joined(separator: " · ")
     }
@@ -479,7 +410,7 @@ private struct HistoryThreadRow: View {
             VStack(alignment: .leading, spacing: 4) {
                 PlaceBadge(host: item.hostLabel.isEmpty ? item.host : item.hostLabel, workspace: item.project)
                 Text(item.thread.title ?? "Untitled thread").font(.body.weight(.medium)).foregroundStyle(ZLTheme.ink).lineLimit(2)
-                Text(meta).font(.caption).foregroundStyle(ZLTheme.muted).lineLimit(1)
+                Text(meta).font(.caption).foregroundStyle(ZLTheme.muted).lineLimit(2)
             }.frame(maxWidth: .infinity, alignment: .leading)
             Image(systemName: "chevron.right").font(.caption).foregroundStyle(ZLTheme.muted)
         }.padding(.leading, 16).padding(.trailing, 16).padding(.vertical, 14).contentShape(Rectangle())
@@ -576,6 +507,7 @@ private struct SessionRow: View {
     let updated: Bool
     var host: String? = nil
     var workspace: String? = nil
+    var lastMessageAt: Date? = nil
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     private var activity: SessionActivity { SessionActivity(thread) }
     private var tint: Color { activity.attention ? ZLTheme.warning : activity.running ? ZLTheme.focus : ZLTheme.muted }
@@ -596,6 +528,9 @@ private struct SessionRow: View {
                 Text(thread.agentName + " · " + (live || thread.status == "Saved copy" ? "" : "Last known: ") + activityLabel +
                      (activity == .approval ? " (\(thread.approvalCount ?? 0))" : activity == .input ? " (\(thread.inputCount ?? 0))" : ""))
                     .font(.caption).foregroundStyle(tint)
+                if let lastMessageAt {
+                    Text(ExtrasFormat.ago(lastMessageAt)).font(.caption).foregroundStyle(ZLTheme.muted)
+                }
                 if updated { Text("New activity").font(.caption2).foregroundStyle(ZLTheme.focus) }
             }.frame(maxWidth: .infinity, alignment: .leading)
             Image(systemName: "chevron.right").font(.caption).foregroundStyle(ZLTheme.muted)

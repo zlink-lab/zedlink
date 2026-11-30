@@ -9,16 +9,58 @@ import SwiftUI
     }
 }
 
-/// "Автопилот" in Summary: scheduled jobs of every gateway (swipe to cancel), the last log lines
-/// and a link to the full history. Hidden when no saved gateway supports `autopilot.status`.
-struct AutopilotSummarySection: View {
+/// The "Автопилот" tab.
+struct AutopilotTabView: View {
+    @EnvironmentObject private var extras: GatewayExtrasStore
+    @EnvironmentObject private var profiles: ProfileStore
+    @EnvironmentObject private var session: SessionManager
+    @EnvironmentObject private var summary: SummaryStore
+
+    var body: some View {
+        NavigationStack {
+            List {
+                if extras.autopilot.isEmpty {
+                    Text("Ни один сохранённый gateway пока не сообщил об автопилоте.")
+                        .font(.subheadline).foregroundStyle(ZLTheme.muted)
+                        .listRowBackground(ZLTheme.background)
+                }
+                AutopilotSection()
+            }
+            .listStyle(.plain).scrollContentBackground(.hidden).background(ZLTheme.background)
+            .navigationTitle("Автопилот").navigationBarTitleDisplayMode(.inline)
+            .refreshable { await refresh() }
+            .task {
+                while !Task.isCancelled {
+                    await refresh()
+                    try? await Task.sleep(for: .seconds(60))
+                }
+            }
+            .navigationDestination(for: SummaryRoute.self) { route in
+                switch route {
+                case .autopilotHistory: AutopilotHistoryView(scope: AutopilotHistoryScope())
+                case .autopilotSettings: AutopilotSettingsView()
+                default: EmptyView()
+                }
+            }
+        }
+    }
+
+    private func refresh() async {
+        // Job and log rows are titled from the summary's threads.
+        await summary.refresh(profiles: profiles.profiles)
+        await extras.refresh(profiles: profiles.profiles, preferring: session.profile)
+    }
+}
+
+/// Scheduled jobs of every gateway (swipe to cancel), the last log lines and a link to the full
+/// history. Hidden when no saved gateway supports `autopilot.status`.
+struct AutopilotSection: View {
     @EnvironmentObject private var extras: GatewayExtrasStore
     @EnvironmentObject private var profiles: ProfileStore
     @EnvironmentObject private var session: SessionManager
     @EnvironmentObject private var summary: SummaryStore
     @State private var issue = ""
     @State private var editing: JobRow?
-    @AppStorage("zedlink.summary.autopilotExpanded") private var expanded = false
 
     private struct JobRow: Identifiable {
         let gatewayID: String
@@ -54,7 +96,7 @@ struct AutopilotSummarySection: View {
     var body: some View {
         if !extras.autopilot.isEmpty {
             Section {
-                if expanded { expandedRows } else { collapsedRow }
+                jobAndLogRows
                 if !issue.isEmpty {
                     Text(issue).font(.caption).foregroundStyle(ZLTheme.danger).listRowBackground(ZLTheme.background)
                 }
@@ -65,34 +107,13 @@ struct AutopilotSummarySection: View {
                 .listRowBackground(ZLTheme.background)
                 .accessibilityIdentifier("summary-autopilot-settings")
             } header: {
-                CollapsibleHeader(title: "Автопилот · \(jobs.count)", expanded: $expanded)
+                SectionLabel("Задания · \(jobs.count)")
                     .accessibilityIdentifier("summary-autopilot")
             }
         }
     }
 
-    /// What the autopilot is doing, in one row: the next job, else the last action.
-    private var collapsedRow: some View {
-        Button { withAnimation { expanded = true } } label: {
-            Group {
-                if let next = jobs.first {
-                    jobRow(next)
-                } else if let last = log.first {
-                    logRow(last)
-                } else {
-                    Text(disabledEverywhere ? "Автопилот выключен." : "Заданий нет.")
-                        .font(.footnote).foregroundStyle(ZLTheme.muted)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                }
-            }
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .listRowBackground(ZLTheme.background)
-        .accessibilityHint("Разворачивает задания и историю автопилота")
-    }
-
-    @ViewBuilder private var expandedRows: some View {
+    @ViewBuilder private var jobAndLogRows: some View {
         if jobs.isEmpty {
             Text(emptyText)
                 .font(.footnote).foregroundStyle(ZLTheme.muted)

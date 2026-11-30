@@ -27,7 +27,7 @@ extension ThreadRef {
         self.init(gatewayID: entry.gatewayID, targetID: entry.targetID, threadID: entry.threadID, title: entry.title,
                   connectionName: entry.connectionName, hostID: entry.hostID, hostLabel: entry.hostLabel,
                   projectID: entry.projectID, workspaceLabel: entry.workspaceLabel, agent: entry.agent,
-                  state: entry.status.label, updated: entry.updatedAt)
+                  state: entry.status.label, updated: entry.activityAt)
     }
 }
 
@@ -48,7 +48,7 @@ extension SessionManager {
                          paths: thread?.workspacePaths ?? location?.project.paths ?? [],
                          agent: thread?.agentName ?? history.map { agentDisplayName($0.thread.agent) },
                          state: thread?.status,
-                         updated: history?.thread.updatedAt)
+                         updated: history?.thread.activityAt)
     }
 }
 

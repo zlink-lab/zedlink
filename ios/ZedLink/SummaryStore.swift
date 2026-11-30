@@ -39,6 +39,11 @@ struct SummaryEntry: Codable, Identifiable, Equatable {
     var agent: String?
     var status: Status
     var updatedAt: Date
+    /// Last message (the gateway's time, else Zed's history time); nil when neither is known.
+    var messageAt: Date? = nil
+
+    /// What the list is sorted by and shows.
+    var activityAt: Date { messageAt ?? updatedAt }
 
     var id: String { [gatewayID.lowercased(), targetID, threadID].joined(separator: "\n") }
 
@@ -160,7 +165,7 @@ struct SummaryEntry: Codable, Identifiable, Equatable {
                                              threadID: history.id, title: history.thread.title ?? "Untitled thread",
                                              agent: history.thread.agent,
                                              status: previous[history.id]?.status == .error ? .error : .done,
-                                             updatedAt: date)
+                                             updatedAt: date, messageAt: history.thread.activityAt)
         }
         for row in rows {
             guard let threadID = row["thread_id"] as? String else { continue }
@@ -169,6 +174,8 @@ struct SummaryEntry: Codable, Identifiable, Equatable {
                 gatewayID: gatewayID, connectionName: connectionName, targetID: targetID, threadID: threadID,
                 title: "Untitled Agent thread", status: status, updatedAt: now)
             entry.connectionName = connectionName
+            if let seconds = row["last_message_at"] as? Double { entry.messageAt = Date(timeIntervalSince1970: seconds) }
+            else if entry.messageAt == nil { entry.messageAt = previous[threadID]?.messageAt }
             if let title = row["title"] as? String, !title.isEmpty { entry.title = title }
             if let host = row["host_id"] as? String, !host.isEmpty { entry.hostID = host }
             if let project = row["project_id"] as? String, !project.isEmpty { entry.projectID = project }
@@ -176,7 +183,7 @@ struct SummaryEntry: Codable, Identifiable, Equatable {
             if let label = row["workspace_label"] as? String, !label.isEmpty { entry.workspaceLabel = label }
             else if entry.workspaceLabel == nil, let project = row["project"] as? String, !project.isEmpty { entry.workspaceLabel = project }
             if let agent = (row["agent"] as? [String: Any])?["name"] as? String, !agent.isEmpty { entry.agent = agent }
-            // A change of state is news: it moves the row to the top.
+            // A change of state keeps the row from expiring.
             if status != previous[threadID]?.status || status == .running || status == .waiting { entry.updatedAt = max(entry.updatedAt, now) }
             entry.status = status
             fresh[threadID] = entry
@@ -220,7 +227,8 @@ struct SummaryEntry: Codable, Identifiable, Equatable {
                                             projectID: thread.projectID ?? locatedProject?.id,
                                             workspaceLabel: thread.workspaceLabel ?? locatedProject?.name ?? thread.project,
                                             threadID: thread.id, title: thread.title, agent: thread.agentName,
-                                            status: status, updatedAt: now))
+                                            status: status, updatedAt: now,
+                                            messageAt: locatedProject?.threads.first(where: { $0.id == thread.id })?.activityAt))
                 changed = true
             }
         }
@@ -230,7 +238,7 @@ struct SummaryEntry: Codable, Identifiable, Equatable {
     private func normalize() {
         let now = Date()
         entries.removeAll { now.timeIntervalSince($0.updatedAt) > keepFor && !Self.isPinned($0) }
-        entries.sort { $0.updatedAt > $1.updatedAt }
+        entries.sort { $0.activityAt > $1.activityAt }
         if entries.count > maxEntries {
             var excess: Int = entries.count - maxEntries
             for index in entries.indices.reversed() where excess > 0 && !Self.isPinned(entries[index]) {
