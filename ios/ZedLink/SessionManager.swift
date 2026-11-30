@@ -94,6 +94,21 @@ import Network
         guard data.count <= 256 * 1024 else { issue = "Text files can be up to 256 KiB."; return }
         attachments.append(PromptAttachment(name: name, mimeType: mimeType, data: data))
     }
+    /// An answer carried into a new thread. It travels as a file: Zed takes at most 3000 bytes
+    /// of message text. Without any way to attach, a short answer becomes the draft.
+    private func attachForkedAnswer(_ answer: String) {
+        let data = Data(answer.utf8)
+        if capabilities.contains("thread.attachments") && data.count <= 256 * 1024 {
+            addTextFile(name: ForkedAnswer.fileName, mimeType: "text/markdown", data: data)
+        } else if supportsUploads {
+            addUpload(fileName: ForkedAnswer.fileName, mimeType: "text/markdown", data: data)
+        } else if data.count <= ForkedAnswer.maxDraftBytes {
+            draft = answer
+        } else {
+            issue = "The new session is open, but this Zed version cannot attach the answer. Copy it and paste it in parts."
+        }
+    }
+
     /// Uploads a phone file into the selected thread's project; the chip shows progress and the
     /// committed `upload_ref` goes into the next `thread.send`.
     func addUpload(fileName: String, mimeType: String?, data: Data) {
@@ -917,9 +932,10 @@ import Network
 
     /// Creates a native thread and selects it. With `workspace`, a closed workspace is opened first
     /// and its identity is sent as `host_id`/`project_id`/`workspace_paths` (older bridges ignore
-    /// these and create the thread in the target's project). `contextPaths` are attached to the draft.
+    /// these and create the thread in the target's project). `contextPaths` and `forkedAnswer` are
+    /// attached to the draft.
     func createThread(title: String, agentID: String, workspace: WorkspaceLocation? = nil,
-                      contextPaths initialPaths: [String] = []) async -> String? {
+                      contextPaths initialPaths: [String] = [], forkedAnswer: String? = nil) async -> String? {
         let serverActivity = ServerActivity.shared.begin("Создаю тред…")
         defer { serverActivity.end() }
         guard capabilities.contains("thread.create"), client != nil, instanceID != nil, epoch != nil,
@@ -963,6 +979,7 @@ import Network
                     await select(id)
                     if selectedThreadID == id {
                         for path in initialPaths.prefix(8) { contextPaths.insert(path) }
+                        if let forkedAnswer { attachForkedAnswer(forkedAnswer) }
                     }
                     return id
                 }
@@ -1013,7 +1030,8 @@ import Network
 
     /// Starts a new session in the same workspace and with the same agent as `threadID`, then opens it.
     @discardableResult
-    func createSiblingThread(of threadID: String, contextPaths paths: [String] = []) async -> String? {
+    func createSiblingThread(of threadID: String, contextPaths paths: [String] = [],
+                             forkedAnswer: String? = nil) async -> String? {
         guard let thread = threads.first(where: { $0.id == threadID }) else {
             issue = threadExposureIssue; return nil
         }
@@ -1024,7 +1042,7 @@ import Network
             agentID = createAgents.first(where: { $0.name == thread.agentName })?.id
         }
         let location: WorkspaceLocation? = workspaceLocation(for: thread)
-        guard let id = await createThread(title: "", agentID: agentID ?? createAgents.first?.id ?? "zed-agent", workspace: location, contextPaths: paths) else { return nil }
+        guard let id = await createThread(title: "", agentID: agentID ?? createAgents.first?.id ?? "zed-agent", workspace: location, contextPaths: paths, forkedAnswer: forkedAnswer) else { return nil }
         navigate(toThread: id)
         return id
     }

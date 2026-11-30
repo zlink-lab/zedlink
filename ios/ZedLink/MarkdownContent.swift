@@ -188,7 +188,7 @@ struct NativeMarkdownView: View {
                         HStack {
                             Text(language.isEmpty ? "Code" : language).font(.caption.monospaced()).foregroundStyle(ZLTheme.muted)
                             Spacer()
-                            Button("Copy") { UIPasteboard.general.string = code }.font(.caption).frame(minHeight: 44)
+                            CopyButton(text: code, label: "Copy code", title: "Copy")
                         }
                         self.code(code).frame(maxWidth: .infinity, alignment: .leading)
                     }.padding(10).background(ZLTheme.surface)

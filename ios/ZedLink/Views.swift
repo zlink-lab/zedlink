@@ -1255,6 +1255,7 @@ private struct SessionRow: View {
                 .coordinateSpace(name: "conversation-content")
                 .background { TranscriptScrollAttachment(controller: scroll) }
                 .environment(\.transcriptScroll, scroll)
+                .environment(\.forkSourceThreadID, threadID)
             }
             .coordinateSpace(name: "conversation-scroll")
             .background(GeometryReader { geometry in
@@ -2300,15 +2301,20 @@ struct NativeMessageView: View, Equatable {
         ([message.body] + message.reasoning).filter { !$0.isEmpty }.joined(separator: "\n\n")
     }
 
-    private var copyMessageButton: some View {
-        Button { UIPasteboard.general.string = selectableText } label: {
-            Image(systemName: "doc.on.doc")
-                .font(.caption).foregroundStyle(ZLTheme.muted)
-                .frame(width: 44, height: 44)
+    /// Actions sit under the message, where reading ends.
+    @ViewBuilder private var footer: some View {
+        if !selectableText.isEmpty {
+            HStack(spacing: 4) {
+                if message.kind == .user { Spacer(minLength: 0) }
+                CopyButton(text: selectableText, label: "Copy entire message")
+                    .accessibilityIdentifier("copy-message-\(message.id)")
+                if message.kind == .assistant && !message.body.isEmpty {
+                    ForkAnswerButton(answer: message.body)
+                        .accessibilityIdentifier("fork-message-\(message.id)")
+                }
+                if message.kind != .user { Spacer(minLength: 0) }
+            }
         }
-        .buttonStyle(.plain)
-        .accessibilityLabel("Copy entire message")
-        .accessibilityIdentifier("copy-message-\(message.id)")
     }
 
     var body: some View { content }
@@ -2319,12 +2325,9 @@ struct NativeMessageView: View, Equatable {
             HStack {
                 Spacer(minLength: 42)
                 VStack(alignment: .leading, spacing: 7) {
-                    HStack(spacing: 4) {
-                        SectionLabel(message.label)
-                        Spacer(minLength: 0)
-                        if !selectableText.isEmpty { copyMessageButton }
-                    }
+                    SectionLabel(message.label)
                     NativeMarkdownView(markdown: message.body)
+                    footer
                 }
                 .padding(.horizontal, 14).padding(.vertical, 11)
                 .background(ZLTheme.raised)
@@ -2334,15 +2337,13 @@ struct NativeMessageView: View, Equatable {
             ToolMessageView(message: message, copyText: selectableText).padding(.horizontal, 14).padding(.vertical, 10)
         default:
             VStack(alignment: .leading, spacing: 10) {
-                HStack(spacing: 4) {
-                    SectionLabel(message.label)
-                    Spacer(minLength: 0)
-                    if !selectableText.isEmpty { copyMessageButton }
-                }
+                SectionLabel(message.label)
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 ForEach(Array(message.reasoning.enumerated()), id: \.offset) { _, thought in
                     ThinkingDisclosure(thought: thought, live: thinkingLive)
                 }
                 if !message.body.isEmpty { NativeMarkdownView(markdown: message.body) }
+                footer
             }
             .padding(.horizontal, 16).padding(.vertical, 14)
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -2407,18 +2408,15 @@ private struct ToolMessageView: View {
                 }
                 .buttonStyle(.plain).frame(maxWidth: .infinity, minHeight: 44)
                 .accessibilityLabel(expanded ? "Hide tool details" : "Show tool details")
+            }
+            if expanded {
+                Hairline()
+                NativeMarkdownView(markdown: message.body)
                 if !copyText.isEmpty {
-                    Button { UIPasteboard.general.string = copyText } label: {
-                        Image(systemName: "doc.on.doc")
-                            .font(.caption).foregroundStyle(ZLTheme.muted)
-                            .frame(width: 44, height: 44)
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("Copy entire message")
-                    .accessibilityIdentifier("copy-message-\(message.id)")
+                    CopyButton(text: copyText, label: "Copy entire message")
+                        .accessibilityIdentifier("copy-message-\(message.id)")
                 }
             }
-            if expanded { Hairline(); NativeMarkdownView(markdown: message.body) }
         }
         .padding(12).background(ZLTheme.surface)
         .overlay(Rectangle().stroke(ZLTheme.line, lineWidth: 1))
