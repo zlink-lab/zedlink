@@ -353,6 +353,14 @@ fn reply_entry_index(event: NotificationEvent, snapshot: &Value) -> Option<u64> 
     Some(start + offset as u64)
 }
 
+fn series_body(messages: u64, reply: Option<String>) -> String {
+    let done = format!("Все циклы пройдены, сообщений: {messages}");
+    match reply {
+        Some(reply) => format!("{done}. {reply}"),
+        None => done,
+    }
+}
+
 fn push_body(event: NotificationEvent, snapshot: &Value) -> String {
     match event {
         NotificationEvent::Approval => snapshot["pending_approvals"]
@@ -484,6 +492,34 @@ fn valid_thread_id(value: &Value) -> Option<&str> {
     value
         .as_str()
         .filter(|id| !id.is_empty() && id.len() <= 128 && !id.chars().any(char::is_control))
+}
+
+/// Entry changes among the bridge events in `(after, through]`. Outside a turn entries are only
+/// replayed or redrawn (a thread being loaded), so then only removals count.
+fn entry_changes(events: &Value, after: u64, through: u64, busy: bool) -> Vec<db::EntryChange> {
+    let fresh = events
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|event| {
+            event["sequence"]
+                .as_u64()
+                .is_some_and(|sequence| sequence > after && sequence <= through)
+        })
+        .collect::<Vec<_>>();
+    let live = busy || fresh.iter().any(|event| event["kind"] == "turn.stopped");
+    fresh
+        .iter()
+        .filter_map(|event| {
+            let entry = event["entry_index"].as_u64()?;
+            match event["kind"].as_str()? {
+                "entry.added" if live => Some(db::EntryChange::Added(entry)),
+                "entry.updated" if live => Some(db::EntryChange::Updated(entry)),
+                "entry.removed" => Some(db::EntryChange::RemovedFrom(entry)),
+                _ => None,
+            }
+        })
+        .collect()
 }
 
 /// Bridge `turn.stopped` events in `(after, through]` that carry token usage.
@@ -1887,6 +1923,13 @@ impl Gateway {
                 .and_then(|events| latest_stop_reason(events, last_sequence))
                 .map(str::to_owned);
             if let Some(events) = events {
+                let busy = previous.status == "Generating" || observation.status == "Generating";
+                self.record_entry_times(
+                    &target.id,
+                    thread_id,
+                    entry_changes(events, previous.last_sequence, last_sequence, busy),
+                )
+                .await;
                 self.record_turn_usage(
                     &target.id,
                     thread_id,
@@ -1919,13 +1962,43 @@ impl Gateway {
             &observation,
             stop_reason.as_deref(),
         );
+        let settled_idle = observation.status == "Idle"
+            && snapshot["current_turn_id"].is_null()
+            && !observation.had_error
+            && observation.approvals.is_empty()
+            && observation.inputs.is_empty();
+        let series = self
+            .autopilot_series_alert(&target.id, thread_id, event, settled_idle)
+            .await;
+        if let autopilot::SeriesAlert::Completed(messages) = series {
+            // The user scheduled it from the phone, so it is announced even if the thread has
+            // since been used on the desktop.
+            let event = NotificationEvent::Done;
+            let (title, subtitle) = push_heading(thread, snapshot);
+            self.notify_all(&PushMessage {
+                title,
+                subtitle,
+                body: series_body(messages, last_agent_reply(snapshot)),
+                event,
+                target_id: target.id.clone(),
+                thread_id: thread_id.to_owned(),
+                instance_id: instance.to_owned(),
+                epoch: epoch.to_owned(),
+                project_id: nonempty(&thread["project_id"]).map(str::to_owned),
+                host_id: nonempty(&thread["host_id"]).map(str::to_owned),
+                entry_index: reply_entry_index(event, snapshot),
+            })
+            .await;
+        }
         if let Some(event) = event {
             // The first sight of a thread (gateway start, new Zed epoch) replays old state;
             // only changes count as new agent events.
             if previous.is_some() {
                 self.record_thread_event(&target.id, thread_id).await;
             }
-            if self.is_remote_thread(&target.id, thread_id).await {
+            if series == autopilot::SeriesAlert::Usual
+                && self.is_remote_thread(&target.id, thread_id).await
+            {
                 let (title, subtitle) = push_heading(thread, snapshot);
                 let message = PushMessage {
                     title,
@@ -1994,6 +2067,60 @@ impl Gateway {
             }
         }
         Some(observation)
+    }
+
+    async fn record_entry_times(
+        &self,
+        target_id: &str,
+        thread_id: &str,
+        changes: Vec<db::EntryChange>,
+    ) {
+        if changes.is_empty() {
+            return;
+        }
+        let (target_id, thread_id) = (target_id.to_owned(), thread_id.to_owned());
+        let now = now_seconds();
+        self.0
+            .database
+            .run(move |connection| {
+                db::record_entry_changes(connection, &target_id, &thread_id, now, &changes)
+            })
+            .await;
+    }
+
+    /// Adds `entry_times` to a transcript result: for every entry from `known_start` (what the
+    /// phone already shows) to the end of the result.
+    async fn attach_entry_times(
+        &self,
+        target_id: Option<&str>,
+        known_start: Option<u64>,
+        result: &mut Value,
+    ) {
+        let Ok(target) = self.target(target_id) else {
+            return;
+        };
+        let (Some(thread_id), Some(start)) = (
+            result["thread_id"].as_str().map(str::to_owned),
+            result["entry_start_index"].as_u64(),
+        ) else {
+            return;
+        };
+        let start = known_start.map_or(start, |known| known.min(start));
+        let Some(end) = result["entry_end_index"]
+            .as_u64()
+            .or_else(|| result["total_entries"].as_u64())
+        else {
+            return;
+        };
+        let target_id = target.id.clone();
+        let times = self
+            .0
+            .database
+            .run(move |connection| db::entry_times(connection, &target_id, &thread_id, start, end))
+            .await;
+        if let Some(times) = times {
+            result["entry_times"] = Value::from(times);
+        }
     }
 
     /// Stores each finished turn's token usage once (key: epoch and event sequence).
@@ -2953,6 +3080,11 @@ async fn rpc(State(state): State<Gateway>, headers: HeaderMap, body: Bytes) -> i
             "threads": list["threads"], "snapshot": snapshot, "pending_status": pending_status,
         });
         state.hide_service_threads(&mut result).await;
+        if result["snapshot"].is_object() {
+            state
+                .attach_entry_times(Some(target_id), None, &mut result["snapshot"])
+                .await;
+        }
         // Leave room for the RPC envelope inside the client's 4 MiB response cap.
         let max_result_size = MAX_PROBE_RESPONSE as usize - 512;
         if serde_json::to_vec(&result).is_ok_and(|body| body.len() > max_result_size) {
@@ -3042,6 +3174,14 @@ async fn rpc(State(state): State<Gateway>, headers: HeaderMap, body: Bytes) -> i
             ) && let Some(result) = response.get_mut("result")
             {
                 state.hide_service_threads(result).await;
+            }
+            if matches!(method.as_str(), "thread.snapshot" | "thread.history")
+                && let Some(result) = response.get_mut("result")
+            {
+                let known_start = request["params"]["entry_start_index"].as_u64();
+                state
+                    .attach_entry_times(target_id.as_deref(), known_start, result)
+                    .await;
             }
             response["request_id"] = json!(original_request_id);
             (StatusCode::OK, Json(response))
@@ -3187,6 +3327,27 @@ async fn event_stream(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn entry_changes_ignore_replayed_entries() {
+        let events = json!([
+            {"sequence": 1, "kind": "entry.added", "entry_index": 0},
+            {"sequence": 2, "kind": "entry.added", "entry_index": 1},
+            {"sequence": 3, "kind": "entry.updated", "entry_index": 1},
+            {"sequence": 4, "kind": "entry.removed", "entry_index": 1},
+        ]);
+        use db::EntryChange::{Added, RemovedFrom, Updated};
+        assert_eq!(
+            entry_changes(&events, 1, 4, true),
+            [Added(1), Updated(1), RemovedFrom(1)]
+        );
+        assert_eq!(entry_changes(&events, 0, 4, false), [RemovedFrom(1)]);
+        let finished = json!([
+            {"sequence": 1, "kind": "entry.added", "entry_index": 0},
+            {"sequence": 2, "kind": "turn.stopped"},
+        ]);
+        assert_eq!(entry_changes(&finished, 0, 2, false), [Added(0)]);
+    }
 
     #[test]
     fn workspace_methods_are_allowed_and_bounded() {

@@ -17,6 +17,7 @@ struct AutopilotSummarySection: View {
     @EnvironmentObject private var session: SessionManager
     @EnvironmentObject private var summary: SummaryStore
     @State private var issue = ""
+    @State private var editing: JobRow?
     @AppStorage("zedlink.summary.autopilotExpanded") private var expanded = false
 
     private struct JobRow: Identifiable {
@@ -98,10 +99,16 @@ struct AutopilotSummarySection: View {
                 .listRowBackground(ZLTheme.background)
         }
         ForEach(jobs) { row in
-            jobRow(row)
+            Button { editing = row } label: { jobRow(row).contentShape(Rectangle()) }
+                .buttonStyle(.plain)
+                // A cache warm-up is the autopilot's own job: it can only be cancelled.
+                .disabled(row.job.kind == "warm")
                 .listRowBackground(ZLTheme.background)
                 .swipeActions(edge: .trailing) {
                     Button("Отменить", role: .destructive) { cancel(row) }
+                }
+                .sheet(isPresented: Binding(get: { editing?.id == row.id }, set: { if !$0 { editing = nil } })) {
+                    editor(row)
                 }
         }
         ForEach(log) { row in
@@ -134,7 +141,7 @@ struct AutopilotSummarySection: View {
         }
         .padding(.vertical, 4)
         .accessibilityElement(children: .combine)
-        .accessibilityHint("Смахните влево, чтобы отменить")
+        .accessibilityHint("Нажмите, чтобы изменить. Смахните влево, чтобы отменить")
         .accessibilityIdentifier("autopilot-job-" + row.job.jobID)
     }
 
@@ -150,6 +157,16 @@ struct AutopilotSummarySection: View {
     private func logRow(_ row: LogRow) -> some View {
         AutopilotLogRow(entry: row.entry,
                         title: AutopilotTitles.title(summary, gatewayID: row.gatewayID, targetID: row.entry.targetID, threadID: row.entry.threadID))
+    }
+
+    @ViewBuilder private func editor(_ row: JobRow) -> some View {
+        // The sheet keeps the job as it was opened; the gateway refuses it if the series moved on.
+        if let job = editing?.job,
+           let profile = GatewayExtrasStore.route(gatewayID: row.gatewayID, in: profiles.profiles, preferring: session.profile) {
+            AutopilotJobEditor(profile: profile, job: job,
+                               threadTitle: AutopilotTitles.title(summary, gatewayID: row.gatewayID, targetID: job.targetID, threadID: job.threadID))
+                .environmentObject(extras)
+        }
     }
 
     private func cancel(_ row: JobRow) {
@@ -572,17 +589,9 @@ struct ThreadOutbox: View {
 
     @ViewBuilder private func editSheet(_ job: AutopilotJob) -> some View {
         if let profile = session.profile {
-            ContinueAtSheet(threadTitle: session.threads.first { $0.id == threadID }?.title ?? "Тред",
-                            defaultText: job.text ?? "", heading: "Изменить",
-                            note: job.sequence == nil
-                                ? "Новый текст и время запланированного сообщения."
-                                : "Меняется следующее сообщение серии (во всех оставшихся циклах) и время его отправки.",
-                            initialText: job.text ?? "", initialDate: job.at) { date, text in
-                do {
-                    try await extras.update(profile: profile, jobID: job.jobID, at: date, text: text)
-                    return nil
-                } catch { return AutopilotText.failure(error) }
-            }
+            AutopilotJobEditor(profile: profile, job: job,
+                               threadTitle: session.threads.first { $0.id == threadID }?.title ?? "Тред")
+                .environmentObject(extras)
         }
     }
 
@@ -862,7 +871,7 @@ struct ContinueAtSheet: View {
                 .accessibilityIdentifier("autopilot-series-cycles")
             Stepper("Пауза: \(max(1, pauseMinutes)) мин", value: $pauseMinutes, in: 0...1440, step: 5)
         } footer: {
-            Text("Всего сообщений: \(steps.count * cycles). Первое уйдёт в выбранное время, каждое следующее — когда агент закончит предыдущее и пройдёт пауза. При лимите серия ждёт сброса. Отменить всю серию можно в Сводке.")
+            Text("Всего сообщений: \(steps.count * cycles). Первое уйдёт в выбранное время, каждое следующее — когда агент закончит предыдущее и пройдёт пауза. При лимите серия ждёт сброса. Изменить или отменить серию можно в Сводке.")
         }
     }
 
@@ -880,6 +889,126 @@ struct ContinueAtSheet: View {
             } else {
                 failure = await schedule(chosen, trimmed.isEmpty ? nil : trimmed)
             }
+            busy = false
+            if let failure { issue = failure } else { dismiss() }
+        }
+    }
+}
+
+/// Editing a waiting job: the time and text of a single message, or a whole series.
+struct AutopilotJobEditor: View {
+    @EnvironmentObject private var extras: GatewayExtrasStore
+    let profile: ConnectionProfile
+    let job: AutopilotJob
+    let threadTitle: String
+
+    var body: some View {
+        if let sequence = job.sequence {
+            SeriesEditSheet(threadTitle: threadTitle, date: job.at, sequence: sequence) { date, edit in
+                do {
+                    try await extras.updateSeries(profile: profile, jobID: job.jobID, at: date, edit: edit)
+                    return nil
+                } catch is AutopilotSequenceUnsupported {
+                    return "Этот gateway ещё не умеет менять серию целиком. Обновите его."
+                } catch { return AutopilotText.failure(error) }
+            }
+        } else {
+            ContinueAtSheet(threadTitle: threadTitle, defaultText: job.text ?? "", heading: "Изменить",
+                            note: "Новый текст и время запланированного сообщения.",
+                            initialText: job.text ?? "", initialDate: job.at) { date, text in
+                do {
+                    try await extras.update(profile: profile, jobID: job.jobID, at: date, text: text)
+                    return nil
+                } catch { return AutopilotText.failure(error) }
+            }
+        }
+    }
+}
+
+/// A running series: when the next message goes out, every message, the cycles and the pause.
+struct SeriesEditSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    let threadTitle: String
+    let save: (Date?, AutopilotSeriesEdit) async -> String?
+    @State private var edit: AutopilotSeriesEdit
+    @State private var date: Date
+    /// An untouched time is not sent: a series waiting for the agent keeps its moment.
+    @State private var moved = false
+    @State private var busy = false
+    @State private var issue = ""
+
+    init(threadTitle: String, date: Date, sequence: AutopilotSequence,
+         save: @escaping (Date?, AutopilotSeriesEdit) async -> String?) {
+        self.threadTitle = threadTitle
+        self.save = save
+        _edit = State(initialValue: AutopilotSeriesEdit(sequence))
+        _date = State(initialValue: max(date, Date().addingTimeInterval(2 * 60)))
+    }
+
+    private var range: ClosedRange<Date> {
+        let now = Date()
+        return now.addingTimeInterval(60)...now.addingTimeInterval(7 * 24 * 60 * 60 - 60)
+    }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section {
+                    Text(threadTitle).font(.subheadline.weight(.medium)).lineLimit(2)
+                    DatePicker("Следующее", selection: Binding(get: { date }, set: { date = $0; moved = true }),
+                               in: range, displayedComponents: [.date, .hourAndMinute])
+                        .accessibilityIdentifier("series-edit-at")
+                } footer: {
+                    Text("Сейчас идёт \(edit.base.progressLabel). Новое время относится к следующему сообщению, дальше серия идёт по паузе.")
+                }
+                Section {
+                    ForEach($edit.steps) { $step in
+                        VStack(alignment: .leading, spacing: 4) {
+                            if edit.nextStep < edit.steps.count && edit.steps[edit.nextStep].id == step.id {
+                                Text("Следующее").font(.caption2).foregroundStyle(ZLTheme.focus)
+                            }
+                            TextField("Сообщение", text: $step.text, axis: .vertical).lineLimit(1...6)
+                        }
+                        .deleteDisabled(edit.steps.count < 2)
+                    }
+                    .onDelete { edit.steps.remove(atOffsets: $0) }
+                    if edit.steps.count < AutopilotSequence.maximumMessages {
+                        Button("Добавить сообщение", systemImage: "plus") { edit.steps.append(.init(text: "")) }
+                    }
+                } header: { Text("Сообщения по порядку") } footer: {
+                    Text("Изменения действуют на все следующие отправки. Смахните строку влево, чтобы удалить.")
+                }
+                Section {
+                    Stepper("Циклов: \(max(edit.cycles, edit.minimumCycles))",
+                            value: Binding(get: { max(edit.cycles, edit.minimumCycles) }, set: { edit.cycles = $0 }),
+                            in: min(edit.minimumCycles, AutopilotSequence.maximumCycles)...AutopilotSequence.maximumCycles)
+                    Stepper("Пауза: \(max(1, edit.pauseMinutes)) мин", value: $edit.pauseMinutes, in: 0...1440, step: 5)
+                } footer: {
+                    Text("Пройдено циклов: \(edit.base.completedCycles). Всего сообщений: \(edit.result.total).")
+                }
+                if !issue.isEmpty {
+                    Section { Text(issue).foregroundStyle(ZLTheme.danger).font(.footnote) }
+                }
+            }
+            .navigationTitle("Серия").navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("Отмена") { dismiss() }.disabled(busy) }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Сохранить") { submit() }
+                        .disabled(busy || !edit.isValid || (!moved && !edit.changed))
+                        .accessibilityIdentifier("series-edit-save")
+                }
+            }
+            .interactiveDismissDisabled(busy)
+        }
+    }
+
+    private func submit() {
+        busy = true; issue = ""
+        let chosen: Date? = moved ? date : nil
+        let changes: AutopilotSeriesEdit = edit
+        Task {
+            let failure: String? = await save(chosen, changes)
             busy = false
             if let failure { issue = failure } else { dismiss() }
         }

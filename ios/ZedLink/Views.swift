@@ -1422,7 +1422,8 @@ private struct SessionRow: View {
         return VStack(alignment: .leading, spacing: 0) {
             if question == nil {
                 NativeEntryView(markdown: snapshot.entries[offset], index: index,
-                                thinkingLive: snapshot.isBusy && index == snapshot.totalEntries - 1)
+                                thinkingLive: snapshot.isBusy && index == snapshot.totalEntries - 1,
+                                time: snapshot.entryTimes[index])
                     .equatable()
             }
             if let question { elicitationRow(question) }
@@ -2279,22 +2280,38 @@ struct NativeEntryView: View, Equatable {
     let markdown: String
     let index: Int
     let thinkingLive: Bool
+    var time: NativeEntryTime? = nil
 
     static func == (left: Self, right: Self) -> Bool {
         left.index == right.index && left.thinkingLive == right.thinkingLive && left.markdown == right.markdown
+            && left.time == right.time
     }
 
     var body: some View {
-        NativeMessageView(message: NativeEntryPresentation(markdown, index: index), thinkingLive: thinkingLive)
+        NativeMessageView(message: NativeEntryPresentation(markdown, index: index), thinkingLive: thinkingLive,
+                          time: time)
     }
 }
 
 struct NativeMessageView: View, Equatable {
     let message: NativeEntryPresentation
     let thinkingLive: Bool
+    var time: NativeEntryTime? = nil
 
     static func == (left: Self, right: Self) -> Bool {
-        left.message == right.message && left.thinkingLive == right.thinkingLive
+        left.message == right.message && left.thinkingLive == right.thinkingLive && left.time == right.time
+    }
+
+    /// The sender and the time: when a message was written, when an answer was last extended.
+    private var heading: some View {
+        HStack(spacing: 8) {
+            SectionLabel(message.label)
+            if let time {
+                Text(ExtrasFormat.time(message.kind == .user ? time.at : time.updatedAt))
+                    .font(.caption.monospacedDigit()).foregroundStyle(ZLTheme.muted)
+                    .accessibilityIdentifier("message-time-\(message.id)")
+            }
+        }
     }
 
     private var selectableText: String {
@@ -2325,7 +2342,7 @@ struct NativeMessageView: View, Equatable {
             HStack {
                 Spacer(minLength: 42)
                 VStack(alignment: .leading, spacing: 7) {
-                    SectionLabel(message.label)
+                    heading
                     NativeMarkdownView(markdown: message.body)
                     footer
                 }
@@ -2337,7 +2354,7 @@ struct NativeMessageView: View, Equatable {
             ToolMessageView(message: message, copyText: selectableText).padding(.horizontal, 14).padding(.vertical, 10)
         default:
             VStack(alignment: .leading, spacing: 10) {
-                SectionLabel(message.label)
+                heading
                     .frame(maxWidth: .infinity, alignment: .leading)
                 ForEach(Array(message.reasoning.enumerated()), id: \.offset) { _, thought in
                     ThinkingDisclosure(thought: thought, live: thinkingLive)
