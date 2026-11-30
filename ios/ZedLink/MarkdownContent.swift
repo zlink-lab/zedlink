@@ -48,8 +48,9 @@ enum MarkdownDocument {
     static func cachedInline(_ value: String) -> AttributedString {
         let key = value as NSString
         if let cached = inlineCache.object(forKey: key) { return cached.value }
-        let parsed = (try? AttributedString(markdown: value, options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace)))
-            ?? AttributedString(value)
+        let parsed = FileLinks.linked(
+            (try? AttributedString(markdown: value, options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace)))
+                ?? AttributedString(value))
         if value.utf8.count <= 128 * 1024 {
             inlineCache.setObject(InlineBox(parsed), forKey: key, cost: value.utf8.count)
         }
@@ -148,6 +149,7 @@ enum MarkdownDocument {
 
 struct NativeMarkdownView: View {
     let markdown: String
+    @State private var linkedFile: LinkedFile?
 
     @ViewBuilder private func inline(_ value: String, style: SelectableMarkdownStyle = .body) -> some View {
         if #available(iOS 27, *) {
@@ -202,6 +204,12 @@ struct NativeMarkdownView: View {
                 }
             }
         }.foregroundStyle(ZLTheme.ink).textSelection(.enabled)
+            .environment(\.openURL, OpenURLAction { url in
+                guard let path = FileLinks.path(from: url) else { return .systemAction }
+                linkedFile = FileLinks.file(path, in: markdown)
+                return .handled
+            })
+            .sheet(item: $linkedFile) { LinkedFileSheet(file: $0) }
     }
     private func tableRow(_ cells: [String], alignments: [MarkdownBlock.ColumnAlignment], header: Bool) -> some View {
         VStack(spacing: 0) {
@@ -257,8 +265,17 @@ private struct InlineSelectableMarkdownText: UIViewRepresentable {
     let markdown: Bool
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @Environment(\.openURL) private var openURL
 
-    final class Coordinator {
+    final class Coordinator: NSObject, UITextViewDelegate {
+        var open: OpenURLAction?
+
+        func textView(_ textView: UITextView, primaryActionFor textItem: UITextItem,
+                      defaultAction: UIAction) -> UIAction? {
+            guard case .link(let url) = textItem.content, let open else { return defaultAction }
+            return UIAction { _ in open(url) }
+        }
+
         var value: String?
         var style: SelectableMarkdownStyle?
         var markdown: Bool?
@@ -299,6 +316,8 @@ private struct InlineSelectableMarkdownText: UIViewRepresentable {
         view.textContainerInset = .zero
         view.textContainer.lineFragmentPadding = 0
         view.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        context.coordinator.open = openURL
+        view.delegate = context.coordinator
         view.attributedText = Self.styled(markdown ? MarkdownDocument.cachedInline(value) : AttributedString(value),
                                          style: style, traits: view.traitCollection)
         context.coordinator.record(self, traits: view.traitCollection)
@@ -306,6 +325,7 @@ private struct InlineSelectableMarkdownText: UIViewRepresentable {
     }
 
     func updateUIView(_ view: UITextView, context: Context) {
+        context.coordinator.open = openURL
         guard !context.coordinator.matches(self, traits: view.traitCollection) else { return }
         let parsed = markdown ? MarkdownDocument.cachedInline(value) : AttributedString(value)
         let styled = Self.styled(parsed, style: style, traits: view.traitCollection)

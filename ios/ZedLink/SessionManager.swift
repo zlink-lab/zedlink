@@ -2306,6 +2306,43 @@ import Network
         }
     }
 
+    /// The whole file, read in chunks. Files of SSH projects answer `pending` while Zed downloads them.
+    func fetchProjectFile(_ path: String) async throws -> Data {
+        let serverActivity = ServerActivity.shared.begin("Загружаю файл…")
+        defer { serverActivity.end() }
+        guard let client, let threadID = selectedThreadID else { throw GatewayFailure.native("INSTANCE_UNAVAILABLE") }
+        var data = Data()
+        var size: Int?
+        var waits = 0
+        while true {
+            try Task.checkCancellation()
+            let result = try await projectRPC(client, "project.file", threadID: threadID, params: [
+                "instance_id": instanceID ?? "", "epoch": epoch ?? "", "path": path,
+                "encoding": "base64", "offset": data.count])
+            if result["outcome"] as? String == "pending" {
+                waits += 1
+                guard waits < 40 else { throw GatewayFailure.native("FILE_UNAVAILABLE") }
+                try await Task.sleep(for: .seconds(1))
+                continue
+            }
+            guard let encoded = result["data"] as? String else {
+                // A bridge without binary reads ignores `encoding` and still serves whole text files.
+                guard data.isEmpty, let content = result["content"] as? String,
+                      result["truncated"] as? Bool != true else { throw GatewayFailure.native("UNSUPPORTED_FILE") }
+                return Data(content.utf8)
+            }
+            guard let chunk = Data(base64Encoded: encoded), let total = result["size"] as? Int,
+                  size == nil || size == total else { throw GatewayFailure.invalidResponse }
+            size = total
+            data.append(chunk)
+            if result["eof"] as? Bool == true {
+                guard data.count == total else { throw GatewayFailure.invalidResponse }
+                return data
+            }
+            guard !chunk.isEmpty, data.count < total else { throw GatewayFailure.invalidResponse }
+        }
+    }
+
     func previewFile(_ path: String) async {
         let serverActivity = ServerActivity.shared.begin("Открываю файл…")
         defer { serverActivity.end() }
@@ -2314,7 +2351,12 @@ import Network
         let scope = (profile?.id, targetID, instanceID, epoch, threadID)
         previewTitle = path; previewContent = ""; previewReadable = false; previewLoading = true; previewTruncated = false
         do {
-            let result = try await projectRPC(client, "project.file", threadID: threadID, params: ["instance_id": instanceID ?? "", "epoch": epoch ?? "", "path": path])
+            var result = try await projectRPC(client, "project.file", threadID: threadID, params: ["instance_id": instanceID ?? "", "epoch": epoch ?? "", "path": path])
+            for _ in 0..<40 where result["outcome"] as? String == "pending" {
+                try await Task.sleep(for: .seconds(1))
+                guard request == previewRequest else { return }
+                result = try await projectRPC(client, "project.file", threadID: threadID, params: ["instance_id": instanceID ?? "", "epoch": epoch ?? "", "path": path])
+            }
             guard request == previewRequest, scope.0 == profile?.id, scope.1 == targetID,
                   scope.2 == instanceID, scope.3 == epoch, scope.4 == selectedThreadID else { return }
             guard result["path"] as? String == path, let content = result["content"] as? String else {
@@ -2328,8 +2370,8 @@ import Network
             previewLoading = false; previewContent = "File unavailable: " + error.localizedDescription
             if (error as? GatewayFailure)?.isProjectNotOpen == true { projectNotOpen = true }
             else if case GatewayFailure.native("UNSUPPORTED_CAPABILITY") = error {
-                // The bridge lists files of open remote (SSH) projects but cannot read them yet.
-                previewContent = "Файлы этого удалённого проекта Zed пока не отдаёт на телефон (UNSUPPORTED_CAPABILITY)."
+                // Older bridges list files of remote (SSH) projects but cannot read them.
+                previewContent = "Эта сборка Zed ещё не отдаёт файлы удалённых проектов. Обновите ZLink-сборку Zed на компьютере."
             }
         }
     }

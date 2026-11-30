@@ -13,6 +13,7 @@ struct ProjectFileBrowser: View {
     @State private var searchTask: Task<Void, Never>?
     @State private var selectedLine: Int?
     @State private var openingProject = false
+    @State private var linkedFile: LinkedFile?
 
     private var entries: [NativeProjectFile] {
         let prefix = directory.isEmpty ? "" : directory + "/"
@@ -86,6 +87,7 @@ struct ProjectFileBrowser: View {
                             Button {
                                 dismissZedLinkKeyboard()
                                 if entry.kind == "directory" { directory = entry.id; query = "" }
+                                else if FileLinks.isDocument(entry.id) { linkedFile = LinkedFile(candidates: [entry.id]) }
                                 else { selectedLine = nil; reading = true; Task { await session.previewFile(entry.id) } }
                             } label: {
                                 HStack {
@@ -109,6 +111,7 @@ struct ProjectFileBrowser: View {
                     .navigationTitle("Project files")
             }
         }.navigationBarTitleDisplayMode(.inline)
+            .sheet(item: $linkedFile) { LinkedFileSheet(file: $0) }
             .task(id: directory) { await session.loadDirectory(directory) }
             .onDisappear { searchTask?.cancel() }
             .onChange(of: session.operationScope) { _, _ in searchTask?.cancel(); matches = []; searchStatus = ""; reading = false }
