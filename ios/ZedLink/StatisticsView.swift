@@ -49,6 +49,10 @@ struct StatisticsView: View {
             if gateways.isEmpty {
                 Text("Сначала добавьте подключение в Settings › Connections.").foregroundStyle(ZLTheme.muted)
             } else {
+                Section {
+                    NavigationLink("Расход по моделям и проектам") { ModelUsageView(gatewayID: gatewayID) }
+                        .accessibilityIdentifier("stats-model-usage")
+                }
                 tokensSection
                 totalsSection
                 topThreadsSection

@@ -465,7 +465,7 @@ impl Gateway {
             .collect()
     }
 
-    /// `stats.thread`, `stats.usage`, `stats.limits`.
+    /// `stats.thread`, `stats.usage`, `stats.limits`, `stats.models`.
     pub(super) async fn stats_rpc(
         &self,
         method: &str,
@@ -546,6 +546,16 @@ impl Gateway {
                     }
                 }
                 (StatusCode::OK, Ok(stats))
+            }
+            "stats.models" => {
+                let today = chrono::Local::now().date_naive();
+                let Some((since, until)) = model_usage::period(params, today) else {
+                    return invalid_request();
+                };
+                match self.model_usage_report(since, until).await {
+                    Some(report) => (StatusCode::OK, Ok(report)),
+                    None => history_unavailable(),
+                }
             }
             "stats.limits" => {
                 let Some(agent) = params["agent"].as_str().filter(|agent| {

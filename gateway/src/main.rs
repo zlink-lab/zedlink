@@ -48,6 +48,7 @@ mod db;
 mod feed;
 mod limits;
 mod metrics;
+mod model_usage;
 mod self_update;
 mod unread;
 mod zed_control;
@@ -742,6 +743,8 @@ async fn run_gateway(
     tokio::spawn(async move { autopilot.autopilot_runner().await });
     let metrics = state.clone();
     tokio::spawn(async move { metrics.metrics_sampler().await });
+    let usage = state.clone();
+    tokio::spawn(async move { usage.model_usage_scanner().await });
 
     let mut servers = JoinSet::new();
     for (listener, tls) in servers_to_start {
@@ -793,6 +796,7 @@ async fn main() -> Result<()> {
             )
             .await
         }
+        Some("usage") if args.len() <= 3 => model_usage::print_report(&args[1..]),
         Some("serve-routes") if args.len() == 4 => {
             let path = PathBuf::from(&args[1]);
             if !path.is_absolute() {
@@ -2662,6 +2666,7 @@ fn allowed_rpc_method(method: &str) -> bool {
             | "stats.thread"
             | "stats.usage"
             | "stats.limits"
+            | "stats.models"
             | "metrics.hosts"
             | "metrics.history"
             | "notifications.list"
@@ -3575,6 +3580,7 @@ mod tests {
             "stats.thread",
             "stats.usage",
             "stats.limits",
+            "stats.models",
         ] {
             assert!(allowed_rpc_method(method), "{method}");
             assert!(gateway_local_method(method), "{method}");

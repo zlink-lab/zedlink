@@ -1191,6 +1191,10 @@ struct LimitSample: Identifiable, Equatable {
                                    params: ["days": min(90, max(1, days))]))
     }
 
+    func modelUsage(profile: ConnectionProfile, query: [String: Any]) async throws -> ModelUsageReport {
+        ModelUsageReport(try await stats("stats.models", feature: "stats.models", profile: profile, params: query))
+    }
+
     func limitSamples(profile: ConnectionProfile, agent: String, hours: Int) async throws -> [LimitSample] {
         LimitSample.list(try await stats("stats.limits", feature: "stats.limits", profile: profile,
                                          params: ["agent": agent, "hours": min(168, max(1, hours))]))
