@@ -52,6 +52,51 @@ extension SessionManager {
     }
 }
 
+extension SessionManager {
+    /// Long press on a project header: connects to the thread's gateway and target if needed,
+    /// starts a new session in the thread's project with the thread's agent and opens it.
+    @discardableResult
+    func createThread(nextTo ref: ThreadRef, profiles: [ConnectionProfile]) async -> Bool {
+        let sameGateway: Bool = profile?.gatewayID.caseInsensitiveCompare(ref.gatewayID) == .orderedSame
+        if !sameGateway || ref.targetID != targetID || state != .live {
+            let candidate: ConnectionProfile? = sameGateway ? profile
+                : profiles.first(where: { $0.gatewayID.caseInsensitiveCompare(ref.gatewayID) == .orderedSame })
+            guard let candidate else {
+                issue = "This project belongs to a connection that is not saved on this iPhone."
+                return false
+            }
+            if sameGateway && ref.targetID == targetID { await refresh() }
+            else { await connect(candidate, target: ref.targetID) }
+        }
+        guard state == .live else {
+            if issue.isEmpty { issue = "Reconnect before starting a session." }
+            return false
+        }
+        if threads.contains(where: { $0.id == ref.threadID }) {
+            return await createSiblingThread(of: ref.threadID) != nil
+        }
+        if supportsWorkspaces { await loadWorkspaces() }
+        let host: WorkspaceHost? = workspaceHosts.first(where: { host in
+            host.projects.contains(where: { project in
+                project.id == ref.projectID || project.threads.contains(where: { $0.id == ref.threadID })
+            })
+        })
+        let project: WorkspaceProject? = host?.projects.first(where: { $0.id == ref.projectID })
+            ?? host?.projects.first(where: { project in project.threads.contains(where: { $0.id == ref.threadID }) })
+        guard let host, let project else {
+            issue = "The project of this thread is unknown to desktop Zed."
+            return false
+        }
+        if createAgents.isEmpty { await loadCreateOptions() }
+        let agentID: String = createAgents.first(where: { $0.id == ref.agent || $0.name == ref.agent })?.id
+            ?? createAgents.first?.id ?? "zed-agent"
+        guard let id = await createThread(title: "", agentID: agentID,
+                                          workspace: WorkspaceLocation(host: host, project: project)) else { return false }
+        navigate(toThread: id)
+        return true
+    }
+}
+
 /// Long press on a thread row: mark as read, pin, go to its workspace, see its parameters.
 struct ThreadActionsMenu: ViewModifier {
     @EnvironmentObject private var session: SessionManager
