@@ -21,7 +21,7 @@ struct SessionsView: View {
     @State private var historyLimit = 30
     @State private var infoThread: ThreadRef?
     @AppStorage(ThreadGrouping.key) private var grouping = ThreadGrouping.time
-    @AppStorage(ThreadGrouping.collapsedKey) private var collapsedProjects = ""
+    @State private var accordion = ProjectAccordion()
     @Binding var navigationPath: [String]
     private func key(_ thread: NativeThread) -> String { key(thread.id) }
     private func key(_ threadID: String) -> String {
@@ -60,16 +60,22 @@ struct SessionsView: View {
     }
 
     private var sessionsList: some View {
-        ScrollView {
-            LazyVStack(alignment: .leading, spacing: 0) {
-                connectionHeader
-                sessionNotices
-                filterBar
-                Hairline()
-                ThreadGroupingPicker(grouping: $grouping).padding(.horizontal, 16).padding(.vertical, 8)
-                emptyState
-                threadList
-            }.padding(.bottom, 16)
+        ScrollViewReader { proxy in
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 0) {
+                    connectionHeader
+                    sessionNotices
+                    filterBar
+                    Hairline()
+                    ThreadGroupingPicker(grouping: $grouping).padding(.horizontal, 16).padding(.vertical, 8)
+                    emptyState
+                    threadList
+                }.padding(.bottom, 16)
+            }
+            // The projects above an expanded one collapse; keep the expanded header in view.
+            .onChange(of: accordion) { _, accordion in
+                if let open = accordion.open { proxy.scrollTo("header/" + open, anchor: .top) }
+            }
         }.background(ZLTheme.background).scrollDismissesKeyboard(.interactively)
             .searchable(text: $search, placement: .navigationBarDrawer(displayMode: .always), prompt: "Search sessions, agents and history")
             .onSubmit(of: .search) { dismissZedLinkKeyboard() }
@@ -173,15 +179,18 @@ struct SessionsView: View {
     @ViewBuilder private var threadList: some View {
         let rows: [SessionRowItem] = self.rows
         // A search looks into collapsed projects too.
-        let collapsed: Set<String> = search.isEmpty ? CollapsedProjects.set(collapsedProjects) : []
+        let searching: Bool = !search.isEmpty
+        let accordion: ProjectAccordion = accordion
         let items: [ThreadListItem<SessionRowItem>] = ThreadListItem.list(
-            rows, grouping: grouping, collapsed: collapsed, limit: historyLimit) { projectKey($0) }
+            rows, grouping: grouping, expanded: { accordion.expanded($0, searching: searching) },
+            limit: historyLimit) { projectKey($0) }
         ForEach(items) { item in
             switch item {
             case .header(let project, let count, let expanded):
-                ProjectGroupHeader(project: project, count: count, expanded: expanded) {
-                    collapsedProjects = CollapsedProjects.toggled(collapsedProjects, project.id)
-                }.padding(.horizontal, 16).background(ZLTheme.surface)
+                ProjectGroupHeader(project: project, count: count, expanded: expanded,
+                                   toggle: { withAnimation(.easeInOut(duration: 0.16)) { self.accordion.toggle(project.id) } },
+                                   newChat: newChat(in: project, rows: rows))
+                    .padding(.horizontal, 16).background(ZLTheme.surface)
             case .thread(let row, _):
                 historyRow(row)
             }
@@ -192,6 +201,17 @@ struct SessionsView: View {
                 .font(.footnote).padding(.horizontal, 16).frame(minHeight: 44)
                 .onAppear { historyLimit += 30 }
                 .accessibilityIdentifier("history-show-more")
+        }
+    }
+
+    /// A new chat in the project of its latest thread, with that thread's agent.
+    private func newChat(in project: ProjectKey, rows: [SessionRowItem]) -> (() -> Void)? {
+        guard session.capabilities.contains("thread.create"),
+              let latest = rows.first(where: { projectKey($0).id == project.id }),
+              let ref = latest.history.flatMap({ historyRef($0) }) ?? session.threadRef(latest.id) else { return nil }
+        return {
+            dismissZedLinkKeyboard()
+            Task { await session.createThread(nextTo: ref, profiles: profiles.profiles) }
         }
     }
 

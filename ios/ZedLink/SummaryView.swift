@@ -30,7 +30,7 @@ struct SummaryView: View {
     /// Why the last tapped thread could not be opened (the Sessions tab shows the full issue).
     @State private var openIssue = ""
     @AppStorage(ThreadGrouping.key) private var grouping = ThreadGrouping.time
-    @AppStorage(ThreadGrouping.collapsedKey) private var collapsedProjects = ""
+    @State private var accordion = ProjectAccordion()
     @AppStorage("zedlink.summary.statisticsExpanded") private var statisticsExpanded = false
 
     private var matching: [SummaryEntry] {
@@ -39,18 +39,24 @@ struct SummaryView: View {
 
     var body: some View {
         NavigationStack(path: $path) {
-            List {
-                switch scope {
-                case .all:
-                    statusSection
-                    statisticsSpoiler
-                    threadsSection
-                case .unread:
-                    openIssueRow
-                    unreadSection
-                case .notifications:
-                    openIssueRow
-                    NotificationInbox(filter: $feedFilter, search: search)
+            ScrollViewReader { proxy in
+                List {
+                    switch scope {
+                    case .all:
+                        statusSection
+                        statisticsSpoiler
+                        threadsSection
+                    case .unread:
+                        openIssueRow
+                        unreadSection
+                    case .notifications:
+                        openIssueRow
+                        NotificationInbox(filter: $feedFilter, search: search)
+                    }
+                }
+                // The projects above an expanded one collapse; keep the expanded header in view.
+                .onChange(of: accordion) { _, accordion in
+                    if let open = accordion.open { proxy.scrollTo("header/" + open, anchor: .top) }
                 }
             }
             .listStyle(.plain).scrollContentBackground(.hidden).background(ZLTheme.background)
@@ -221,23 +227,25 @@ struct SummaryView: View {
     @ViewBuilder private var threadsSection: some View {
         let rows: [SummaryEntry] = matching
         let severalGateways: Bool = Set(rows.map { $0.gatewayID.lowercased() }).count > 1
-        let collapsed: Set<String> = search.isEmpty ? CollapsedProjects.set(collapsedProjects) : []
+        let searching: Bool = !search.isEmpty
+        let accordion: ProjectAccordion = accordion
         if !rows.isEmpty {
             ThreadGroupingPicker(grouping: $grouping)
                 .listRowBackground(ZLTheme.background)
                 .listRowSeparator(.hidden)
         }
         let items: [ThreadListItem<SummaryEntry>] = ThreadListItem.list(
-            rows, grouping: grouping, collapsed: collapsed, limit: threadLimit) { entry in
-            ProjectKey(scope: entry.gatewayID.lowercased() + "/" + entry.targetID, host: entry.hostLabel,
-                       project: entry.workspaceLabel, connection: severalGateways ? entry.connectionName : nil)
+            rows, grouping: grouping, expanded: { accordion.expanded($0, searching: searching) },
+            limit: threadLimit) { entry in
+            projectKey(entry, severalGateways: severalGateways)
         }
         ForEach(items) { item in
             switch item {
             case .header(let project, let count, let expanded):
-                ProjectGroupHeader(project: project, count: count, expanded: expanded) {
-                    collapsedProjects = CollapsedProjects.toggled(collapsedProjects, project.id)
-                }.listRowBackground(ZLTheme.surface)
+                ProjectGroupHeader(project: project, count: count, expanded: expanded,
+                                   toggle: { withAnimation(.easeInOut(duration: 0.16)) { self.accordion.toggle(project.id) } },
+                                   newChat: newChat(in: project, rows: rows, severalGateways: severalGateways))
+                    .listRowBackground(ZLTheme.surface)
             case .thread(let entry, _):
                 row(entry)
             }
@@ -246,6 +254,24 @@ struct SummaryView: View {
             Button("Show more · \(rows.count - threadLimit) remaining") { threadLimit += 40 }
                 .font(.footnote)
                 .onAppear { threadLimit += 40 }
+        }
+    }
+
+    private func projectKey(_ entry: SummaryEntry, severalGateways: Bool) -> ProjectKey {
+        ProjectKey(scope: entry.gatewayID.lowercased() + "/" + entry.targetID, host: entry.hostLabel,
+                   project: entry.workspaceLabel, connection: severalGateways ? entry.connectionName : nil)
+    }
+
+    /// A new chat in the project of its latest thread, on that thread's connection and with its agent.
+    private func newChat(in project: ProjectKey, rows: [SummaryEntry], severalGateways: Bool) -> (() -> Void)? {
+        guard let latest = rows.first(where: { projectKey($0, severalGateways: severalGateways).id == project.id }),
+              latest.workspaceLabel?.isEmpty == false else { return nil }
+        let ref = ThreadRef(entry: latest)
+        return {
+            Task {
+                if await session.createThread(nextTo: ref, profiles: profiles.profiles),
+                   let profile = session.profile { profiles.markUsed(profile) }
+            }
         }
     }
 

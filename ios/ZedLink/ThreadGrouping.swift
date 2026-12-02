@@ -6,7 +6,6 @@ enum ThreadGrouping: String, CaseIterable, Identifiable {
     case time, project
 
     static let key = "zedlink.threadGrouping"
-    static let collapsedKey = "zedlink.collapsedProjects"
 
     var id: String { rawValue }
     var label: String { self == .time ? "По времени" : "По проектам" }
@@ -39,8 +38,8 @@ enum ThreadListItem<Row: Identifiable>: Identifiable where Row.ID == String {
     }
 
     /// `rows` come latest first, so projects are ordered by their latest message too.
-    /// `time` keeps the first `limit` rows; `project` shows every row of the open projects.
-    static func list(_ rows: [Row], grouping: ThreadGrouping, collapsed: Set<String>, limit: Int,
+    /// `time` keeps the first `limit` rows; `project` shows every row of the expanded projects.
+    static func list(_ rows: [Row], grouping: ThreadGrouping, expanded: (String) -> Bool, limit: Int,
                      project: (Row) -> ProjectKey) -> [ThreadListItem] {
         guard grouping == .project else {
             return rows.prefix(limit).map { .thread($0, id: "time/" + $0.id) }
@@ -54,20 +53,21 @@ enum ThreadListItem<Row: Identifiable>: Identifiable where Row.ID == String {
         }
         return order.flatMap { key -> [ThreadListItem] in
             let members: [Row] = groups[key.id] ?? []
-            let expanded: Bool = !collapsed.contains(key.id)
-            let header = ThreadListItem.header(key, count: members.count, expanded: expanded)
-            return [header] + (expanded ? members.map { .thread($0, id: key.id + "/" + $0.id) } : [])
+            let open: Bool = expanded(key.id)
+            let header = ThreadListItem.header(key, count: members.count, expanded: open)
+            return [header] + (open ? members.map { .thread($0, id: key.id + "/" + $0.id) } : [])
         }
     }
 }
 
-/// The collapsed projects as one stored string.
-enum CollapsedProjects {
-    static func set(_ stored: String) -> Set<String> { Set(stored.split(separator: "\n").map(String.init)) }
+/// Projects open like an accordion: a list starts with every project collapsed, expanding one
+/// collapses the others, and a search shows every project expanded.
+struct ProjectAccordion: Equatable {
+    private(set) var open: String?
 
-    static func toggled(_ stored: String, _ id: String) -> String {
-        set(stored).symmetricDifference([id]).sorted().joined(separator: "\n")
-    }
+    func expanded(_ id: String, searching: Bool) -> Bool { searching || open == id }
+
+    mutating func toggle(_ id: String) { open = open == id ? nil : id }
 }
 
 struct ThreadGroupingPicker: View {
@@ -87,6 +87,8 @@ struct ProjectGroupHeader: View {
     let count: Int
     let expanded: Bool
     let toggle: () -> Void
+    /// Long press: a new chat in this project; nil hides the menu.
+    var newChat: (() -> Void)? = nil
 
     var body: some View {
         Button(action: toggle) {
@@ -102,6 +104,11 @@ struct ProjectGroupHeader: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .contextMenu {
+            if let newChat {
+                Button("Новый чат", systemImage: "plus.bubble", action: newChat)
+            }
+        }
         .accessibilityValue(expanded ? "развёрнуто" : "свёрнуто")
         .accessibilityIdentifier("project-group")
     }
