@@ -221,6 +221,8 @@ struct ThreadObservation {
     /// Since when a Generating thread has had no new event (autopilot stall detection).
     quiet_since: Option<Instant>,
     stall_handled: bool,
+    /// Zed's sidebar shows an unread dot; `None` from bridges that do not report it.
+    desktop_unread: Option<bool>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -592,6 +594,18 @@ fn usage_agent(thread: &Value) -> String {
 
 /// Whether the bridge reported a user message typed in desktop Zed.
 /// A later update may relabel the same entry as remote (its receipt arrived late).
+/// The thread is on screen in desktop Zed, or its unread dot there was just cleared
+/// (opened in Zed, or read on another device and passed on to Zed).
+fn seen_on_desktop(
+    previous: Option<&ThreadObservation>,
+    current: &ThreadObservation,
+    thread: &Value,
+) -> bool {
+    thread["desktop_viewing"].as_bool() == Some(true)
+        || (previous.and_then(|previous| previous.desktop_unread) == Some(true)
+            && current.desktop_unread == Some(false))
+}
+
 fn has_local_user_message(events: &Value, through_sequence: u64) -> bool {
     let Some(events) = events.as_array() else {
         return false;
@@ -1923,6 +1937,7 @@ impl Gateway {
             last_sequence,
             quiet_since: None,
             stall_handled: false,
+            desktop_unread: thread["desktop_unread"].as_bool(),
         };
         let mut stop_reason = None;
         if let Some(previous) = previous {
@@ -2047,6 +2062,10 @@ impl Gateway {
                 )
                 .await;
             }
+        }
+        if seen_on_desktop(previous, &observation, thread) {
+            self.mark_thread_read_everywhere(&target.id, thread_id)
+                .await;
         }
         if observation.status == "Generating" {
             // Waiting for the user or for a running subagent is not a stall.
@@ -3554,6 +3573,27 @@ mod tests {
         assert!(state.vapid_private_key.is_empty());
         assert!(state.push_subscriptions.is_empty());
         assert!(state.apns_devices.is_empty());
+    }
+
+    #[test]
+    fn desktop_view_or_cleared_dot_counts_as_seen() {
+        let unread = ThreadObservation {
+            desktop_unread: Some(true),
+            ..Default::default()
+        };
+        let read = ThreadObservation {
+            desktop_unread: Some(false),
+            ..Default::default()
+        };
+        let old_bridge = ThreadObservation::default();
+        let listed = json!({"thread_id": "t"});
+        assert!(seen_on_desktop(Some(&unread), &read, &listed));
+        assert!(!seen_on_desktop(Some(&read), &read, &listed));
+        assert!(!seen_on_desktop(Some(&read), &unread, &listed));
+        assert!(!seen_on_desktop(None, &read, &listed));
+        assert!(!seen_on_desktop(Some(&unread), &old_bridge, &listed));
+        let on_screen = json!({"thread_id": "t", "desktop_viewing": true});
+        assert!(seen_on_desktop(None, &old_bridge, &on_screen));
     }
 
     #[test]
