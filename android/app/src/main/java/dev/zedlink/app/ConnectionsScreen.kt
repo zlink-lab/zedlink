@@ -179,7 +179,7 @@ data class ConnectionDraft(
                 }
             }
         }
-        Text("Connect your private route separately. ZedLink checks HTTPS and pairing; it does not turn your VPN on.", color = Muted, fontSize = 12.sp)
+        Text("Connect your private route separately. ZLink checks HTTPS and pairing; it does not turn your VPN on.", color = Muted, fontSize = 12.sp)
         OutlinedTextField(draft.endpoint, { change(draft.copy(endpoint = it)); observed = ""; tested = null }, label = { Text("HTTPS address") }, enabled = !busy, modifier = Modifier.fillMaxWidth())
         TextButton(onClick = { advanced = !advanced }) { Text(if (advanced) "Hide gateway identity" else "Gateway identity") }
         if (advanced) OutlinedTextField(draft.gateway, { change(draft.copy(gateway = it)); observed = ""; tested = null }, label = { Text("Expected identity from workstation") }, enabled = !busy && !draft.editing, modifier = Modifier.fillMaxWidth())

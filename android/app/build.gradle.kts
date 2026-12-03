@@ -9,7 +9,7 @@ android {
     compileSdk = 35
 
     defaultConfig {
-        applicationId = "dev.zedlink.app"
+        applicationId = "cx.m42.zlink"
         minSdk = 26
         targetSdk = 35
         versionCode = 18

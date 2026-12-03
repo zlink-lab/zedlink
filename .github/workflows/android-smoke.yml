@@ -2,7 +2,7 @@ name: Android smoke
 
 on:
   push:
-    branches: [main]
+    branches: [main, 'feature/**']
     paths:
       - android/**
       - .github/workflows/android-smoke.yml
@@ -62,7 +62,7 @@ jobs:
             mkdir -p android/app/build/reports/emulator-screenshots
             test_result=0
             gradle -p android --no-daemon connectedDebugAndroidTest || test_result=$?
-            adb pull /sdcard/Android/data/dev.zedlink.app/files/terminal-keyboard-fixture.png android/app/build/reports/emulator-screenshots/ || true
+            adb pull /sdcard/Android/data/cx.m42.zlink/files/terminal-keyboard-fixture.png android/app/build/reports/emulator-screenshots/ || true
             exit "$test_result"
       - uses: actions/upload-artifact@v4
         if: always()

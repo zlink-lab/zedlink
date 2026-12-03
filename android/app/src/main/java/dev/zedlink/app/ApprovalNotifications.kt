@@ -40,7 +40,7 @@ class ApprovalNotifications(private val context: Context) {
         check(enabled && deliveryStatus().allowed) { "Enable alerts and allow notifications in Android Settings first." }
         manager.createNotificationChannel(NotificationChannel("zedlink-approvals", "Agent approvals", NotificationManager.IMPORTANCE_HIGH))
         manager.notify("zedlink-test", 2, Notification.Builder(context, "zedlink-approvals")
-            .setSmallIcon(R.drawable.ic_notification).setContentTitle("ZedLink")
+            .setSmallIcon(R.drawable.ic_notification).setContentTitle("ZLink")
             .setContentText("Test notification. No Agent approval is requested.")
             .setVisibility(Notification.VISIBILITY_PRIVATE).setAutoCancel(true).build())
     }
@@ -48,7 +48,7 @@ class ApprovalNotifications(private val context: Context) {
         check(enabled && activityDeliveryStatus().allowed) { "Enable Agent activity alerts in Android Settings first." }
         manager.createNotificationChannel(NotificationChannel("zedlink-activity", "Agent activity", NotificationManager.IMPORTANCE_HIGH))
         manager.notify("zedlink-activity-test", 2, Notification.Builder(context, "zedlink-activity")
-            .setSmallIcon(R.drawable.ic_notification).setContentTitle("ZedLink · Activity test")
+            .setSmallIcon(R.drawable.ic_notification).setContentTitle("ZLink · Activity test")
             .setContentText("Test notification. No Agent session changed.")
             .setVisibility(Notification.VISIBILITY_PRIVATE).setAutoCancel(true).build())
     }
@@ -128,20 +128,20 @@ class ApprovalNotifications(private val context: Context) {
                 "max_turn_requests" -> "Session stopped" to "The Agent reached its turn request limit. Open the session to review its current state."
                 else -> return@forEach // Failures are handled by the authoritative snapshot error.
             }
-            activity(state, threadId, "turn:$sequence", "turn_status", "ZedLink · ${message.first}", message.second)
+            activity(state, threadId, "turn:$sequence", "turn_status", "ZLink · ${message.first}", message.second)
         }
     }
 
     fun notifyInputs(state: AppState, threadId: String, inputIds: List<String>) {
         inputIds.filter { it.isNotBlank() && it.length <= 256 }.forEach { id ->
-            activity(state, threadId, "input:$id", "input_needed", "ZedLink · Input needed",
+            activity(state, threadId, "input:$id", "input_needed", "ZLink · Input needed",
                 "The Zed Agent is waiting for your response. Open the session to review the request.")
         }
     }
 
     fun notifyCompaction(state: AppState, threadId: String, turnId: Int?, phase: String) {
         if (phase == "compacting" && turnId != null) activity(state, threadId, "compaction:$turnId", "compaction",
-            "ZedLink · Compacting context", "Zed is summarizing earlier conversation history before continuing.")
+            "ZLink · Compacting context", "Zed is summarizing earlier conversation history before continuing.")
     }
 
     fun update(state: AppState) {
@@ -164,7 +164,7 @@ class ApprovalNotifications(private val context: Context) {
             val review = pending("review", info)
             val builder = Notification.Builder(context, "zedlink-approvals")
                 .setSmallIcon(R.drawable.ic_notification)
-                .setContentTitle("ZedLink · Approval needed")
+                .setContentTitle("ZLink · Approval needed")
                 .setContentText("A Zed Agent is waiting. Review the request before allowing it.")
                 .setContentIntent(review).setAutoCancel(true).setOnlyAlertOnce(true)
                 .setVisibility(Notification.VISIBILITY_PRIVATE)
@@ -199,7 +199,7 @@ class ApprovalNotifications(private val context: Context) {
                     else -> "Agent request failed" to "Open the session to review the error reported by desktop Zed."
                 }
                 manager.notify(key, 1, Notification.Builder(context, "zedlink-approvals")
-                    .setSmallIcon(R.drawable.ic_notification).setContentTitle("ZedLink · ${text.first}")
+                    .setSmallIcon(R.drawable.ic_notification).setContentTitle("ZLink · ${text.first}")
                     .setContentText(text.second)
                     .setContentIntent(review).setAutoCancel(true).setOnlyAlertOnce(true)
                     .setVisibility(Notification.VISIBILITY_PRIVATE).build())

@@ -65,7 +65,7 @@ internal fun VoiceDraftButton(text: String, scope: String, update: (String) -> U
                 issue = when (error) {
                     android.speech.SpeechRecognizer.ERROR_AUDIO -> "Android could not record audio. Check that microphone access is enabled and close other apps using it. You can also try the device speech service."
                     android.speech.SpeechRecognizer.ERROR_RECOGNIZER_BUSY -> "The speech service is busy. Close other dictation or recording sessions and try again."
-                    android.speech.SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> "Microphone permission is required. Enable it for ZedLink in Android settings."
+                    android.speech.SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> "Microphone permission is required. Enable it for ZLink in Android settings."
                     android.speech.SpeechRecognizer.ERROR_NO_MATCH, android.speech.SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> "No speech recognized. Try again."
                     else -> "In-app dictation failed ($error). Try again or use your keyboard microphone."
                 }
