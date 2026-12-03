@@ -1711,6 +1711,9 @@ private struct SessionRow: View {
                 note: "Gateway отправит это сообщение в выбранное время. Если агент будет занят, оно встанет в очередь. Не дальше 7 дней.",
                 initialText: session.draft,
                 startsAsSeries: sendLaterAsSeries,
+                fiveHourReset: {
+                    await extras.fiveHourReset(profile: profile, agent: session.threads.first { $0.id == scheduled }?.agentName)
+                },
                 scheduleSeries: { date, series in
                     let failure: String? = await extras.scheduleSeriesFailure(profile: profile, targetID: targetID, threadID: scheduled, at: date, series: series)
                     if failure == nil {

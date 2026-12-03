@@ -7,6 +7,12 @@ import SwiftUI
         let id: String = [gatewayID.lowercased(), targetID, threadID].joined(separator: "\n")
         return summary.entries.first(where: { $0.id == id })?.title ?? "Тред \(threadID.prefix(8))"
     }
+
+    static func agent(_ summary: SummaryStore, gatewayID: String, targetID: String?, threadID: String?) -> String? {
+        guard let targetID, let threadID else { return nil }
+        let id: String = [gatewayID.lowercased(), targetID, threadID].joined(separator: "\n")
+        return summary.entries.first(where: { $0.id == id })?.agent
+    }
 }
 
 /// The "Автопилот" tab.
@@ -185,7 +191,8 @@ struct AutopilotSection: View {
         if let job = editing?.job,
            let profile = GatewayExtrasStore.route(gatewayID: row.gatewayID, in: profiles.profiles, preferring: session.profile) {
             AutopilotJobEditor(profile: profile, job: job,
-                               threadTitle: AutopilotTitles.title(summary, gatewayID: row.gatewayID, targetID: job.targetID, threadID: job.threadID))
+                               threadTitle: AutopilotTitles.title(summary, gatewayID: row.gatewayID, targetID: job.targetID, threadID: job.threadID),
+                               agent: AutopilotTitles.agent(summary, gatewayID: row.gatewayID, targetID: job.targetID, threadID: job.threadID))
                 .environmentObject(extras)
         }
     }
@@ -246,9 +253,11 @@ struct ThreadContinueSheet: View {
     let threadID: String
     let threadTitle: String
     let defaultText: String
+    let agent: String?
 
     var body: some View {
         ContinueAtSheet(threadTitle: threadTitle, defaultText: defaultText,
+                        fiveHourReset: { await extras.fiveHourReset(profile: profile, agent: agent) },
                         scheduleSeries: { date, series in
             await extras.scheduleSeriesFailure(profile: profile, targetID: targetID, threadID: threadID, at: date, series: series)
         }) { date, text in
@@ -287,7 +296,8 @@ struct ThreadAutopilotSection: View {
                         .accessibilityIdentifier("thread-autopilot-schedule")
                         .sheet(isPresented: $showingSchedule) {
                             ThreadContinueSheet(profile: profile, targetID: ref.targetID, threadID: ref.threadID,
-                                                threadTitle: ref.title, defaultText: status.settings.continueText)
+                                                threadTitle: ref.title, defaultText: status.settings.continueText,
+                                                agent: session.threads.first { $0.id == ref.threadID }?.agentName)
                                 .environmentObject(extras)
                         }
                     NavigationLink {
@@ -394,7 +404,8 @@ struct AutopilotThreadStrip: View {
             .clipped()
             .sheet(isPresented: $showingSchedule) {
                 ThreadContinueSheet(profile: profile, targetID: targetID, threadID: threadID,
-                                    threadTitle: threadTitle, defaultText: status.settings.continueText)
+                                    threadTitle: threadTitle, defaultText: status.settings.continueText,
+                                    agent: session.threads.first { $0.id == threadID }?.agentName)
                     .environmentObject(extras)
             }
             .sheet(isPresented: $showingHistory) {
@@ -611,7 +622,8 @@ struct ThreadOutbox: View {
     @ViewBuilder private func editSheet(_ job: AutopilotJob) -> some View {
         if let profile = session.profile {
             AutopilotJobEditor(profile: profile, job: job,
-                               threadTitle: session.threads.first { $0.id == threadID }?.title ?? "Тред")
+                               threadTitle: session.threads.first { $0.id == threadID }?.title ?? "Тред",
+                               agent: session.threads.first { $0.id == threadID }?.agentName)
                 .environmentObject(extras)
         }
     }
@@ -774,6 +786,7 @@ struct ContinueAtSheet: View {
     let schedule: (Date, String?) async -> String?
     /// nil hides the series switch.
     let scheduleSeries: ((Date, AutopilotSequence) async -> String?)?
+    private let fiveHourReset: (() async -> Date?)?
     private let startsAsSeries: Bool
     @State private var isSeries = false
     @State private var steps: [Step] = []
@@ -787,7 +800,8 @@ struct ContinueAtSheet: View {
     init(threadTitle: String, defaultText: String, heading: String = "Продолжить в…",
          note: String = "Gateway отправит текст в этот тред в выбранное время; занятый тред поставит его в очередь. Не дальше 7 дней.",
          initialText: String = "", initialDate: Date? = nil,
-         startsAsSeries: Bool = false, scheduleSeries: ((Date, AutopilotSequence) async -> String?)? = nil,
+         startsAsSeries: Bool = false, fiveHourReset: (() async -> Date?)? = nil,
+         scheduleSeries: ((Date, AutopilotSequence) async -> String?)? = nil,
          schedule: @escaping (Date, String?) async -> String?) {
         self.threadTitle = threadTitle
         self.defaultText = defaultText
@@ -795,6 +809,7 @@ struct ContinueAtSheet: View {
         self.note = note
         self.schedule = schedule
         self.scheduleSeries = scheduleSeries
+        self.fiveHourReset = fiveHourReset
         self.startsAsSeries = startsAsSeries
         _text = State(initialValue: initialText)
         if let initialDate, initialDate > Date().addingTimeInterval(60) {
@@ -821,6 +836,7 @@ struct ContinueAtSheet: View {
                     Text(threadTitle).font(.subheadline.weight(.medium)).lineLimit(2)
                     DatePicker("Когда", selection: $date, in: range, displayedComponents: [.date, .hourAndMinute])
                         .accessibilityIdentifier("autopilot-continue-at")
+                    SchedulePresetRows(date: $date, fiveHourReset: fiveHourReset)
                 } footer: {
                     Text(note)
                 }
@@ -922,10 +938,16 @@ struct AutopilotJobEditor: View {
     let profile: ConnectionProfile
     let job: AutopilotJob
     let threadTitle: String
+    let agent: String?
+
+    private func fiveHourReset() async -> Date? {
+        await extras.fiveHourReset(profile: profile, agent: agent)
+    }
 
     var body: some View {
         if let sequence = job.sequence {
-            SeriesEditSheet(threadTitle: threadTitle, date: job.at, sequence: sequence) { date, edit in
+            SeriesEditSheet(threadTitle: threadTitle, date: job.at, sequence: sequence,
+                            fiveHourReset: fiveHourReset) { date, edit in
                 do {
                     try await extras.updateSeries(profile: profile, jobID: job.jobID, at: date, edit: edit)
                     return nil
@@ -936,7 +958,8 @@ struct AutopilotJobEditor: View {
         } else {
             ContinueAtSheet(threadTitle: threadTitle, defaultText: job.text ?? "", heading: "Изменить",
                             note: "Новый текст и время запланированного сообщения.",
-                            initialText: job.text ?? "", initialDate: job.at) { date, text in
+                            initialText: job.text ?? "", initialDate: job.at,
+                            fiveHourReset: fiveHourReset) { date, text in
                 do {
                     try await extras.update(profile: profile, jobID: job.jobID, at: date, text: text)
                     return nil
@@ -951,6 +974,7 @@ struct SeriesEditSheet: View {
     @Environment(\.dismiss) private var dismiss
     let threadTitle: String
     let save: (Date?, AutopilotSeriesEdit) async -> String?
+    private let fiveHourReset: (() async -> Date?)?
     @State private var edit: AutopilotSeriesEdit
     @State private var date: Date
     /// An untouched time is not sent: a series waiting for the agent keeps its moment.
@@ -959,9 +983,11 @@ struct SeriesEditSheet: View {
     @State private var issue = ""
 
     init(threadTitle: String, date: Date, sequence: AutopilotSequence,
+         fiveHourReset: (() async -> Date?)? = nil,
          save: @escaping (Date?, AutopilotSeriesEdit) async -> String?) {
         self.threadTitle = threadTitle
         self.save = save
+        self.fiveHourReset = fiveHourReset
         _edit = State(initialValue: AutopilotSeriesEdit(sequence))
         _date = State(initialValue: max(date, Date().addingTimeInterval(2 * 60)))
     }
@@ -979,6 +1005,8 @@ struct SeriesEditSheet: View {
                     DatePicker("Следующее", selection: Binding(get: { date }, set: { date = $0; moved = true }),
                                in: range, displayedComponents: [.date, .hourAndMinute])
                         .accessibilityIdentifier("series-edit-at")
+                    SchedulePresetRows(date: Binding(get: { date }, set: { date = $0; moved = true }),
+                                       fiveHourReset: fiveHourReset)
                 } footer: {
                     Text("Сейчас идёт \(edit.base.progressLabel). Новое время относится к следующему сообщению, дальше серия идёт по паузе.")
                 }
