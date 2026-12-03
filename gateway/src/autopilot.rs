@@ -47,6 +47,9 @@ pub(super) struct Settings {
     /// At or above this, Generating turns are cancelled while the reset is far away.
     pub(super) stop_percent: u32,
     pub(super) hold_min_reset_minutes: u32,
+    /// Turns the user started (phone send or a message typed in Zed) are never hard-stopped.
+    /// Off (default): the stop threshold applies to them as to automatic turns.
+    pub(super) user_turns_bypass_limits: bool,
     pub(super) warm_enabled: bool,
     pub(super) warm_text: String,
     pub(super) warm_max_interval_minutes: u32,
@@ -64,6 +67,7 @@ impl Default for Settings {
             hold_percent: 95,
             stop_percent: 98,
             hold_min_reset_minutes: 60,
+            user_turns_bypass_limits: false,
             warm_enabled: true,
             warm_text: "Кратко, одной фразой: на чём остановились? Работу пока не продолжай."
                 .into(),
@@ -248,9 +252,11 @@ pub(super) struct LogEntry {
 pub(super) struct Runtime {
     /// Wakes the job runner before its next poll.
     wake: Arc<tokio::sync::Notify>,
-    /// `target:thread` → turns there are not hard-stopped before this (a turn the user
-    /// started, or a warm ping).
-    exempt_until: HashMap<String, Instant>,
+    /// `target:thread` → a turn started before this is not hard-stopped: a warm ping
+    /// (`by_user` false) always, a user turn only with `user_turns_bypass_limits`.
+    exempt_until: HashMap<String, (Instant, bool)>,
+    /// `target:thread` → (turn, by_user) that took such an exemption; it lasts the whole turn.
+    exempt_turns: HashMap<String, (u64, bool)>,
     /// `target:thread` → the turn a hard stop already cancelled.
     stopped_turns: HashMap<String, u64>,
     /// Request ids of series steps whose "waits for you" push was sent.
@@ -259,7 +265,7 @@ pub(super) struct Runtime {
     stop_pushed: HashMap<String, i64>,
 }
 
-/// A turn started by the user after a hard stop is left alone this long.
+/// How long after a send its turn may start and still take the exemption.
 const USER_OVERRIDE: Duration = Duration::from_secs(10 * 60);
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
@@ -1036,6 +1042,35 @@ impl Gateway {
         .await;
     }
 
+    /// With `warm_enabled`, replaces the thread's warm pings by a fresh schedule up to `reset`,
+    /// keeping its prompt cache alive while the thread waits for the limit.
+    async fn schedule_warm(
+        &self,
+        target_id: &str,
+        thread_id: &str,
+        settings: &Settings,
+        now: i64,
+        reset: i64,
+    ) {
+        if !settings.warm_enabled {
+            return;
+        }
+        let warm_text = settings.warm_text.clone();
+        let max_interval = settings.warm_max_interval_minutes;
+        self.mutate_persisted(|state| {
+            let autopilot = &mut state.autopilot;
+            autopilot.jobs.retain(|item| {
+                !(item.kind == "warm" && item.target_id == target_id && item.thread_id == thread_id)
+            });
+            for at in warm_schedule(now, reset, max_interval) {
+                autopilot.add_job(new_job(
+                    target_id, thread_id, "warm", at, &warm_text, "warm", now,
+                ));
+            }
+        })
+        .await;
+    }
+
     /// Adds an automatic continue job unless the thread already has one.
     async fn schedule_auto_continue(
         &self,
@@ -1245,15 +1280,17 @@ impl Gateway {
             .await;
     }
 
-    /// The user (phone send or a message typed in Zed) or a warm ping started a turn: a hard
-    /// stop leaves it alone for a while.
-    pub(super) fn autopilot_exempt_turns(&self, target_id: &str, thread_id: &str) {
+    /// The user (phone send or a message typed in Zed, `by_user`) or a warm ping is about to
+    /// start a turn. A warm ping is never hard-stopped; a user turn only with
+    /// `user_turns_bypass_limits`, checked when the stop would happen.
+    pub(super) fn autopilot_exempt_turns(&self, target_id: &str, thread_id: &str, by_user: bool) {
         if let Ok(mut runtime) = self.0.autopilot_runtime.lock() {
             let now = Instant::now();
-            runtime.exempt_until.retain(|_, until| *until > now);
-            runtime
-                .exempt_until
-                .insert(remote_thread_key(target_id, thread_id), now + USER_OVERRIDE);
+            runtime.exempt_until.retain(|_, (until, _)| *until > now);
+            runtime.exempt_until.insert(
+                remote_thread_key(target_id, thread_id),
+                (now + USER_OVERRIDE, by_user),
+            );
         }
     }
 
@@ -1268,8 +1305,31 @@ impl Gateway {
         let Some(turn_id) = snapshot["current_turn_id"].as_u64() else {
             return;
         };
+        let key = remote_thread_key(target_id, thread_id);
+        // A pending exemption belongs to the first turn seen after it, for that turn's life.
+        let exempt_by_user = {
+            let Ok(mut runtime) = self.0.autopilot_runtime.lock() else {
+                return;
+            };
+            if let Some((until, by_user)) = runtime.exempt_until.remove(&key)
+                && until > Instant::now()
+            {
+                if runtime.exempt_turns.len() > 1024 {
+                    runtime.exempt_turns.clear();
+                }
+                runtime.exempt_turns.insert(key.clone(), (turn_id, by_user));
+            }
+            runtime
+                .exempt_turns
+                .get(&key)
+                .filter(|(exempt_turn, _)| *exempt_turn == turn_id)
+                .map(|(_, by_user)| *by_user)
+        };
         let (active, settings) = self.autopilot_active(target_id, thread_id).await;
         if !active {
+            return;
+        }
+        if exempt_by_user.is_some_and(|by_user| !by_user || settings.user_turns_bypass_limits) {
             return;
         }
         let windows = self.agent_windows(agent_of(snapshot)).await;
@@ -1282,17 +1342,11 @@ impl Gateway {
         ) else {
             return;
         };
-        let key = remote_thread_key(target_id, thread_id);
         {
             let Ok(mut runtime) = self.0.autopilot_runtime.lock() else {
                 return;
             };
-            if runtime
-                .exempt_until
-                .get(&key)
-                .is_some_and(|until| *until > Instant::now())
-                || runtime.stopped_turns.get(&key) == Some(&turn_id)
-            {
+            if runtime.stopped_turns.get(&key) == Some(&turn_id) {
                 return;
             }
             if runtime.stopped_turns.len() > 1024 {
@@ -1334,6 +1388,9 @@ impl Gateway {
         ))
         .await;
         self.schedule_auto_continue(target_id, thread_id, reset + AFTER_RESET, "budget_stop")
+            .await;
+        // The stopped thread waits for the reset: keep its cache warm meanwhile.
+        self.schedule_warm(target_id, thread_id, &settings, now, reset)
             .await;
         let first_push = self.0.autopilot_runtime.lock().is_ok_and(|mut runtime| {
             if runtime.stop_pushed.len() > 1024 {
@@ -1772,29 +1829,8 @@ impl Gateway {
                 settings.hold_min_reset_minutes,
             )
         {
-            if settings.warm_enabled {
-                let warm_text = settings.warm_text.clone();
-                self.mutate_persisted(|state| {
-                    let autopilot = &mut state.autopilot;
-                    autopilot.jobs.retain(|item| {
-                        !(item.kind == "warm"
-                            && item.target_id == job.target_id
-                            && item.thread_id == job.thread_id)
-                    });
-                    for at in warm_schedule(now, reset, settings.warm_max_interval_minutes) {
-                        autopilot.add_job(new_job(
-                            &job.target_id,
-                            &job.thread_id,
-                            "warm",
-                            at,
-                            &warm_text,
-                            "warm",
-                            now,
-                        ));
-                    }
-                })
+            self.schedule_warm(&job.target_id, &job.thread_id, settings, now, reset)
                 .await;
-            }
             return Outcome::Defer {
                 at: reset + AFTER_RESET,
                 action: "deferred",
@@ -1831,7 +1867,7 @@ impl Gateway {
 
         // Step 6: send, as the phone would.
         if job.kind == "warm" || by_user {
-            self.autopilot_exempt_turns(&target.id, &job.thread_id);
+            self.autopilot_exempt_turns(&target.id, &job.thread_id, by_user);
         }
         let sent = self
             .native_call(
@@ -2391,6 +2427,7 @@ pub(super) fn updated_settings(current: &Settings, params: &Value) -> Option<Set
             "hold_percent" => settings.hold_percent = number(value, 50..=100)?,
             "stop_percent" => settings.stop_percent = number(value, 50..=100)?,
             "hold_min_reset_minutes" => settings.hold_min_reset_minutes = number(value, 0..=1440)?,
+            "user_turns_bypass_limits" => settings.user_turns_bypass_limits = value.as_bool()?,
             "warm_max_interval_minutes" => {
                 settings.warm_max_interval_minutes = number(value, 5..=240)?;
             }
@@ -2825,6 +2862,14 @@ mod tests {
         assert!(updated_settings(&defaults, &json!({"continue_text": "/compact"})).is_none());
         assert!(updated_settings(&defaults, &json!({"continue_text": "  "})).is_none());
         assert!(updated_settings(&defaults, &json!({"stall_minutes": "15"})).is_none());
+        assert!(
+            !defaults.user_turns_bypass_limits,
+            "user turns obey the limits by default"
+        );
+        let bypass =
+            updated_settings(&defaults, &json!({"user_turns_bypass_limits": true})).unwrap();
+        assert!(bypass.user_turns_bypass_limits);
+        assert!(updated_settings(&defaults, &json!({"user_turns_bypass_limits": 1})).is_none());
         assert!(updated_settings(&defaults, &json!({"unknown": 1})).is_none());
         assert_eq!(
             updated_settings(&defaults, &json!({})),

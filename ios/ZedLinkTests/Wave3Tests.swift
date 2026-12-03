@@ -93,6 +93,13 @@ final class Wave3Tests: XCTestCase {
         let status = AutopilotStatus(["settings": settings, "threads": threads, "jobs": jobs, "log": log])
         XCTAssertTrue(status.settings.hasEnabled)
         XCTAssertTrue(status.settings.hasStopPercent)
+        XCTAssertFalse(status.settings.hasUserTurnsBypassLimits)
+        XCTAssertFalse(status.settings.userTurnsBypassLimits)
+        let bypass = AutopilotSettings(["stop_percent": 98, "user_turns_bypass_limits": true])
+        XCTAssertTrue(bypass.hasUserTurnsBypassLimits && bypass.userTurnsBypassLimits)
+        var off = bypass
+        off.userTurnsBypassLimits = false
+        XCTAssertEqual(off.changes(from: bypass)["user_turns_bypass_limits"] as? Bool, false)
         XCTAssertEqual(status.summary(targetID: "t", threadID: "new").statusText, "Автопилот: вкл")
         XCTAssertTrue(status.summary(targetID: "t", threadID: "new").active)
         XCTAssertEqual(status.summary(targetID: "t", threadID: "off").statusText, "Автопилот: выкл")
@@ -115,6 +122,7 @@ final class Wave3Tests: XCTestCase {
         XCTAssertEqual(changes["daily_limit"] as? Int, 7)
         XCTAssertNil(changes["enabled"])
         XCTAssertNil(changes["stop_percent"])
+        XCTAssertNil(changes["user_turns_bypass_limits"])
         XCTAssertTrue(old.changes(from: old).isEmpty)
     }
 

@@ -1126,6 +1126,18 @@ struct AutopilotSettingsView: View {
     }
     private var status: AutopilotStatus? { gatewayID.isEmpty ? nil : extras.autopilotStatus(gatewayID: gatewayID) }
 
+    private var budgetFooter: String {
+        let hold = "Когда окно лимита почти израсходовано, продолжение откладывается до сброса."
+        guard draft.hasStopPercent else { return hold }
+        var text = hold + " У предела остановки gateway прерывает идущие ходы этого агента, до сброса прогревает кэш и продолжает после сброса."
+        if draft.hasUserTurnsBypassLimits {
+            text += draft.userTurnsBypassLimits
+                ? " Ходы, начатые вами с телефона или в Zed, не прерываются."
+                : " Это касается и ходов, начатых вами."
+        }
+        return text
+    }
+
     var body: some View {
         Form {
             Section {
@@ -1206,11 +1218,12 @@ struct AutopilotSettingsView: View {
             if draft.hasStopPercent {
                 Stepper("Останавливать ход при ≥ \(draft.stopPercent) %", value: $draft.stopPercent, in: 50...100)
             }
+            if draft.hasStopPercent && draft.hasUserTurnsBypassLimits {
+                Toggle("Мои ходы не останавливать", isOn: $draft.userTurnsBypassLimits)
+            }
             Stepper("…если до сброса больше \(draft.holdMinResetMinutes) мин", value: $draft.holdMinResetMinutes, in: 0...600, step: 5)
         } header: { Text("Бюджет") } footer: {
-            Text(draft.hasStopPercent
-                 ? "Когда окно лимита почти израсходовано, продолжение откладывается до сброса. У предела остановки gateway прерывает идущие ходы этого агента и продолжит их после сброса."
-                 : "Когда окно лимита почти израсходовано, продолжение откладывается до сброса.")
+            Text(budgetFooter)
         }
         Section {
             Toggle("Прогревать кэш, пока ждём", isOn: $draft.warmEnabled)

@@ -174,6 +174,9 @@ struct AutopilotSettings: Equatable {
     var stallMinutes = 15
     var hasEnabled = false
     var hasStopPercent = false
+    /// Turns the user started are never hard-stopped. Off (default): they obey `stopPercent` too.
+    var userTurnsBypassLimits = false
+    var hasUserTurnsBypassLimits = false
 
     init() {}
 
@@ -187,6 +190,7 @@ struct AutopilotSettings: Equatable {
         if let value = ExtrasJSON.int(row["hold_percent"]) { holdPercent = value }
         if let value = ExtrasJSON.int(row["stop_percent"]) { stopPercent = value; hasStopPercent = true }
         if let value = ExtrasJSON.int(row["hold_min_reset_minutes"]) { holdMinResetMinutes = value }
+        if let value = row["user_turns_bypass_limits"] as? Bool { userTurnsBypassLimits = value; hasUserTurnsBypassLimits = true }
         if let value = row["warm_enabled"] as? Bool { warmEnabled = value }
         if let value = row["warm_text"] as? String { warmText = value }
         if let value = ExtrasJSON.int(row["warm_max_interval_minutes"]) { warmMaxIntervalMinutes = value }
@@ -198,6 +202,7 @@ struct AutopilotSettings: Equatable {
         var defaults = AutopilotSettings()
         defaults.hasEnabled = hasEnabled
         defaults.hasStopPercent = hasStopPercent
+        defaults.hasUserTurnsBypassLimits = hasUserTurnsBypassLimits
         return defaults
     }
 
@@ -216,6 +221,7 @@ struct AutopilotSettings: Equatable {
         ]
         if hasEnabled { result["enabled"] = enabled }
         if hasStopPercent { result["stop_percent"] = stopPercent }
+        if hasUserTurnsBypassLimits { result["user_turns_bypass_limits"] = userTurnsBypassLimits }
         return result
     }
 

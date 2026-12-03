@@ -1975,7 +1975,7 @@ impl Gateway {
             if typed_on_desktop {
                 self.mark_thread_read_everywhere(&target.id, thread_id)
                     .await;
-                self.autopilot_exempt_turns(&target.id, thread_id);
+                self.autopilot_exempt_turns(&target.id, thread_id, true);
             }
         }
         let initial = ThreadObservation::default();
@@ -3208,7 +3208,7 @@ async fn rpc(State(state): State<Gateway>, headers: HeaderMap, body: Bytes) -> i
                 )
             {
                 state.set_remote_thread(&target.id, thread_id, true).await;
-                state.autopilot_exempt_turns(&target.id, thread_id);
+                state.autopilot_exempt_turns(&target.id, thread_id, true);
             }
             if matches!(
                 method.as_str(),
