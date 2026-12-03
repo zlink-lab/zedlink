@@ -1107,6 +1107,21 @@ impl Gateway {
         .await
     }
 
+    /// The thread has a job that will send into it later (auto-continue, a series step or a
+    /// send the user scheduled): only then is its cache worth keeping warm.
+    async fn has_pending_continue(&self, target_id: &str, thread_id: &str) -> bool {
+        self.0
+            .persisted
+            .lock()
+            .await
+            .autopilot
+            .jobs
+            .iter()
+            .any(|job| {
+                job.target_id == target_id && job.thread_id == thread_id && job.kind == "continue"
+            })
+    }
+
     async fn autopilot_active(&self, target_id: &str, thread_id: &str) -> (bool, Settings) {
         let persisted = self.0.persisted.lock().await;
         (
@@ -1387,11 +1402,15 @@ impl Gateway {
             &format!("{used:.0}%"),
         ))
         .await;
-        self.schedule_auto_continue(target_id, thread_id, reset + AFTER_RESET, "budget_stop")
-            .await;
-        // The stopped thread waits for the reset: keep its cache warm meanwhile.
-        self.schedule_warm(target_id, thread_id, &settings, now, reset)
-            .await;
+        let continues = self
+            .schedule_auto_continue(target_id, thread_id, reset + AFTER_RESET, "budget_stop")
+            .await
+            || self.has_pending_continue(target_id, thread_id).await;
+        // The stopped thread continues after the reset: keep its cache warm meanwhile.
+        if continues {
+            self.schedule_warm(target_id, thread_id, &settings, now, reset)
+                .await;
+        }
         let first_push = self.0.autopilot_runtime.lock().is_ok_and(|mut runtime| {
             if runtime.stop_pushed.len() > 1024 {
                 runtime.stop_pushed.clear();
@@ -1820,6 +1839,13 @@ impl Gateway {
             }
             if holding_until(&windows, now, settings.hold_percent).is_none() {
                 return drop_job("skipped", "no_hold", None);
+            }
+            // Nothing will use the cache after the reset: no point keeping it warm.
+            if !self
+                .has_pending_continue(&job.target_id, &job.thread_id)
+                .await
+            {
+                return drop_job("skipped", "no_continue", None);
             }
         } else if !queues
             && let Some(reset) = hold_until(
