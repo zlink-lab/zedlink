@@ -28,6 +28,7 @@ struct ConnectionsView: View {
     @EnvironmentObject private var profiles: ProfileStore
     @EnvironmentObject private var session: SessionManager
     @State private var showingAdd = false
+    @State private var showingInvite = false
     @State private var checking = false
     @State private var checkStage = ""
     @State private var checkRun = UUID()
@@ -86,6 +87,10 @@ struct ConnectionsView: View {
                     }
                     Button("Add connection") { showingAdd = true }
                         .frame(minHeight: 44).accessibilityIdentifier("add-connection")
+                    if !profiles.profiles.isEmpty {
+                        Button("Пригласить другой телефон") { showingInvite = true }
+                            .frame(minHeight: 44).accessibilityIdentifier("invite-phone")
+                    }
                 }
                 if let profile = currentProfile {
                     Section("Current connection") {
@@ -206,6 +211,7 @@ struct ConnectionsView: View {
             }.listStyle(.insetGrouped).scrollContentBackground(.hidden).background(ZLTheme.background)
                 .navigationTitle("Connections").navigationBarTitleDisplayMode(.inline)
                 .sheet(isPresented: $showingAdd) { AddConnectionView(draft: $draft) }
+                .sheet(isPresented: $showingInvite) { InvitePhoneView() }
                 .onChange(of: currentProfile) { _, _ in resetChecks() }
                 .onChange(of: session.targetID) { _, _ in resetChecks() }
     }
@@ -421,7 +427,7 @@ private struct ConnectionDetailView: View {
         }.listStyle(.plain).scrollContentBackground(.hidden).background(ZLTheme.background)
             .navigationTitle("Connection details").navigationBarTitleDisplayMode(.inline)
             .sheet(isPresented: $editing) { AddConnectionView(draft: $draft) }
-            .sheet(isPresented: $inviting) { if let profile { InvitePhoneView(profile: profile) } }
+            .sheet(isPresented: $inviting) { if let profile { InvitePhoneView(preselected: profile.id) } }
             .confirmationDialog("Remove this saved connection?", isPresented: $removing) {
                 Button("Remove connection", role: .destructive) {
                     guard let profile else { return }
@@ -452,6 +458,8 @@ struct AddConnectionView: View {
     @State private var busy = false
     @State private var busyStage = ""
     @State private var showingScanner = false
+    @State private var showingImport = false
+    @State private var inviteBundle: InviteBundle?
     @State private var showingIdentity = false
     @State private var observedID = "" // the gateway identity seen by the last Test; never kept in the draft
     /// Result of the last mesh-address test (empty: not tested since the last edit).
@@ -620,6 +628,11 @@ struct AddConnectionView: View {
             }
             .onChange(of: draft.meshEndpoint) { _, _ in meshResult = ""; meshPassed = false }
             .toolbar { ToolbarItem(placement: .topBarTrailing) { Button("Close") { dismiss() }.disabled(busy) } }
+            .sheet(isPresented: $showingImport) {
+                if let inviteBundle {
+                    ImportInviteView(bundle: inviteBundle) { draft = ConnectionDraft(); dismiss() }
+                }
+            }
             .sheet(isPresented: $showingScanner) {
                 NavigationStack {
                     PairingQRScanner(onPayload: { showingScanner = false; applyPairingLink($0) },
@@ -645,6 +658,13 @@ struct AddConnectionView: View {
     }
 
     private func applyPairingLink(_ value: String) {
+        if let bundle = InviteBundle.parse(value) {
+            issue = ""
+            inviteBundle = bundle
+            // Let the scanner sheet finish closing before presenting the next one.
+            Task { try? await Task.sleep(for: .milliseconds(450)); showingImport = true }
+            return
+        }
         guard let link = PairingLink.parse(value) else {
             issue = "Scan the ZedLink desktop QR or a phone invite, or paste its HTTPS pairing link."; return
         }
