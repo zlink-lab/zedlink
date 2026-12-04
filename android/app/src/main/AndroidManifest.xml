@@ -48,6 +48,7 @@
                 <category android:name="android.intent.category.DEFAULT"/>
                 <category android:name="android.intent.category.BROWSABLE"/>
                 <data android:scheme="zedlink" android:host="pair"/>
+                <data android:scheme="zedlink" android:host="invite"/>
             </intent-filter>
         </activity>
         <provider

@@ -135,7 +135,17 @@ class ZedLinkViewModel(application: Application) : AndroidViewModel(application)
     /** Files or text shared into ZLink («Поделиться»), waiting for a thread to attach to. */
     var sharedInbox by mutableStateOf<SharedInbox?>(null)
 
+    /** A scanned multi-connection invite waiting for «Подключить». */
+    var inviteImport by mutableStateOf<List<InviteBundles.Gateway>?>(null)
+
     fun importPairingLink(value: String) {
+        InviteBundles.parse(value)?.let { gateways ->
+            pairingScanIssue = ""
+            inviteImport = gateways
+            state = state.clearProjectAccess().copy(selectedThreadId = null)
+            pairingImportRevision++
+            return
+        }
         runCatching { ConnectionLinks.parse(value) }.onSuccess { (profile, code) ->
             pairingScanIssue = ""
             pairingDraft = ConnectionDraft(name = profile.name, endpoint = profile.endpoint, gateway = profile.gatewayId, code = code.orEmpty(), mesh = profile.meshEndpoint.orEmpty())
@@ -269,6 +279,35 @@ class ZedLinkViewModel(application: Application) : AndroidViewModel(application)
                 finished(false)
             }
         } finally { state = state.copy(connectionBusy = false) }
+    }
+
+    /**
+     * Pairs with every gateway of a scanned invite and saves all its addresses. A gateway this phone
+     * is already paired with keeps its credential. Reports each gateway's result through `progress`.
+     */
+    fun importInvite(gateways: List<InviteBundles.Gateway>, deviceName: String, progress: (String, Boolean, String) -> Unit,
+                     finished: () -> Unit) = viewModelScope.launch {
+        if (state.connectionBusy || state.connecting) { finished(); return@launch }
+        state = state.copy(connectionBusy = true, connectionIssue = "")
+        var first: ConnectionProfile? = null
+        try {
+            for (gateway in gateways) {
+                val profiles = InviteBundles.profiles(gateway)
+                val lead = profiles.firstOrNull() ?: continue
+                try {
+                    val message = if (TokenVault.read(getApplication(), gateway.id) != null) "Уже спарено, адреса добавлены" else {
+                        val (_, token) = GatewayClient(lead, null).pair(gateway.code, deviceName.trim().ifBlank { "Android" })
+                        TokenVault.write(getApplication(), gateway.id, token)
+                        "Спарено"
+                    }
+                    profiles.forEach { profile -> saveProfile(profile).also { if (first == null) first = it } }
+                    progress(gateway.id, true, message)
+                } catch (error: Exception) { progress(gateway.id, false, connectionFailure(error)) }
+            }
+            state = state.copy(profiles = loadProfiles())
+        } finally { state = state.copy(connectionBusy = false) }
+        first?.let { connect(it) }
+        finished()
     }
 
     fun updateRoute(profile: ConnectionProfile, finished: (Boolean) -> Unit = {}) = viewModelScope.launch {

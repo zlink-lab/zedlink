@@ -36,7 +36,7 @@ object ConnectionLinks {
         return uri
     }
     /** Shared text that is a pairing link (not just any text shared into ZLink). */
-    fun looksLikePairing(value: String): Boolean = runCatching { parse(value) }.isSuccess
+    fun looksLikePairing(value: String): Boolean = runCatching { parse(value) }.isSuccess || InviteBundles.parse(value) != null
 
     fun parse(value: String): Pair<ConnectionProfile, String?> {
         require(value.length <= 4096) { "Pairing link is too long." }
@@ -82,6 +82,65 @@ object ConnectionLinks {
         profile.meshEndpoint?.trim()?.takeIf { it.isNotEmpty() && it != profile.endpoint && runCatching { endpoint(it) }.isSuccess }
             ?.let { fields += "mesh=${encode(it)}" }
         return address + "#" + fields.joinToString("&")
+    }
+}
+
+/**
+ * Several gateways and their addresses in one QR code (same as the iOS app):
+ * `zedlink://invite?d=<base64url JSON>`, JSON `{"v":1,"g":[{"id":…,"code":…,"c":[{"n":…,"e":…,"m":…}]}]}`.
+ * Each gateway has its own one-time code; the new phone pairs with each and saves every address.
+ */
+object InviteBundles {
+    data class Connection(val name: String, val endpoint: String, val mesh: String = "")
+    data class Gateway(val id: String, val code: String, val connections: List<Connection>)
+
+    const val Prefix = "zedlink://invite?d="
+    private const val MaxGateways = 16
+    private const val MaxConnections = 16
+
+    fun link(gateways: List<Gateway>): String {
+        val root = org.json.JSONObject().put("v", 1).put("g", org.json.JSONArray(gateways.map { gateway ->
+            org.json.JSONObject().put("id", gateway.id).put("code", gateway.code).put("c", org.json.JSONArray(gateway.connections.map {
+                org.json.JSONObject().put("n", it.name).put("e", it.endpoint).apply { if (it.mesh.isNotEmpty()) put("m", it.mesh) }
+            }))
+        }))
+        return Prefix + java.util.Base64.getUrlEncoder().withoutPadding().encodeToString(root.toString().toByteArray(Charsets.UTF_8))
+    }
+
+    fun parse(value: String): List<Gateway>? = runCatching {
+        val text = value.trim()
+        require(text.length <= 8192 && text.startsWith(Prefix))
+        val encoded = text.removePrefix(Prefix)
+        require(encoded.all { it in 'A'..'Z' || it in 'a'..'z' || it in '0'..'9' || it == '-' || it == '_' })
+        val root = org.json.JSONObject(String(java.util.Base64.getUrlDecoder().decode(encoded), Charsets.UTF_8))
+        require(root.optInt("v") == 1)
+        val rows = root.getJSONArray("g")
+        require(rows.length() in 1..MaxGateways)
+        val gateways = mutableListOf<Gateway>()
+        for (index in 0 until rows.length()) {
+            val row = rows.getJSONObject(index)
+            val id = row.getString("id").lowercase()
+            require(UUID.fromString(id).toString() == id && gateways.none { it.id == id })
+            val code = row.getString("code")
+            require(code.length == 10 && code.all { it in '0'..'9' })
+            val items = row.getJSONArray("c")
+            require(items.length() in 1..MaxConnections)
+            val connections = (0 until items.length()).map { position ->
+                val item = items.getJSONObject(position)
+                val endpoint = item.getString("e")
+                ConnectionLinks.endpoint(endpoint)
+                val mesh = item.optString("m", "")
+                if (mesh.isNotEmpty()) ConnectionLinks.endpoint(mesh)
+                Connection(item.optString("n", "").trim().take(64).ifEmpty { "Desktop" }, endpoint, mesh)
+            }
+            gateways += Gateway(id, code, connections)
+        }
+        gateways.toList()
+    }.getOrNull()
+
+    /** The profiles the new phone saves for `gateway`. */
+    fun profiles(gateway: Gateway): List<ConnectionProfile> = gateway.connections.map {
+        ConnectionProfile(it.name, it.endpoint.trimEnd('/'), gateway.id, meshEndpoint = it.mesh.trimEnd('/').takeIf(String::isNotEmpty))
     }
 }
 

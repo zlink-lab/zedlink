@@ -46,9 +46,12 @@ data class ConnectionDraft(
 
 @Composable internal fun ConnectionsScreen(state: AppState, model: ZedLinkViewModel) {
     var adding by rememberSaveable { mutableStateOf(false) }
+    var invitingAll by remember { mutableStateOf(false) }
     LaunchedEffect(model.pairingImportRevision) { if (model.pairingImportPending) { adding = true; model.pairingImportPending = false } }
     var selected by remember { mutableStateOf<String?>(null) }
     if (adding) ConnectionEditor(state, model, model.pairingDraft, { model.pairingDraft = it }, { adding = false })
+    model.inviteImport?.let { gateways -> ImportInvitePage(state, model, gateways) { model.inviteImport = null; adding = false } }
+    if (invitingAll) InvitePhonePage(state.profiles, null) { invitingAll = false }
     selected?.let { id -> state.profiles.firstOrNull { it.id == id }?.let { profile ->
         ConnectionDetail(state, model, profile) { selected = null }
     } }
@@ -81,6 +84,8 @@ data class ConnectionDraft(
                     Icon(Icons.Default.ChevronRight, "Connection details", tint = Muted, modifier = Modifier.padding(start = 8.dp).size(18.dp))
                 }
             }
+            if (state.profiles.isNotEmpty())
+                TextButton(onClick = { invitingAll = true }, enabled = !state.connectionBusy && !state.connecting) { Text("Пригласить другой телефон") }
             state.profile?.let { profile ->
                 ConnectionSection("Workspaces · ${profile.name}")
                 if (state.targets.isEmpty()) Text("Connect to load workspaces.", color = Muted)
@@ -115,7 +120,7 @@ data class ConnectionDraft(
     var httpsResult by remember(profile.id) { mutableStateOf("") }
     val checkScope = rememberCoroutineScope()
     if (editing) ConnectionEditor(state, model, draft, { draft = it }, { editing = false })
-    if (inviting) InvitePhonePage(profile) { inviting = false }
+    if (inviting) InvitePhonePage(state.profiles, profile.id) { inviting = false }
     if (removing) AlertDialog(onDismissRequest = { removing = false }, title = { Text("Remove saved connection?") }, text = {
         val linked = state.profiles.any { it.id != profile.id && it.gatewayId.equals(profile.gatewayId, true) }
         Text(if (linked) "Only this address is removed. Other addresses retain the shared gateway credential. Remote access is not revoked."
@@ -168,6 +173,7 @@ data class ConnectionDraft(
     val scope = rememberCoroutineScope()
     val busy = testing || model.pairingScanInFlight || state.connectionBusy || state.connecting
     fun applyLink(value: String) {
+        if (InviteBundles.parse(value) != null) { model.importPairingLink(value); return }
         runCatching { ConnectionLinks.parse(value) }.onSuccess { (profile, code) ->
             model.clearPairingScanIssue()
             val name = if (latest.name.isBlank() || latest.name == ConnectionDraft().name) profile.name else latest.name

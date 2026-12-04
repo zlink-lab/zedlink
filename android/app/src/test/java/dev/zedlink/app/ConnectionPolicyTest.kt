@@ -86,4 +86,33 @@ class ConnectionPolicyTest {
         rejects("https://desk:8443/#v=1&gateway=$gateway&pair=0123456789&token=abc")
         rejects("https://desk:8443/#gateway=$gateway&name=x")
     }
+    @Test fun inviteBundleRoundTripsSeveralGateways() {
+        val other = "0f1e2d3c-4b5a-4968-8776-655443322110"
+        val gateways = listOf(
+            InviteBundles.Gateway(gateway, "0123456789", listOf(
+                InviteBundles.Connection("Дом", "https://192.168.1.5:8443", "https://[201:abcd::1]:8443"),
+                InviteBundles.Connection("Tailscale", "https://desk.example.ts.net:8443"))),
+            InviteBundles.Gateway(other, "9876543210", listOf(InviteBundles.Connection("Сервер", "https://10.0.0.2:8443"))))
+        val link = InviteBundles.link(gateways)
+        assertTrue(link.startsWith(InviteBundles.Prefix))
+        assertEquals(gateways, InviteBundles.parse(link))
+        assertTrue(ConnectionLinks.looksLikePairing(link))
+        val saved = InviteBundles.profiles(gateways[0])
+        assertEquals(listOf("https://192.168.1.5:8443", "https://desk.example.ts.net:8443"), saved.map { it.endpoint })
+        assertEquals("https://[201:abcd::1]:8443", saved[0].meshEndpoint)
+        // What the iOS app encodes (sorted keys, unescaped slashes) parses the same way.
+        val ios = "zedlink://invite?d=eyJnIjpbeyJjIjpbeyJlIjoiaHR0cHM6Ly8xOTIuMTY4LjEuNTo4NDQzIiwibSI6Imh0dHBzOi8vWzIwMTphYmNkOjoxXTo4NDQzIiwibiI6ItCU0L7QvCJ9LHsiZSI6Imh0dHBzOi8vZGVzay5leGFtcGxlLnRzLm5ldDo4NDQzIiwibiI6IlRhaWxzY2FsZSJ9XSwiY29kZSI6IjAxMjM0NTY3ODkiLCJpZCI6ImEzYTMzOGI5LTliNmItNGUwNy05YzFhLWNhNmI4OGE0ZTVkOSJ9XSwidiI6MX0"
+        assertEquals(gateways.take(1).map { it.copy(id = "a3a338b9-9b6b-4e07-9c1a-ca6b88a4e5d9") }, InviteBundles.parse(ios))
+    }
+    @Test fun inviteBundleRejectsBadCodesAddressesAndDuplicates() {
+        fun link(json: String) = InviteBundles.Prefix + java.util.Base64.getUrlEncoder().withoutPadding().encodeToString(json.toByteArray())
+        val ok = """{"v":1,"g":[{"id":"$gateway","code":"0123456789","c":[{"n":"A","e":"https://a:1"}]}]}"""
+        assertNotNull(InviteBundles.parse(link(ok)))
+        assertNull(InviteBundles.parse(link(ok.replace("0123456789", "012345678"))))
+        assertNull(InviteBundles.parse(link(ok.replace("https://a:1", "http://a:1"))))
+        assertNull(InviteBundles.parse(link(ok.replace("\"v\":1", "\"v\":2"))))
+        val entry = """{"id":"$gateway","code":"0123456789","c":[{"n":"A","e":"https://a:1"}]}"""
+        assertNull(InviteBundles.parse(link("""{"v":1,"g":[$entry,$entry]}""")))
+        assertNull(InviteBundles.parse(InviteBundles.Prefix + "not*base64"))
+    }
 }
