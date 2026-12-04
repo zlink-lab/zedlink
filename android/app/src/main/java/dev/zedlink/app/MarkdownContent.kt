@@ -8,6 +8,8 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
+import androidx.compose.ui.platform.LocalUriHandler
+import androidx.compose.ui.text.LinkAnnotation
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -46,19 +48,40 @@ fun inlineMarkdown(text: String): AnnotatedString = buildAnnotatedString {
     append(text.substring(offset))
 }
 
+/** `inlineMarkdown` with tappable links: file paths open in the conversation (`LocalFileLinkOpener`), web links in the browser. */
+@Composable
+private fun linkedInline(value: String, markdown: String): AnnotatedString {
+    val opener = LocalFileLinkOpener.current
+    val uriHandler = LocalUriHandler.current
+    return remember(value, markdown, opener) {
+        val parsed = inlineMarkdown(value).let { if (opener != null) FileLinks.linked(it) else it }
+        val links = parsed.getStringAnnotations(FileLinks.TAG, 0, parsed.length)
+        if (links.isEmpty()) parsed else buildAnnotatedString {
+            append(parsed)
+            links.forEach { link ->
+                addLink(LinkAnnotation.Clickable(link.item) {
+                    val path = FileLinks.path(link.item)
+                    if (path != null) opener?.invoke(FileLinks.file(path, markdown))
+                    else runCatching { uriHandler.openUri(link.item) }
+                }, link.start, link.end)
+            }
+        }
+    }
+}
+
 @Composable
 fun NativeMarkdown(text: String, modifier: Modifier, ink: Color, muted: Color, line: Color, surface: Color) {
     val blocks = remember(text) { MarkdownDocument.parse(text) }
     Column(modifier, verticalArrangement = Arrangement.spacedBy(10.dp)) {
         blocks.forEach { block ->
             when (block) {
-                is MarkdownBlock.Paragraph -> Text(inlineMarkdown(block.text), color = ink, fontSize = 15.sp, lineHeight = 23.sp)
-                is MarkdownBlock.Heading -> Text(inlineMarkdown(block.text), color = ink, fontWeight = FontWeight.Bold, fontSize = if (block.level <= 2) 20.sp else 17.sp)
+                is MarkdownBlock.Paragraph -> Text(linkedInline(block.text, text), color = ink, fontSize = 15.sp, lineHeight = 23.sp)
+                is MarkdownBlock.Heading -> Text(linkedInline(block.text, text), color = ink, fontWeight = FontWeight.Bold, fontSize = if (block.level <= 2) 20.sp else 17.sp)
                 is MarkdownBlock.Item -> Row(Modifier.padding(start = (block.indent.coerceAtMost(16) * 6).dp), verticalAlignment = Alignment.Top) {
                     Text(block.marker, color = ink, modifier = Modifier.widthIn(min = 18.dp).padding(end = 8.dp))
-                    Text(inlineMarkdown(block.text), color = ink, fontSize = 15.sp, lineHeight = 23.sp, modifier = Modifier.weight(1f))
+                    Text(linkedInline(block.text, text), color = ink, fontSize = 15.sp, lineHeight = 23.sp, modifier = Modifier.weight(1f))
                 }
-                is MarkdownBlock.Quote -> Text(inlineMarkdown(block.text), color = muted, modifier = Modifier.border(1.dp, line).padding(10.dp))
+                is MarkdownBlock.Quote -> Text(linkedInline(block.text, text), color = muted, modifier = Modifier.border(1.dp, line).padding(10.dp))
                 is MarkdownBlock.Code -> Column(Modifier.fillMaxWidth().background(surface).border(1.dp, line).padding(10.dp)) {
                     if (block.language.isNotEmpty()) Text(block.language, color = muted, fontSize = 11.sp)
                     Text(block.text, color = ink, fontFamily = FontFamily.Monospace, fontSize = 12.sp, softWrap = true)

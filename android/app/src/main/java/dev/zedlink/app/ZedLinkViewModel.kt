@@ -166,6 +166,11 @@ class ZedLinkViewModel(application: Application) : AndroidViewModel(application)
     val extras = GatewayExtrasStore(application, viewModelScope)
     private var extrasJob: Job? = null
     private var lastMarkedSequence: Pair<String, Int>? = null
+    /** Conversation reading state: thread recovery, saved copies, closed projects, session controls (ConversationTalk.kt). */
+    val talk = ConversationTalk()
+    /** `zed.status/start/restart` for the current gateway + target (ZedControl.kt). */
+    val zed = ZedController(viewModelScope, { zedClient() }, { listOf(state.profile?.gatewayId?.lowercase(), state.targetId).joinToString("\n") },
+        { state.live }, { state.connecting || state.connectionBusy }, { connect() })
 
     /** Refreshes every saved gateway's local state now, then once a minute while the app is open. */
     fun startExtrasRefresh() {
@@ -248,6 +253,7 @@ class ZedLinkViewModel(application: Application) : AndroidViewModel(application)
         pollJob?.cancel(); eventSocket?.cancel()
         val generation = ++connectionGeneration
         client = null; eventStreamLive = false
+        zed.ensureMonitor()
         val token = TokenVault.read(getApplication(), profile.gatewayId) ?: run {
             state = state.copy(status = "Pair this device", live = false, connecting = false); return
         }
@@ -255,6 +261,8 @@ class ZedLinkViewModel(application: Application) : AndroidViewModel(application)
             state = state.copy(status = "Connecting…", live = false, connecting = true, issue = "")
             try {
                 val discovery = GatewayClient(profile, token)
+                val resumeTarget = state.targetId ?: preferences.getString("target.${profile.gatewayId}", null)
+                if (resumeTarget != null && resumeSession(profile, token, resumeTarget, generation)) return@launch
                 val registry = discovery.rpc("instance.list")
                 if (generation != connectionGeneration) return@launch
                 val targets = registry.optJSONArray("targets").objects().mapNotNull { row ->
@@ -296,19 +304,127 @@ class ZedLinkViewModel(application: Application) : AndroidViewModel(application)
                     instanceId = info.getString("instance_id"), epoch = info.getString("epoch"),
                     capabilities = info.optJSONArray("capabilities").strings().toSet(), issue = "",
                 )
+                loadCachedConversations()
+                val remembered = state.selectedThreadId.also { keptSelection = it }
                 loadThreads()
                 if (generation != connectionGeneration) return@launch
-                if (state.selectedThreadId != null) loadSnapshot(state.selectedThreadId!!)
+                if (state.selectedThreadId != null) loadSnapshotUnlessNotLoaded(state.selectedThreadId!!)
                 if (generation != connectionGeneration) return@launch
                 state = state.copy(status = "Connected to Zed", live = true, connecting = false)
                 pollJob = viewModelScope.launch { poll(generation) }
+                restoreRememberedThread(remembered, generation)
             } catch (error: Exception) {
                 if (generation == connectionGeneration) state = state.copy(status = "Connection failed", live = false, connecting = false, issue = connectionFailure(error))
+                // The gateway may be reachable while Zed is closed or hung; `zed.status` tells which.
+                if (generation == connectionGeneration) viewModelScope.launch { zed.refreshStatus() }
             }
         }
     }
 
     fun refresh() = connect()
+
+    // Hooks for the conversation-reading extensions (ConversationTalk.kt, AnswerForwarding.kt).
+    internal val generation: Long get() = connectionGeneration
+    internal val rpcClient: GatewayClient? get() = client
+    internal fun mutate(change: (AppState) -> AppState) { state = change(state) }
+    internal suspend fun reloadThreads() = loadThreads()
+    internal suspend fun reloadSnapshot(id: String) = loadSnapshot(id)
+    internal suspend fun reloadAuxiliary(id: String) = loadAuxiliaryState(id)
+
+    /** A selection kept across `loadThreads` while Zed has not listed the thread yet (it may be reopened). */
+    private var keptSelection: String? = null
+
+    /** `zed.status` works while Zed itself is down, so it needs no live instance, only the gateway token. */
+    private fun zedClient(): GatewayClient? {
+        val profile = state.profile ?: return null
+        client?.takeIf { it.profile.gatewayId == profile.gatewayId }?.let { return it }
+        val token = TokenVault.read(getApplication(), profile.gatewayId) ?: return null
+        return GatewayClient(profile, token, state.targetId)
+    }
+
+    /**
+     * `session.resume`: one round trip for instance, threads and pending status of the remembered
+     * target. False when the gateway predates it, so the discovery flow runs instead.
+     */
+    private suspend fun resumeSession(profile: ConnectionProfile, token: String, targetId: String, generation: Long): Boolean {
+        val remembered = state.selectedThreadId
+        val params = JSONObject()
+        remembered?.let { params.put("thread_id", it) }
+        if (state.targetId == targetId && state.instanceId != null && state.epoch != null) params.put("instance_id", state.instanceId).put("epoch", state.epoch)
+        pendingId?.let { params.put("pending_request_id", it) }
+        val next = GatewayClient(profile, token, targetId)
+        val result = try { next.rpc("session.resume", params) } catch (error: GatewayException) {
+            if (error.code == "UNKNOWN_TARGET" || GatewayErrors.isUnsupported(error)) return false
+            throw error
+        }
+        if (generation != connectionGeneration) return true
+        val instance = result.optString("instance_id").takeIf { it.isNotEmpty() }
+        val nextEpoch = result.optString("epoch").takeIf { it.isNotEmpty() }
+        val target = result.optJSONObject("target")
+        val label = target?.optString("label")?.takeIf { it.isNotEmpty() }
+        val rows = result.optJSONArray("threads")
+        if (instance == null || nextEpoch == null || target?.optString("target_id") != targetId || label == null || rows == null)
+            throw GatewayException("Gateway returned an invalid response.")
+        preferences.edit().putString("target.${profile.gatewayId}", targetId).apply()
+        client = next
+        val sameEpoch = state.targetId == targetId && state.instanceId == instance && state.epoch == nextEpoch
+        if (!sameEpoch) state = state.clearProjectAccess().copy(snapshot = null, commands = emptyList(), threadSettings = null,
+            elicitations = emptyList(), queuedMessages = emptyList(), editReview = null)
+        state = state.copy(status = "Loading sessions…", live = false, connecting = true,
+            targets = state.targets.takeIf { list -> list.any { it.id == targetId } } ?: listOf(ZedTarget(targetId, label, true)),
+            targetId = targetId, instanceId = instance, epoch = nextEpoch,
+            capabilities = result.optJSONArray("capabilities").strings().toSet(), issue = "")
+        loadCachedConversations()
+        keptSelection = remembered
+        loadThreads(JSONObject().put("instance_id", instance).put("epoch", nextEpoch).put("threads", rows))
+        if (generation != connectionGeneration) return true
+        state.selectedThreadId?.let { loadSnapshotUnlessNotLoaded(it) }
+        if (generation != connectionGeneration) return true
+        state = state.copy(status = "Connected to Zed", live = true, connecting = false)
+        pollJob = viewModelScope.launch { poll(generation) }
+        restoreRememberedThread(remembered, generation)
+        // The target picker still wants every configured workspace.
+        viewModelScope.launch {
+            val registry = runCatching { GatewayClient(profile, token).rpc("instance.list") }.getOrNull() ?: return@launch
+            if (generation != connectionGeneration) return@launch
+            val targets = registry.optJSONArray("targets").objects().mapNotNull { row ->
+                val id = row.optString("target_id"); val name = row.optString("label")
+                if (id.isBlank() || name.isBlank()) null else ZedTarget(id, name, row.optBoolean("available"))
+            }
+            if (targets.isNotEmpty()) state = state.copy(targets = targets)
+        }
+        return true
+    }
+
+    /** A thread Zed knows from history but has not loaded yet is recovered once live, not failed here. */
+    private suspend fun loadSnapshotUnlessNotLoaded(id: String) {
+        try { loadSnapshot(id) } catch (failure: GatewayException) {
+            if (!GatewayErrors.isThreadNotLoaded(failure)) throw failure
+        }
+    }
+
+    /**
+     * After connecting: reopens a remembered thread that Zed knows (history or a saved copy) but has
+     * not loaded, for example after a Zed restart, and selects it again.
+     */
+    private fun restoreRememberedThread(id: String?, generation: Long) {
+        if (id == null) { keptSelection = null; return }
+        viewModelScope.launch {
+            try {
+                if (generation != connectionGeneration || !state.live) return@launch
+                if (state.threads.any { it.id == id }) return@launch
+                val known = "thread.open" in state.capabilities &&
+                    (talk.cached(id) != null || loadWorkspaceHosts().any { host -> host.projects.any { project -> project.threads.any { it.id == id } } })
+                if (generation != connectionGeneration) return@launch
+                if (known && recoverThread(id) && generation == connectionGeneration) {
+                    keptSelection = null
+                    selectThread(id)
+                } else if (generation == connectionGeneration && state.selectedThreadId == id && state.threads.none { it.id == id }) {
+                    state = state.copy(selectedThreadId = null, snapshot = null)
+                }
+            } finally { if (keptSelection == id) keptSelection = null }
+        }
+    }
 
     fun loadCreateOptions() = viewModelScope.launch {
         if ("thread.create.options" !in state.capabilities) {
@@ -400,8 +516,9 @@ class ZedLinkViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun selectThread(id: String) = viewModelScope.launch {
-        if (state.selectedThreadId != id) childHistory.clear()
-        if (state.threads.none { it.id == id }) return@launch
+        if (state.selectedThreadId != id) { childHistory.clear(); talk.projectNotOpen = false; talk.controlsIssue = "" }
+        // Known from history or a saved copy, but not loaded in Zed: load it first.
+        if (state.threads.none { it.id == id } && !(state.live && recoverThread(id))) return@launch
         val recent = (listOf(id) + state.recentThreadIds.filter { it != id }).take(20)
         preferences.edit().putString(sessionRecentKey(), recent.joinToString("\n")).apply()
         val generation = connectionGeneration
@@ -421,7 +538,7 @@ class ZedLinkViewModel(application: Application) : AndroidViewModel(application)
             sending = false,
             updatedThreads = state.updatedThreads - id,
         )
-        runCatching { loadSnapshot(id); if (generation == connectionGeneration && state.selectedThreadId == id) loadCommands(id) }
+        runCatching { loadSnapshotRecovering(id); if (generation == connectionGeneration && state.selectedThreadId == id) loadCommands(id) }
             .onFailure { if (generation == connectionGeneration && state.selectedThreadId == id) state = state.copy(issue = it.message.orEmpty()) }
         if (generation == connectionGeneration && state.selectedThreadId == id) startEventStream(id)
     }
@@ -447,6 +564,12 @@ class ZedLinkViewModel(application: Application) : AndroidViewModel(application)
         }, { error -> viewModelScope.launch {
             if (streamGeneration != eventStreamGeneration || generation != connectionGeneration || activeClient !== client || state.selectedThreadId != threadId) return@launch
             eventStreamLive = false
+            // Zed unloaded the thread (restart): reopen it, then the next stream starts from a fresh snapshot.
+            if (GatewayErrors.isThreadNotLoaded(error) && "thread.open" in state.capabilities && recoverThread(threadId)) {
+                runCatching { loadSnapshotRecovering(threadId) }
+                if (streamGeneration == eventStreamGeneration && generation == connectionGeneration && state.selectedThreadId == threadId) startEventStream(threadId)
+                return@launch
+            }
             if (state.selectedThreadId == threadId) {
                 state = state.copy(issue = "Live updates reconnecting: ${error.message}")
                 delay(1_500)
@@ -482,6 +605,7 @@ class ZedLinkViewModel(application: Application) : AndroidViewModel(application)
             val result = activeClient.rpc("thread.unexpose", JSONObject()
                 .put("instance_id", instance).put("epoch", epoch).put("thread_id", threadId))
             if (result.optString("outcome") != "unexposed") throw GatewayException("Zed did not stop exposure.")
+            forgetCachedConversation(threadId)
             state = state.copy(selectedThreadId = null, snapshot = null, commands = emptyList(),
                 delivery = "Remote exposure stopped. The Agent thread remains open in desktop Zed.", issue = "")
             loadThreads()
@@ -728,22 +852,30 @@ class ZedLinkViewModel(application: Application) : AndroidViewModel(application)
                 state = state.copy(live = true, status = "Connected to Zed", issue = "")
             } catch (error: Exception) {
                 if (generation != connectionGeneration) return
-                if (error.message?.contains("no longer exposed") == true) {
+                val notLoaded = state.selectedThreadId?.takeIf { GatewayErrors.isThreadNotLoaded(error) && "thread.open" in state.capabilities }
+                if (notLoaded != null && recoverThread(notLoaded)) {
+                    if (generation != connectionGeneration) return
+                    runCatching { loadSnapshotRecovering(notLoaded) }
+                        .onFailure { if (generation == connectionGeneration) state = state.copy(issue = "Conversation could not refresh: " + failureText(it)) }
+                } else if (error.message?.contains("no longer exposed") == true) {
                     state = state.copy(selectedThreadId = null, snapshot = null, commands = emptyList(), issue = error.message.orEmpty())
                     runCatching { loadThreads() }
                 } else if (error.message?.contains("event history changed") == true && state.selectedThreadId != null) {
                     state = state.copy(snapshot = null)
                     runCatching { loadSnapshot(state.selectedThreadId!!) }
-                } else state = state.copy(live = false, status = "Reconnecting", issue = error.message.orEmpty())
+                } else {
+                    if (state.live) viewModelScope.launch { zed.refreshStatus() }
+                    state = state.copy(live = false, status = "Reconnecting", issue = error.message.orEmpty())
+                }
             }
             delay(if (state.live) if (eventStreamLive) 10_000 else 1_000 else 3_000)
         }
     }
 
-    private suspend fun loadThreads() {
+    private suspend fun loadThreads(prefetched: JSONObject? = null) {
         val rpcClient = client ?: return
         val scope = listOf(connectionGeneration, state.profile?.gatewayId, state.targetId, state.instanceId, state.epoch)
-        val result = rpcClient.rpc("thread.list")
+        val result = prefetched ?: rpcClient.rpc("thread.list")
         if (scope != listOf(connectionGeneration, state.profile?.gatewayId, state.targetId, state.instanceId, state.epoch)) return
         checkIdentity(result)
         val threads = result.optJSONArray("threads").objects().mapNotNull(NativeThread::decode).map { thread ->
@@ -764,7 +896,7 @@ class ZedLinkViewModel(application: Application) : AndroidViewModel(application)
         }
         if (scope != listOf(connectionGeneration, state.profile?.gatewayId, state.targetId, state.instanceId, state.epoch)) return
         val changed = threads.filter { thread -> state.threads.any { it.id == thread.id && it != thread } && thread.id != state.selectedThreadId }.map { it.id }.toSet()
-        val selected = state.selectedThreadId?.takeIf { id -> threads.any { it.id == id } }
+        val selected = state.selectedThreadId?.takeIf { id -> threads.any { it.id == id } || id == keptSelection || id == talk.recoveringThreadId }
         state = state.copy(threads = threads, selectedThreadId = selected,
             pinnedThreads = preferences.getStringSet(sessionPinsKey(), emptySet()).orEmpty().toSet(),
             recentThreadIds = preferences.getString(sessionRecentKey(), "").orEmpty().lines().filter { it.isNotBlank() },
@@ -1022,7 +1154,8 @@ class ZedLinkViewModel(application: Application) : AndroidViewModel(application)
 
     fun selectModel(option: NativeModelOption) = updateAgentSettings(modelOption = option)
 
-    fun updateAgentSettings(modelOption: NativeModelOption? = null, profileId: String? = null, thinking: Boolean? = null) = viewModelScope.launch {
+    fun updateAgentSettings(modelOption: NativeModelOption? = null, profileId: String? = null, thinking: Boolean? = null,
+                            modeId: String? = null, configOption: Pair<String, String>? = null) = viewModelScope.launch {
         val threadId = state.selectedThreadId ?: return@launch
         val frozenClient = client ?: return@launch
         if (!state.live || state.snapshot?.threadId != threadId || state.snapshot?.status != "Idle" || state.updatingModel ||
@@ -1031,6 +1164,11 @@ class ZedLinkViewModel(application: Application) : AndroidViewModel(application)
         if (modelOption != null && modelOption !in settings.models) return@launch
         if (profileId != null && settings.profiles.none { it.id == profileId }) return@launch
         if (thinking != null && (!settings.thinkingSupported || (!thinking && !settings.thinkingCanDisable))) return@launch
+        if (modeId != null && (settings.modes?.available?.none { it.id == modeId } != false || settings.modes.currentId == modeId)) return@launch
+        if (configOption != null) {
+            val option = settings.configOptions.firstOrNull { it.id == configOption.first } ?: return@launch
+            if (option.options.none { it.value == configOption.second } || option.currentValue == configOption.second) return@launch
+        }
         val scope = listOf(state.profile?.gatewayId, state.targetId, state.instanceId, state.epoch, threadId)
         fun current() = scope == listOf(state.profile?.gatewayId, state.targetId, state.instanceId, state.epoch, state.selectedThreadId)
         state = state.copy(updatingModel = true)
@@ -1039,6 +1177,8 @@ class ZedLinkViewModel(application: Application) : AndroidViewModel(application)
                 .put("thread_id", threadId).apply {
                     modelOption?.let { put("provider_id", it.providerId); put("model_id", it.modelId) }
                     profileId?.let { put("profile_id", it) }; thinking?.let { put("thinking_enabled", it) }
+                    modeId?.let { put("mode_id", it) }
+                    configOption?.let { put("config_option", JSONObject().put("id", it.first).put("value", it.second)) }
                 })
             if (current()) loadAuxiliaryState(threadId)
         } catch (error: Exception) { if (current()) state = state.copy(issue = error.message.orEmpty()) }
