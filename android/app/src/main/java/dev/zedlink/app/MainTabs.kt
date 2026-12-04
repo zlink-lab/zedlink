@@ -161,7 +161,7 @@ class AppNavigator {
         }
         ServerActivityBanner(Modifier.align(Alignment.TopCenter).statusBarsPadding())
     }
-    ZedRestartDialog(model)
+    ZedRestartDialog(model.zed, model.state.epoch)
 }
 
 /** Keeps the visible thread route and the ViewModel's selected thread in step. */
