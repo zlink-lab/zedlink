@@ -28,6 +28,7 @@ struct ConnectionsView: View {
     @EnvironmentObject private var profiles: ProfileStore
     @EnvironmentObject private var session: SessionManager
     @State private var showingAdd = false
+    @State private var showingInvite = false
     @State private var checking = false
     @State private var checkStage = ""
     @State private var checkRun = UUID()
@@ -86,6 +87,10 @@ struct ConnectionsView: View {
                     }
                     Button("Add connection") { showingAdd = true }
                         .frame(minHeight: 44).accessibilityIdentifier("add-connection")
+                    if !profiles.profiles.isEmpty {
+                        Button("Пригласить другой телефон") { showingInvite = true }
+                            .frame(minHeight: 44).accessibilityIdentifier("invite-phone")
+                    }
                 }
                 if let profile = currentProfile {
                     Section("Current connection") {
@@ -206,6 +211,7 @@ struct ConnectionsView: View {
             }.listStyle(.insetGrouped).scrollContentBackground(.hidden).background(ZLTheme.background)
                 .navigationTitle("Connections").navigationBarTitleDisplayMode(.inline)
                 .sheet(isPresented: $showingAdd) { AddConnectionView(draft: $draft) }
+                .sheet(isPresented: $showingInvite) { InvitePhoneView() }
                 .onChange(of: currentProfile) { _, _ in resetChecks() }
                 .onChange(of: session.targetID) { _, _ in resetChecks() }
     }
@@ -375,6 +381,7 @@ private struct ConnectionDetailView: View {
     @State private var draft = ConnectionDraft()
     @State private var removing = false
     @State private var connecting = false
+    @State private var inviting = false
     private var profile: ConnectionProfile? { profiles.profiles.first { $0.id == profileID } }
     var body: some View {
         List {
@@ -406,6 +413,8 @@ private struct ConnectionDetailView: View {
                     }.disabled(connecting)
                         .accessibilityIdentifier("connect-\(profile.id)")
                     Button("Edit connection") { draft = ConnectionDraft(profile); editing = true }.disabled(connecting)
+                    Button("Пригласить другой телефон") { inviting = true }.disabled(connecting)
+                        .accessibilityIdentifier("invite-phone-\(profile.id)")
                 }
                 Section {
                     DisclosureGroup("Identity & access") {
@@ -418,6 +427,7 @@ private struct ConnectionDetailView: View {
         }.listStyle(.plain).scrollContentBackground(.hidden).background(ZLTheme.background)
             .navigationTitle("Connection details").navigationBarTitleDisplayMode(.inline)
             .sheet(isPresented: $editing) { AddConnectionView(draft: $draft) }
+            .sheet(isPresented: $inviting) { if let profile { InvitePhoneView(preselected: profile.id) } }
             .confirmationDialog("Remove this saved connection?", isPresented: $removing) {
                 Button("Remove connection", role: .destructive) {
                     guard let profile else { return }
@@ -448,6 +458,8 @@ struct AddConnectionView: View {
     @State private var busy = false
     @State private var busyStage = ""
     @State private var showingScanner = false
+    @State private var showingImport = false
+    @State private var inviteBundle: InviteBundle?
     @State private var showingIdentity = false
     @State private var observedID = "" // the gateway identity seen by the last Test; never kept in the draft
     /// Result of the last mesh-address test (empty: not tested since the last edit).
@@ -616,6 +628,11 @@ struct AddConnectionView: View {
             }
             .onChange(of: draft.meshEndpoint) { _, _ in meshResult = ""; meshPassed = false }
             .toolbar { ToolbarItem(placement: .topBarTrailing) { Button("Close") { dismiss() }.disabled(busy) } }
+            .sheet(isPresented: $showingImport) {
+                if let inviteBundle {
+                    ImportInviteView(bundle: inviteBundle) { draft = ConnectionDraft(); dismiss() }
+                }
+            }
             .sheet(isPresented: $showingScanner) {
                 NavigationStack {
                     PairingQRScanner(onPayload: { showingScanner = false; applyPairingLink($0) },
@@ -641,27 +658,23 @@ struct AddConnectionView: View {
     }
 
     private func applyPairingLink(_ value: String) {
-        guard let components = URLComponents(string: value.trimmingCharacters(in: .whitespacesAndNewlines)),
-              components.scheme == "https", components.host != nil,
-              components.user == nil, components.password == nil, components.query == nil,
-              components.path.isEmpty || components.path == "/", let fragment = components.fragment,
-              let query = URLComponents(string: "?\(fragment)")?.queryItems,
-              Set(query.map(\.name)).count == query.count,
-              (Set(query.map(\.name)) == Set(["gateway"]) || Set(query.map(\.name)) == Set(["v", "gateway", "pair"])),
-              let gatewayID = query.first(where: { $0.name == "gateway" })?.value,
-              UUID(uuidString: gatewayID) != nil,
-              (query.count == 1 || (query.first(where: { $0.name == "v" })?.value == "1" &&
-                                    query.first(where: { $0.name == "pair" })?.value?.count == 10 &&
-                                    query.first(where: { $0.name == "pair" })?.value?.allSatisfy(\.isNumber) == true)) else {
-            issue = "Scan the ZedLink desktop QR, or paste its HTTPS pairing link."; return
+        if let bundle = InviteBundle.parse(value) {
+            issue = ""
+            inviteBundle = bundle
+            // Let the scanner sheet finish closing before presenting the next one.
+            Task { try? await Task.sleep(for: .milliseconds(450)); showingImport = true }
+            return
         }
-        var endpointParts = components
-        endpointParts.fragment = nil
-        guard let address = endpointParts.url?.absoluteString else { issue = "The pairing address is invalid."; return }
-        endpoint = address
-        if let detected = RouteKind.detect(endpoint: address) { route = detected }
-        expectedID = gatewayID
-        code = query.first(where: { $0.name == "pair" })?.value ?? ""
+        guard let link = PairingLink.parse(value) else {
+            issue = "Scan the ZedLink desktop QR or a phone invite, or paste its HTTPS pairing link."; return
+        }
+        endpoint = link.endpoint
+        if let detected = RouteKind.detect(endpoint: link.endpoint) { route = detected }
+        expectedID = link.gatewayID
+        code = link.code
+        if !link.meshEndpoint.isEmpty { draft.meshEndpoint = link.meshEndpoint }
+        let defaultName: String = ConnectionDraft().name
+        if !link.name.isEmpty && [defaultName, ""].contains(name.trimmingCharacters(in: .whitespacesAndNewlines)) { name = link.name }
         observedID = ""
         issue = "Address and gateway identity loaded. Checking HTTPS before pairing."
         Task { await testEndpoint() }
