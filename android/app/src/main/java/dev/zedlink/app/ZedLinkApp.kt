@@ -141,7 +141,27 @@ private fun ConversationScreen(state: AppState, model: ZedLinkViewModel) {
     }
     historyChildId?.let { id -> SubagentReader(id, model) { historyChildId = null } }
     var showAgentSettings by remember { mutableStateOf(false) }
-    if (showAgentSettings) AgentSettingsDialog(state, model) { showAgentSettings = false }
+    if (showAgentSettings) SessionModelControls(state, model) { showAgentSettings = false }
+    var showSearch by remember { mutableStateOf(false) }
+    var searchJump by remember(state.selectedThreadId) { mutableStateOf<Int?>(null) }
+    if (showSearch) ConversationSearchSheet(snapshot, model, snapshot?.hasOlderEntries == true, { showSearch = false }) { index ->
+        showSearch = false; searchJump = index
+    }
+    var showInfo by remember { mutableStateOf(false) }
+    if (showInfo) state.selectedThreadId?.let { id -> ThreadInfoRef.of(state, id) }?.let { ref ->
+        ThreadInfoSheet(model, ref, { showInfo = false }, pinned = ref.threadId in state.pinnedThreads,
+            togglePin = { model.toggleSessionPin(ref.threadId) })
+    }
+    var linkedFile by remember(state.selectedThreadId) { mutableStateOf<LinkedFile?>(null) }
+    linkedFile?.let { file -> LinkedFileSheet(file, model) { linkedFile = null } }
+    var scheduling by remember { mutableStateOf<Boolean?>(null) }
+    scheduling?.let { series -> ComposerScheduleSheet(state, model, series) { scheduling = null } }
+    var showSnippets by remember { mutableStateOf(false) }
+    val composerScope = state.profile?.let { p -> state.targetId?.let { ComposerScope(p.gatewayId, it) } }
+    if (showSnippets && composerScope != null) PromptSnippetsDialog(composerScope, state.draft, { showSnippets = false }) { text -> model.appendToDraft(text) }
+    val filePicker = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
+        if (uri != null) imageScope.launch { attachPhoneFile(context, model, uri) }
+    }
     var proposedTitle by remember(snapshot?.threadId) { mutableStateOf(snapshot?.title.orEmpty()) }
     if (showContextPage != null) {
         ProjectContextScreen(state, model, showContextPage ?: "Terminal") { showContextPage = null }
@@ -157,16 +177,19 @@ private fun ConversationScreen(state: AppState, model: ZedLinkViewModel) {
                     fontSize = 11.sp)
             }
             Row {
+                IconButton(onClick = { showSearch = true }, enabled = snapshot != null) { Icon(Icons.Default.Search, "Find in conversation", tint = Ink) }
                 IconButton(onClick = { showContextPage = "Changes"; model.loadProjectContext() }) { Icon(Icons.Default.Edit, "Project changes", tint = Ink) }
                 IconButton(onClick = { showContextPage = "Terminal"; model.loadProjectContext() }) { Icon(Icons.Default.GridView, "Workspace", tint = Ink) }
             }
             Box {
                 IconButton(onClick = { showActions = true }) { Icon(Icons.Default.MoreVert, "Session actions", tint = Ink) }
                 DropdownMenu(expanded = showActions, onDismissRequest = { showActions = false }) {
+                    DropdownMenuItem(text = { Text("Параметры треда") }, onClick = { showActions = false; showInfo = true })
                     DropdownMenuItem(text = { Text("Agent history") }, onClick = { showActions = false; showAgentHistory = true })
                     DropdownMenuItem(text = { Text("Agent settings") }, onClick = { showActions = false; showAgentSettings = true })
-                    if (state.delivery.startsWith("Delivery unknown") && state.live && !state.sending) {
-                        TextButton(onClick = { model.retryPending() }) { Text("Retry original request") }
+                    if (model.hasPendingDelivery && state.live && !state.sending) {
+                        DropdownMenuItem(text = { Text("Проверить статус отправки") }, onClick = { showActions = false; model.reconcilePending() })
+                        if (model.pendingCanRetry) DropdownMenuItem(text = { Text("Retry original request") }, onClick = { showActions = false; model.retryPending() })
                     }
                     if (state.delivery.isNotBlank()) DropdownMenuItem(text = { Text(state.delivery) }, enabled = false, onClick = {})
                     DropdownMenuItem(text = { Text("Rename session") }, leadingIcon = { Icon(Icons.Default.Edit, null) },
@@ -182,8 +205,15 @@ private fun ConversationScreen(state: AppState, model: ZedLinkViewModel) {
             modifier = Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, bottom = 10.dp))
         Rule()
         if (state.issue.isNotBlank()) Notice(state.issue)
-        if (snapshot == null) Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) { CircularProgressIndicator(color = Ink) }
-        else Messages(snapshot, model, Modifier.weight(1f))
+        ZedControlBanner(model.zed)
+        ConversationNotices(state, model)
+        state.selectedThreadId?.let { id -> AutopilotThreadStrip(state, model, id, lastKnownTitle) }
+        val cached = model.talk.cached(state.selectedThreadId)
+        CompositionLocalProvider(LocalFileLinkOpener provides { file -> linkedFile = file }) {
+            if (snapshot == null && cached != null) CachedTranscript(cached, Modifier.weight(1f))
+            else if (snapshot == null) Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) { CircularProgressIndicator(color = Ink) }
+            else Messages(snapshot, model, Modifier.weight(1f), searchJump) { searchJump = null }
+        }
         snapshot?.agentError?.let { error ->
             Column(Modifier.fillMaxWidth().background(Surface).padding(12.dp)) {
                 Text(error.title, color = Warning, fontWeight = FontWeight.SemiBold, fontSize = 12.sp)
@@ -195,24 +225,37 @@ private fun ConversationScreen(state: AppState, model: ZedLinkViewModel) {
                 if (error.retrying) Text("Desktop Zed is retrying this request.", color = Muted, fontSize = 12.sp)
             }
         }
-        if (state.attachments.isNotEmpty() || state.contextPaths.isNotEmpty()) {
+        if (state.attachments.isNotEmpty() || state.contextPaths.isNotEmpty() || state.uploads.isNotEmpty()) {
             Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 10.dp, vertical = 4.dp),
                 horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 state.attachments.forEach { image -> AssistChip(onClick = { model.removeImage(image.id) },
                     label = { Text(image.name) }, leadingIcon = { Icon(Icons.Default.Close, "Remove image", Modifier.size(16.dp)) }) }
                 state.contextPaths.sorted().forEach { path -> AssistChip(onClick = { model.toggleContextPath(path) },
                     label = { Text(path, maxLines = 1) }, leadingIcon = { Icon(Icons.Default.Close, "Remove file", Modifier.size(16.dp)) }) }
+                state.uploads.forEach { upload -> AssistChip(onClick = { model.removeUpload(upload.id) },
+                    label = { Text(when {
+                        upload.failure != null -> "${upload.name} · ошибка"
+                        upload.isUploading -> "${upload.name} · ${(upload.progress * 100).toInt()} %"
+                        else -> upload.name
+                    }, maxLines = 1, color = if (upload.failure != null) Warning else Ink) },
+                    leadingIcon = { if (upload.isUploading) CircularProgressIndicator(Modifier.size(14.dp), strokeWidth = 1.5.dp)
+                        else Icon(Icons.Default.Close, "Remove upload", Modifier.size(16.dp)) }) }
             }
         }
         if (showCommands) CommandList(state.commands, {
             model.prepareSubagentTask(); showCommands = false
         }, { showClipboard = true; showCommands = false }, {
             showCommands = false; imagePicker.launch("image/*")
-        }, { showCommands = false; pasteImage() }, { model.refresh(); showCommands = false }) { model.insertCommand(it); chosenSlashDraft = model.state.draft; showCommands = false }
+        }, { showCommands = false; pasteImage() }, { model.refresh(); showCommands = false },
+            attachFile = { showCommands = false; filePicker.launch("*/*") },
+            templates = composerScope?.let { { showCommands = false; showSnippets = true } }) { model.insertCommand(it); chosenSlashDraft = model.state.draft; showCommands = false }
         if (state.delivery.isNotBlank() && (!state.live || state.sending || state.delivery.startsWith("Delivery unknown"))) Text(state.delivery, color = Warning, fontSize = 11.sp,
             modifier = Modifier.fillMaxWidth().background(Surface).padding(8.dp))
+        SharedInboxBar(model)
+        model.autopilotNote?.let { note -> AutopilotNoteRow(note, model::dismissAutopilotNote) }
+        state.selectedThreadId?.let { id -> ThreadOutboxBar(state, model, id) }
         Composer(state, model, { showCommands = !showCommands; if (showCommands) model.refreshCommands() },
-            { imagePicker.launch("image/*") }, imageLoading)
+            { imagePicker.launch("image/*") }, imageLoading) { series -> scheduling = series }
     }
     if (showRename) AlertDialog(
         onDismissRequest = { showRename = false },
@@ -402,21 +445,14 @@ private fun diffSection(content: String, path: String): String? {
 }
 
 @Composable
-private fun Messages(snapshot: ThreadSnapshot, model: ZedLinkViewModel, modifier: Modifier = Modifier) {
+private fun Messages(snapshot: ThreadSnapshot, model: ZedLinkViewModel, modifier: Modifier = Modifier, jumpTo: Int? = null, jumped: () -> Unit = {}) {
     var selectedChildId by remember(snapshot.threadId) { mutableStateOf<String?>(null) }
     val list = rememberLazyListState()
     val scrollScope = rememberCoroutineScope()
     var rewindPoint by remember { mutableStateOf<NativeRewindPoint?>(null) }
-    var following by remember(snapshot.threadId) { mutableStateOf(true) }
+    val transcript = rememberTranscriptScroll(list, snapshot.threadId)
+    val following = transcript.follows
     var lastReadTotal by remember(snapshot.threadId) { mutableIntStateOf(snapshot.totalEntries) }
-    var searchOpen by rememberSaveable(snapshot.threadId) { mutableStateOf(false) }
-    var searchQuery by rememberSaveable(snapshot.threadId) { mutableStateOf("") }
-    var chosenMatch by remember(snapshot.threadId) { mutableIntStateOf(-1) }
-    val matches = remember(snapshot.entries, snapshot.entryStartIndex, searchQuery) {
-        if (searchQuery.isBlank()) emptyList() else snapshot.entries.indices
-            .filter { snapshot.entries[it].contains(searchQuery, ignoreCase = true) }
-            .map { snapshot.entryStartIndex + it }
-    }
     val activeChildren = snapshot.subagents.filter { child -> child.isActive || snapshot.approvals.any { it.subagentId == child.id } }
     val headerCount = (if (snapshot.hasOlderEntries) 1 else 0) + (if (activeChildren.isNotEmpty()) 1 else 0) + activeChildren.size
     val rootApprovals = snapshot.approvals.filter { it.subagentId == null }
@@ -437,39 +473,17 @@ private fun Messages(snapshot: ThreadSnapshot, model: ZedLinkViewModel, modifier
                 ?.let { headerCount + snapshot.entries.size + fallbackApprovals.size + it }
         else -> null
     }
-    fun jumpToMatch(index: Int) {
-        val absolute = matches.getOrNull(index) ?: return
-        chosenMatch = absolute
-        following = false
-        scrollScope.launch { list.scrollToItem(headerCount + absolute - snapshot.entryStartIndex) }
-    }
-    LaunchedEffect(list) {
-        snapshotFlow { list.isScrollInProgress to list.canScrollForward }.collect { (scrolling, canScroll) ->
-            if (scrolling) following = !canScroll
-        }
+    // A match chosen in «Find in conversation» (absolute entry index).
+    LaunchedEffect(jumpTo, snapshot.entryStartIndex) {
+        val absolute = jumpTo ?: return@LaunchedEffect
+        if (absolute < snapshot.entryStartIndex) return@LaunchedEffect
+        transcript.stopFollowing()
+        list.scrollToItem(headerCount + absolute - snapshot.entryStartIndex)
+        jumped()
     }
     LaunchedEffect(snapshot.totalEntries, following) { if (following) lastReadTotal = snapshot.totalEntries }
-    LaunchedEffect(snapshot.entries, following) {
-        if (following && snapshot.entries.isNotEmpty()) list.scrollToItem(maxOf(0, list.layoutInfo.totalItemsCount - 1))
-    }
     Column(modifier.fillMaxWidth()) {
-    Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp), verticalAlignment = Alignment.CenterVertically) {
-        TextButton(onClick = { searchOpen = !searchOpen; if (!searchOpen) { searchQuery = ""; chosenMatch = -1 } }) {
-            Text(if (searchOpen) "Close search" else "Search conversation")
-        }
-        if (searchOpen) Text("Loaded entries only", color = Muted, fontSize = 11.sp)
-    }
-    if (searchOpen) {
-        OutlinedTextField(searchQuery, { searchQuery = it; chosenMatch = -1 }, modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp),
-            label = { Text("Find in loaded conversation") }, singleLine = true)
-        if (searchQuery.isNotBlank()) Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp), verticalAlignment = Alignment.CenterVertically) {
-            val selected = matches.indexOf(chosenMatch)
-            Text(if (matches.isEmpty()) "No matches in loaded entries" else "${if (selected < 0) 0 else selected + 1} of ${matches.size}",
-                color = Muted, fontSize = 12.sp, modifier = Modifier.weight(1f))
-            TextButton(onClick = { jumpToMatch(if (selected <= 0) matches.lastIndex else selected - 1) }, enabled = matches.isNotEmpty()) { Text("Previous") }
-            TextButton(onClick = { jumpToMatch(if (selected < 0 || selected == matches.lastIndex) 0 else selected + 1) }, enabled = matches.isNotEmpty()) { Text("Next") }
-        }
-    }
+    CompositionLocalProvider(LocalTranscriptScroll provides transcript) {
     LazyColumn(Modifier.fillMaxWidth().weight(1f), state = list, contentPadding = PaddingValues(bottom = 10.dp)) {
         if (snapshot.hasOlderEntries) item {
             TextButton(onClick = model::loadEarlierHistory, shape = androidx.compose.ui.graphics.RectangleShape) {
@@ -496,7 +510,13 @@ private fun Messages(snapshot: ThreadSnapshot, model: ZedLinkViewModel, modifier
             val absoluteIndex = snapshot.entryStartIndex + index
             val meta = snapshot.entryMeta.getOrNull(index)
             val question = model.state.elicitations.firstOrNull { it.id == meta?.elicitationId }
-            if (question == null) Message(NativeEntry.parse(markdown), snapshot.isBusy && index == snapshot.entries.lastIndex)
+            val entry = remember(markdown) { NativeEntry.parse(markdown) }
+            if (question == null) {
+                Message(entry, snapshot.isBusy && index == snapshot.entries.lastIndex, snapshot.entryTimes[absoluteIndex]?.at)
+                if (!(snapshot.isBusy && index == snapshot.entries.lastIndex)) Box(Modifier.padding(horizontal = 12.dp)) {
+                    MessageFooter(model, entry, snapshot.threadId)
+                }
+            }
             question?.let { ElicitationCard(it, model) }
             rootApprovals.firstOrNull { it.id == meta?.callId }?.let { ApprovalCard(it, model::respondApproval) }
             snapshot.rewindPoints.firstOrNull { it.entryIndex == absoluteIndex }?.let { point ->
@@ -508,7 +528,8 @@ private fun Messages(snapshot: ThreadSnapshot, model: ZedLinkViewModel, modifier
         items(fallbackApprovals, key = { "approval:${it.subagentId}:${it.turnId}:${it.id}" }) { ApprovalCard(it, model::respondApproval) }
         items(fallbackQuestions, key = { "elicitation:${it.id}" }) { ElicitationCard(it, model) }
         model.state.editReview?.let { review -> item("edit-review") { EditReviewCard(review, model) } }
-        if (model.state.queuedMessages.isNotEmpty()) item("queue") { QueueCard(model.state.queuedMessages, model) }
+        item("autopilot-notes") { AutopilotThreadNotes(model, snapshot) }
+    }
     }
     if (reviewTargetIndex != null && list.layoutInfo.visibleItemsInfo.none { it.index == reviewTargetIndex }) {
         TextButton(onClick = { scrollScope.launch { list.animateScrollToItem(reviewTargetIndex) } }, modifier = Modifier.fillMaxWidth().heightIn(min = 44.dp)) {
@@ -517,7 +538,7 @@ private fun Messages(snapshot: ThreadSnapshot, model: ZedLinkViewModel, modifier
             Text("Review pending action")
         }
     }
-    if (!following) TextButton(onClick = { following = true }, modifier = Modifier.fillMaxWidth()) {
+    if (!following) TextButton(onClick = transcript::jumpToLatest, modifier = Modifier.fillMaxWidth()) {
         val unread = (snapshot.totalEntries - lastReadTotal).coerceAtLeast(0)
         Text(if (unread > 0) "Latest ↓ · $unread new" else "Latest ↓")
     }
@@ -600,15 +621,6 @@ private fun EditReviewCard(review: NativeEditReview, model: ZedLinkViewModel) {
 }
 
 @Composable
-private fun QueueCard(entries: List<NativeQueueEntry>, model: ZedLinkViewModel) {
-    Column(Modifier.fillMaxWidth().background(Surface).border(1.dp, Line).padding(14.dp)) {
-        Text("${entries.size} QUEUED MESSAGE${if (entries.size == 1) "" else "S"}", style = monoLabel())
-        entries.forEach { Text(it.preview, maxLines = 2, overflow = TextOverflow.Ellipsis, color = Muted, fontSize = 12.sp) }
-        TextButton(onClick = model::clearQueue) { Text("CLEAR QUEUE") }
-    }
-}
-
-@Composable
 private fun ActivityPanel(snapshot: ThreadSnapshot) {
     var expanded by remember { mutableStateOf(true) }
     val activity = snapshot.activityEntries.map(NativeEntry::parse).flatMap { entry ->
@@ -633,7 +645,8 @@ private fun ActivityPanel(snapshot: ThreadSnapshot) {
 }
 
 @Composable
-private fun Message(entry: NativeEntry, thinkingLive: Boolean = false) {
+private fun Message(entry: NativeEntry, thinkingLive: Boolean = false, at: java.time.Instant? = null) {
+    val label = entry.label.uppercase() + (at?.let { " · " + ExtrasFormat.time(it) } ?: "")
     var reasoningExpanded by remember(entry.reasoning, thinkingLive) { mutableStateOf(thinkingLive) }
     when (entry.kind) {
         EntryKind.TOOL -> ToolCard(entry)
@@ -641,16 +654,17 @@ private fun Message(entry: NativeEntry, thinkingLive: Boolean = false) {
             Spacer(Modifier.width(42.dp))
             Column(Modifier.weight(1f).wrapContentWidth(Alignment.End).widthIn(max = 760.dp)
                 .background(Raised).padding(horizontal = 14.dp, vertical = 11.dp)) {
-                Text(entry.label.uppercase(), color = Subtle, fontSize = 10.sp, fontFamily = FontFamily.Monospace,
+                Text(label, color = Subtle, fontSize = 10.sp, fontFamily = FontFamily.Monospace,
                     fontWeight = FontWeight.SemiBold)
                 SelectionContainer { MarkdownLikeText(entry.body) }
             }
         }
         else -> Column(Modifier.fillMaxWidth().padding(16.dp)) {
-            Text(entry.label.uppercase(), color = if (entry.kind == EntryKind.ASSISTANT) Blue else Subtle,
+            Text(label, color = if (entry.kind == EntryKind.ASSISTANT) Blue else Subtle,
                 fontSize = 10.sp, fontFamily = FontFamily.Monospace, fontWeight = FontWeight.SemiBold)
             if (entry.reasoning.isNotEmpty()) {
-                TextButton(onClick = { reasoningExpanded = !reasoningExpanded }, shape = androidx.compose.ui.graphics.RectangleShape) {
+                val transcript = LocalTranscriptScroll.current
+                TextButton(onClick = { transcript?.holdForExpansion(); reasoningExpanded = !reasoningExpanded }, shape = androidx.compose.ui.graphics.RectangleShape) {
                     Text(if (reasoningExpanded) "HIDE THINKING" else "SHOW THINKING", color = Muted)
                 }
                 if (reasoningExpanded) entry.reasoning.forEach { thought ->
@@ -703,7 +717,8 @@ private fun ApprovalCard(approval: NativeApproval, respond: (NativeApproval, Nat
 
 @Composable
 private fun CommandList(commands: List<NativeCommand>, delegate: () -> Unit, clipboard: () -> Unit,
-    attachImage: () -> Unit, pasteImage: () -> Unit, recover: () -> Unit, choose: (NativeCommand) -> Unit) {
+    attachImage: () -> Unit, pasteImage: () -> Unit, recover: () -> Unit, attachFile: () -> Unit = {}, templates: (() -> Unit)? = null,
+    choose: (NativeCommand) -> Unit) {
     var search by remember { mutableStateOf("") }
     Column(Modifier.fillMaxWidth().heightIn(max = 260.dp).border(1.dp, Line).background(Raised).verticalScroll(rememberScrollState())) {
         OutlinedTextField(search, { search = it }, label = { Text("Search commands and skills") }, modifier = Modifier.fillMaxWidth(), singleLine = true)
@@ -717,6 +732,8 @@ private fun CommandList(commands: List<NativeCommand>, delegate: () -> Unit, cli
         Rule()
         TextButton(onClick = attachImage) { Icon(Icons.Default.AddPhotoAlternate, null); Text("Attach and annotate image") }
         TextButton(onClick = pasteImage) { Icon(Icons.Default.ContentPaste, null); Text("Paste image from phone") }
+        TextButton(onClick = attachFile) { Icon(Icons.Default.AttachFile, null); Text("Прикрепить файл (до 25 МБ)") }
+        templates?.let { TextButton(onClick = it) { Icon(Icons.Default.Bookmarks, null); Text("Шаблоны") } }
         TextButton(onClick = clipboard) { Text("Remote clipboard") }
         TextButton(onClick = recover) { Text("Recover session") }
         if (commands.isEmpty()) Text("No commands are advertised by this native thread.", color = Muted, modifier = Modifier.padding(14.dp))
@@ -736,18 +753,19 @@ private fun CommandList(commands: List<NativeCommand>, delegate: () -> Unit, cli
 }
 
 @Composable
-private fun Composer(state: AppState, model: ZedLinkViewModel, commands: () -> Unit, attachImage: () -> Unit, imageLoading: Boolean) {
+private fun Composer(state: AppState, model: ZedLinkViewModel, commands: () -> Unit, attachImage: () -> Unit, imageLoading: Boolean,
+                     sendLater: (series: Boolean) -> Unit) {
     val focusManager = LocalFocusManager.current
     val keyboard = LocalSoftwareKeyboardController.current
-    val submit = {
-        if (state.live && (state.draft.isNotBlank() || state.attachments.isNotEmpty() || state.contextPaths.isNotEmpty()) && !state.sending) {
-            focusManager.clearFocus(force = true)
-            keyboard?.hide()
-            model.send()
-        }
+    val autopilotAvailable = state.profile?.let { model.extras.autopilotStatus(it.gatewayId) } != null
+    val availability = SendAvailability.of(state, model.hasPendingDelivery, autopilotAvailable)
+    fun send(interrupting: Boolean) {
+        if (!availability.ready) return
+        focusManager.clearFocus(force = true)
+        keyboard?.hide()
+        model.send(interrupting = interrupting)
     }
-    val canCancel = state.live && state.snapshot?.currentTurnId != null && "thread.cancel" in state.capabilities
-    val sendEnabled = state.live && (state.draft.isNotBlank() || state.attachments.isNotEmpty() || state.contextPaths.isNotEmpty()) && !state.sending
+    val submit = { send(false) }
     val shape = RoundedCornerShape(22.dp)
     Column(Modifier.fillMaxWidth()) {
     if (state.live) state.threadSettings?.let { settings ->
@@ -768,11 +786,7 @@ private fun Composer(state: AppState, model: ZedLinkViewModel, commands: () -> U
         }
         val finish: @Composable () -> Unit = {
             VoiceDraftButton(state.draft, "${state.targetId}.${state.instanceId}.${state.epoch}.${state.selectedThreadId}", model::setDraft)
-            IconButton(onClick = { if (canCancel) model.cancel() else submit() }, enabled = if (canCancel) !state.sending else sendEnabled,
-                modifier = Modifier.size(44.dp).background(if (canCancel || sendEnabled) Ink else Line, CircleShape)) {
-                Icon(if (canCancel) Icons.Default.Stop else Icons.Default.ArrowUpward, if (canCancel) "Stop current turn" else "Send",
-                    tint = if (canCancel || sendEnabled) Black else Subtle)
-            }
+            SendButton(availability, ::send, { model.cancel() }, sendLater)
         }
         if (narrow) Column(Modifier.fillMaxWidth().clip(shape).background(Surface).border(1.dp, Line, shape).padding(5.dp)) {
             ComposerDraftField(state, model, Modifier.fillMaxWidth().heightIn(min = 44.dp, max = 140.dp).padding(horizontal = 12.dp, vertical = 8.dp), submit)

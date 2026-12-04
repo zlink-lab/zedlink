@@ -96,8 +96,14 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
         }
         SettingsSection("Connection & access")
         SettingsValue(state.profile?.name ?: "No connection", state.status)
+        model.activeRouteLabel?.let { Text(it, color = Muted, fontSize = 12.sp) }
         TextButton(onClick = connections) { Text("Manage connections") }
+        if (state.profile != null) ZedSettingsRow(model.zed)
         TextButton(onClick = { diagnostics = true }) { Text("Diagnostics") }
+        SettingsSection("Usage")
+        TextButton(onClick = { model.navigator.push(Route.Limits) }) { Text("Лимиты") }
+        TextButton(onClick = { model.navigator.push(Route.Statistics) }) { Text("Статистика") }
+        TextButton(onClick = { model.navigator.push(Route.AutopilotSettings) }) { Text("Настройки автопилота") }
         state.profile?.let { profile -> TextButton(onClick = { removing = profile }) { Text("Remove local access", color = MaterialTheme.colorScheme.error) } }
         SettingsSection("Support")
         TextButton(onClick = { help = true }) { Text("Help & about") }
@@ -126,29 +132,4 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
         Text("This removes the saved credential and every local address for ${profile.name}'s gateway. You will need to pair again. It does not revoke the device on the gateway or stop Zed.")
     }, confirmButton = { TextButton(onClick = confirm) { Text("Remove", color = MaterialTheme.colorScheme.error) } },
         dismissButton = { TextButton(onClick = close) { Text("Cancel") } })
-}
-@Composable internal fun AgentSettingsDialog(state: AppState, model: ZedLinkViewModel, close: () -> Unit) {
-    SettingsDetailDialog("Agent settings", close) {
-        val settings = state.threadSettings
-        if (settings == null || settings.models.isEmpty()) Text("This agent does not advertise a remote model selector. Configure it in desktop Zed.")
-        settings?.let {
-            SettingsValue("Context", if (it.usedTokens != null && it.maxTokens != null) "${it.usedTokens} / ${it.maxTokens} tokens" else "Unavailable")
-            val editable = state.live && state.snapshot?.status == "Idle" && !state.updatingModel && "thread.settings.update" in state.capabilities
-            if (it.profiles.isNotEmpty()) {
-                SettingsValue("Agent profile", it.profiles.firstOrNull { profile -> profile.id == it.profileId }?.name ?: "Unavailable")
-                it.profiles.forEach { profile -> TextButton(onClick = { model.updateAgentSettings(profileId = profile.id) }, enabled = editable) { Text((if (profile.id == it.profileId) "✓ " else "") + profile.name) } }
-            }
-            if (it.thinkingSupported && it.thinkingEnabled != null) {
-                Row { Text("Model thinking", modifier = Modifier.weight(1f)); Switch(it.thinkingEnabled, { value -> model.updateAgentSettings(thinking = value) }, enabled = editable && it.thinkingCanDisable) }
-                if (!it.thinkingCanDisable) Text("This model requires thinking.", color = Muted, fontSize = 12.sp)
-            }
-            it.models.forEach { option ->
-                TextButton(onClick = { model.selectModel(option) }, enabled = state.live && state.snapshot?.status == "Idle" && !state.updatingModel && "thread.settings.update" in state.capabilities) {
-                    Text((if (option.modelId == it.modelId && option.providerId == it.providerId) "✓ " else "") + "${option.name} · ${option.providerId}")
-                }
-            }
-        }
-        if (state.updatingModel) Text("Applying in Zed…")
-        if (state.issue.isNotBlank()) Text(state.issue, color = MaterialTheme.colorScheme.error)
-    }
 }

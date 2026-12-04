@@ -35,6 +35,9 @@ object ConnectionLinks {
         }
         return uri
     }
+    /** Shared text that is a pairing link (not just any text shared into ZLink). */
+    fun looksLikePairing(value: String): Boolean = runCatching { parse(value) }.isSuccess
+
     fun parse(value: String): Pair<ConnectionProfile, String?> {
         require(value.length <= 4096) { "Pairing link is too long." }
         val uri = URI(value.trim())

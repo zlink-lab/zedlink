@@ -132,6 +132,9 @@ class ZedLinkViewModel(application: Application) : AndroidViewModel(application)
     var pairingImportPending by mutableStateOf(false)
     var pairingImportRevision by mutableStateOf(0)
         private set
+    /** Files or text shared into ZLink («Поделиться»), waiting for a thread to attach to. */
+    var sharedInbox by mutableStateOf<SharedInbox?>(null)
+
     fun importPairingLink(value: String) {
         runCatching { ConnectionLinks.parse(value) }.onSuccess { (profile, code) ->
             pairingScanIssue = ""
@@ -1130,6 +1133,7 @@ class ZedLinkViewModel(application: Application) : AndroidViewModel(application)
         lastChildSnapshot = System.currentTimeMillis()
         val shown = state.snapshot
         val profile = state.profile; val target = state.targetId
+        snapshotShown(old?.threadId != shown?.threadId || old?.lastSequence != shown?.lastSequence || old?.entries?.size != shown?.entries?.size)
         if (shown != null && profile != null && target != null && lastMarkedSequence != (shown.threadId to shown.lastSequence)) {
             lastMarkedSequence = shown.threadId to shown.lastSequence
             extras.markRead(profile, target, shown.threadId)
@@ -1137,7 +1141,12 @@ class ZedLinkViewModel(application: Application) : AndroidViewModel(application)
         approvalNotifications.update(state)
         approvalNotifications.notifyCompaction(state, id, state.snapshot?.currentTurnId,
             result.optJSONObject("activity")?.optString("phase").orEmpty())
-        loadAuxiliaryState(id)
+        // Approvals, queue and settings failing must not take the conversation down with them.
+        try {
+            loadAuxiliaryState(id)
+            if (state.selectedThreadId == id) talk.controlsIssue = ""
+        } catch (cancelled: kotlinx.coroutines.CancellationException) { throw cancelled }
+        catch (error: Exception) { if (state.selectedThreadId == id) talk.controlsIssue = failureText(error) }
     }
 
     private suspend fun loadAuxiliaryState(id: String) {

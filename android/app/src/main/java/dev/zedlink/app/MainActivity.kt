@@ -71,16 +71,19 @@ class MainActivity : ComponentActivity() {
             model.navigator.prepareForNotification()
             model.handleApprovalNotification(data, if (locked) "review" else action)
         }
+        val shared = SharedInbox.from(intent)
         val link = when (intent.action) {
             Intent.ACTION_VIEW -> intent.dataString
-            Intent.ACTION_SEND -> if (intent.type == "text/plain") intent.getStringExtra(Intent.EXTRA_TEXT) else null
+            Intent.ACTION_SEND -> shared?.text?.takeIf { shared.uris.isEmpty() && ConnectionLinks.looksLikePairing(it) }
             else -> null
         }
-        link?.let { model.importPairingLink(it) }
+        if (link != null) model.importPairingLink(link)
+        else if (shared != null) model.sharedInbox = shared
         // One-use draft imports and receipts must not replay when the activity is recreated.
         intent.data = null
         intent.clipData = null
         intent.removeExtra(Intent.EXTRA_TEXT)
+        intent.removeExtra(Intent.EXTRA_STREAM)
         intent.removeExtra("zedlink_notification_receipt")
     }
     override fun onNewIntent(intent: Intent) {

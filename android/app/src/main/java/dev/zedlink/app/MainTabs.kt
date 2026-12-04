@@ -160,6 +160,7 @@ class AppNavigator {
             }
         }
         ServerActivityBanner(Modifier.align(Alignment.TopCenter).statusBarsPadding())
+        if (top !is Route.Thread) Box(Modifier.align(Alignment.BottomCenter).navigationBarsPadding().padding(bottom = 80.dp)) { SharedInboxBar(model) }
     }
     ZedRestartDialog(model.zed, model.state.epoch)
 }
