@@ -121,6 +121,29 @@ class GatewayClient(val profile: ConnectionProfile, private val token: String?, 
         return result.getString("device_id") to nextToken
     }
 
+    /** Opens a one-time pairing window for another phone (gateway-v13+); returns id, 10-digit code, seconds. */
+    suspend fun invitePhone(): Triple<String, String, Int> {
+        val endpoint = verifyIdentity()
+        val result = try {
+            request(endpoint, "/v1/pair/invite", JSONObject(), authorized = true)
+        } catch (error: GatewayException) {
+            // Older gateways answer this path with an empty 404, which is not JSON.
+            if (error.message == "Gateway returned an invalid response.") throw GatewayException("Этот gateway не умеет приглашать телефоны. Обновите gateway до v13 или новее.")
+            throw error
+        }
+        val code = result.optString("code")
+        if (!code.matches(Regex("[0-9]{10}"))) throw GatewayException("Gateway returned an invalid invite.")
+        return Triple(result.getString("pairing_id"), code, result.optInt("expires_seconds", 300))
+    }
+
+    /** `waiting` (with seconds left), `paired` (with the new phone's name) or `closed`. */
+    suspend fun inviteStatus(pairingId: String): Triple<String, String?, Int?> {
+        val endpoint = verifyIdentity()
+        val result = request(endpoint, "/v1/pair/invite/status?pairing_id=${java.net.URLEncoder.encode(pairingId, "UTF-8")}", authorized = true)
+        return Triple(result.getString("status"), result.optString("device_name").takeIf { it.isNotBlank() },
+            if (result.has("expires_seconds")) result.optInt("expires_seconds") else null)
+    }
+
     suspend fun rpc(method: String, params: JSONObject = JSONObject(), requestId: String = UUID.randomUUID().toString()): JSONObject {
         // Recheck before every authenticated call. A changed endpoint never receives the token.
         // The request itself is never retried on the other address: delivery stays unknown.

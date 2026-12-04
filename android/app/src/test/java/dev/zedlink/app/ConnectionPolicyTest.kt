@@ -67,4 +67,23 @@ class ConnectionPolicyTest {
         assertFalse(submitted.contains("No pairing request was sent"))
     }
 
+    @Test fun phoneInviteCarriesNameAndMeshAndMatchesIosFormat() {
+        val source = ConnectionProfile("Ноутбук & дом=1", "https://192.168.1.5:8443", gateway, meshEndpoint = "https://[201:abcd::1]:8443")
+        val link = ConnectionLinks.invite(source, "9876543210")
+        assertTrue(link.startsWith("https://192.168.1.5:8443/#v=1&gateway=$gateway&pair=9876543210&name="))
+        val (profile, code) = ConnectionLinks.parse(link)
+        assertEquals("9876543210", code)
+        assertEquals("Ноутбук & дом=1", profile.name)
+        assertEquals("https://192.168.1.5:8443", profile.endpoint)
+        assertEquals("https://[201:abcd::1]:8443", profile.meshEndpoint)
+        assertEquals(gateway, profile.gatewayId)
+        // The iOS app's invite (same encoding) parses the same way.
+        val ios = "https://192.168.1.5:8443/#v=1&gateway=$gateway&pair=9876543210&name=%D0%9D%D0%BE%D1%83%D1%82%D0%B1%D1%83%D0%BA&mesh=https%3A%2F%2F%5B201%3Aabcd%3A%3A1%5D%3A8443"
+        assertEquals("Ноутбук", ConnectionLinks.parse(ios).first.name)
+    }
+    @Test fun phoneInviteRejectsInsecureMeshAndUnknownFields() {
+        rejects("https://desk:8443/#v=1&gateway=$gateway&pair=0123456789&mesh=http%3A%2F%2Fevil")
+        rejects("https://desk:8443/#v=1&gateway=$gateway&pair=0123456789&token=abc")
+        rejects("https://desk:8443/#gateway=$gateway&name=x")
+    }
 }

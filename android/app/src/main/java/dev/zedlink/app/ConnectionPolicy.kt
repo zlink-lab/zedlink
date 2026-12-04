@@ -53,13 +53,35 @@ object ConnectionLinks {
         val allFields = rows.toMap()
         val address = if (appLink) requireNotNull(allFields["endpoint"]) { "Pairing address is missing." } else value.trim().substringBefore('#')
         val fields = if (appLink) allFields - "endpoint" else allFields
-        require(fields.keys == setOf("gateway") || fields.keys == setOf("v", "gateway", "pair")) { "Use the workstation's ZedLink pairing link." }
+        val withCode = fields.keys.containsAll(setOf("v", "gateway", "pair")) && (fields.keys - setOf("v", "gateway", "pair", "name", "mesh")).isEmpty()
+        require(fields.keys == setOf("gateway") || withCode) { "Use the workstation's ZedLink pairing link." }
         val gateway = fields.getValue("gateway").lowercase()
         require(UUID.fromString(gateway).toString() == gateway) { "Pairing link has an invalid gateway identity." }
         val code = fields["pair"]
         require(code == null || fields["v"] == "1" && code.length == 10 && code.all { it in '0'..'9' }) { "Pairing link has an invalid code or version." }
         endpoint(address)
-        return ConnectionProfile("Desktop", address.trimEnd('/'), gateway) to code
+        val mesh = fields["mesh"]?.trim()?.takeIf { it.isNotEmpty() }
+        if (mesh != null) runCatching { endpoint(mesh) }.getOrElse { throw IllegalArgumentException("Pairing link has an invalid mesh address.") }
+        val name = fields["name"]?.trim()?.take(64)?.takeIf { it.isNotEmpty() } ?: "Desktop"
+        return ConnectionProfile(name, address.trimEnd('/'), gateway, meshEndpoint = mesh?.trimEnd('/')) to code
+    }
+
+    private fun encode(value: String): String = value.toByteArray(Charsets.UTF_8).joinToString("") { byte ->
+        val char = (byte.toInt() and 255).toChar()
+        if (char in 'A'..'Z' || char in 'a'..'z' || char in '0'..'9' || char in "-._~") char.toString() else "%%%02X".format(byte.toInt() and 255)
+    }
+
+    /**
+     * The link another phone scans to pair with a one-time code from this phone's invite:
+     * `https://<endpoint>/#v=1&gateway=<id>&pair=<code>&name=…&mesh=…` (same as the iOS app).
+     */
+    fun invite(profile: ConnectionProfile, code: String): String {
+        val address = endpoint(profile.endpoint).toString().trimEnd('/') + "/"
+        val fields = mutableListOf("v=1", "gateway=${encode(profile.gatewayId)}", "pair=${encode(code)}")
+        profile.name.trim().take(64).takeIf { it.isNotEmpty() }?.let { fields += "name=${encode(it)}" }
+        profile.meshEndpoint?.trim()?.takeIf { it.isNotEmpty() && it != profile.endpoint && runCatching { endpoint(it) }.isSuccess }
+            ?.let { fields += "mesh=${encode(it)}" }
+        return address + "#" + fields.joinToString("&")
     }
 }
 

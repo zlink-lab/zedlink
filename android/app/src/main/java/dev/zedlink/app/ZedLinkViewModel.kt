@@ -138,7 +138,7 @@ class ZedLinkViewModel(application: Application) : AndroidViewModel(application)
     fun importPairingLink(value: String) {
         runCatching { ConnectionLinks.parse(value) }.onSuccess { (profile, code) ->
             pairingScanIssue = ""
-            pairingDraft = ConnectionDraft(endpoint = profile.endpoint, gateway = profile.gatewayId, code = code.orEmpty())
+            pairingDraft = ConnectionDraft(name = profile.name, endpoint = profile.endpoint, gateway = profile.gatewayId, code = code.orEmpty(), mesh = profile.meshEndpoint.orEmpty())
             state = state.clearProjectAccess().copy(selectedThreadId = null)
             pairingImportPending = true
             pairingImportRevision++

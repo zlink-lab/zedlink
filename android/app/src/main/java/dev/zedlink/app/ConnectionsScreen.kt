@@ -109,11 +109,13 @@ data class ConnectionDraft(
     var editing by remember { mutableStateOf(false) }
     var draft by remember(profile.id) { mutableStateOf(ConnectionDraft.edit(profile)) }
     var removing by remember { mutableStateOf(false) }
+    var inviting by remember { mutableStateOf(false) }
     var identity by remember { mutableStateOf(false) }
     var checkingHTTPS by remember(profile.id) { mutableStateOf(false) }
     var httpsResult by remember(profile.id) { mutableStateOf("") }
     val checkScope = rememberCoroutineScope()
     if (editing) ConnectionEditor(state, model, draft, { draft = it }, { editing = false })
+    if (inviting) InvitePhonePage(profile) { inviting = false }
     if (removing) AlertDialog(onDismissRequest = { removing = false }, title = { Text("Remove saved connection?") }, text = {
         val linked = state.profiles.any { it.id != profile.id && it.gatewayId.equals(profile.gatewayId, true) }
         Text(if (linked) "Only this address is removed. Other addresses retain the shared gateway credential. Remote access is not revoked."
@@ -141,6 +143,7 @@ data class ConnectionDraft(
         }, enabled = !checkingHTTPS) { Text(if (checkingHTTPS) "Checking HTTPS…" else "Check HTTPS and identity") }
         if (httpsResult.isNotBlank()) Text(httpsResult, color = if (httpsResult.startsWith("HTTPS route")) Muted else MaterialTheme.colorScheme.error, fontSize = 12.sp)
         TextButton(onClick = { draft = ConnectionDraft.edit(profile); editing = true }, enabled = !state.connecting && !state.connectionBusy) { Text("Edit connection") }
+        TextButton(onClick = { inviting = true }, enabled = !state.connecting && !state.connectionBusy) { Text("Пригласить другой телефон") }
         TextButton(onClick = { identity = !identity }) { Text(if (identity) "Hide address & identity" else "Address & identity") }
         if (identity) {
             Text(profile.endpoint)
@@ -167,7 +170,9 @@ data class ConnectionDraft(
     fun applyLink(value: String) {
         runCatching { ConnectionLinks.parse(value) }.onSuccess { (profile, code) ->
             model.clearPairingScanIssue()
-            change(latest.copy(endpoint = profile.endpoint, gateway = profile.gatewayId, code = code.orEmpty()))
+            val name = if (latest.name.isBlank() || latest.name == ConnectionDraft().name) profile.name else latest.name
+            change(latest.copy(name = name, endpoint = profile.endpoint, gateway = profile.gatewayId, code = code.orEmpty(),
+                mesh = profile.meshEndpoint ?: latest.mesh))
             observed = ""; tested = null; issue = "Pairing link loaded. Test HTTPS before continuing."
         }.onFailure { issue = it.message ?: "Pairing link could not be read." }
     }
@@ -244,7 +249,7 @@ data class ConnectionDraft(
     Text(title.uppercase(), color = Muted, fontSize = 10.sp, fontFamily = androidx.compose.ui.text.font.FontFamily.Monospace,
         letterSpacing = 1.sp, modifier = Modifier.padding(top = 16.dp, bottom = 6.dp))
 }
-@Composable private fun ConnectionPage(title: String, close: () -> Unit, content: @Composable ColumnScope.() -> Unit) {
+@Composable internal fun ConnectionPage(title: String, close: () -> Unit, content: @Composable ColumnScope.() -> Unit) {
     Dialog(onDismissRequest = close, properties = DialogProperties(usePlatformDefaultWidth = false)) {
         Surface(Modifier.fillMaxSize().safeDrawingPadding()) {
             Column {
