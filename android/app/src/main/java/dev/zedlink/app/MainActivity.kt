@@ -102,6 +102,7 @@ class MainActivity : ComponentActivity() {
     override fun onStart() {
         super.onStart()
         model.startExtrasRefresh()
+        model.updates.onForeground(this)
     }
 
     override fun onStop() {

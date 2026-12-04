@@ -77,6 +77,7 @@ fun ZedLinkApp(model: ZedLinkViewModel) {
         Surface(modifier = Modifier.fillMaxSize(), color = Black) {
             // Tabs, their stacks and the list screens live in MainTabs.kt; the conversation stays here.
             MainTabsHost(model) { ConversationScreen(state, model) }
+            UpdateDialogs(model.updates)
         }
     }
 }
