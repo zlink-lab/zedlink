@@ -147,6 +147,23 @@ impl Gateway {
         }
     }
 
+    /// Read on the phone: Zed drops the thread's unread dot. Older bridges answer
+    /// `UNSUPPORTED_CAPABILITY`, which changes nothing.
+    fn clear_desktop_unread(&self, target_id: &str, thread_id: &str) {
+        let gateway = self.clone();
+        let target_id = target_id.to_owned();
+        let request = json!({
+            "version": 1,
+            "request_id": Uuid::new_v4().to_string(),
+            "method": "thread.mark_read",
+            "params": {"thread_id": thread_id},
+        });
+        tokio::spawn(async move {
+            // A closed Zed has no dot to clear; it starts without dots.
+            gateway.probe_native(Some(&target_id), &request).await.ok();
+        });
+    }
+
     /// `summary.unread` and `summary.mark_read`.
     pub(super) async fn summary_rpc(
         &self,
@@ -181,6 +198,7 @@ impl Gateway {
                         state.unread.total(device)
                     })
                     .await;
+                self.clear_desktop_unread(&target.id, thread_id);
                 (StatusCode::OK, Ok(json!({"total": total})))
             }
             _ => (

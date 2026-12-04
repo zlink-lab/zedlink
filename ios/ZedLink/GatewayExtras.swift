@@ -851,6 +851,15 @@ struct LimitSample: Identifiable, Equatable {
         }
     }
 
+    /// Reset of the running 5-hour window for a thread's agent, from a fresh `limits.list`
+    /// (the last known one if the gateway does not answer).
+    func fiveHourReset(profile: ConnectionProfile, agent: String?) async -> Date? {
+        if let client = try? await makeClient(profile) { await loadLimits(profile, client: client) }
+        let gateway: String = profile.gatewayID.lowercased()
+        let agents: [AgentLimits] = limits.first { $0.id == gateway }?.agents ?? []
+        return SchedulePreset.fiveHourReset(agents, agent: agent, now: Date())
+    }
+
     func refreshAutopilot(_ profile: ConnectionProfile) async {
         guard let client = try? await makeClient(profile) else { return }
         await loadAutopilot(profile, client: client)
