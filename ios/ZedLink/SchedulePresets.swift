@@ -1,11 +1,20 @@
 import SwiftUI
 
-/// Quick choices for a scheduled time: hours from now, or a later 5-hour limit cycle.
+/// Quick choices for a scheduled time: as soon as possible, hours from now, or a later 5-hour limit cycle.
 enum SchedulePreset {
     static let hours: [Int] = [1, 2, 3, 5]
     static let cycleLength: TimeInterval = 5 * 60 * 60
     /// Sent a little after the reset, so the message does not land in the old window.
     static let resetMargin: TimeInterval = 2 * 60
+    /// The shortest wait the time sheets accept.
+    static let minimumLead: TimeInterval = 60
+    /// "Soon": just over the minimum, so the picker does not move it at once.
+    static let soonLead: TimeInterval = 75
+
+    static func soon(now: Date) -> Date { now.addingTimeInterval(soonLead) }
+
+    /// A time that came too close while the sheet stayed open is moved just far enough to be accepted.
+    static func sendable(_ date: Date, now: Date) -> Date { max(date, now.addingTimeInterval(minimumLead + 5)) }
 
     static func after(hours: Int, now: Date) -> Date { now.addingTimeInterval(TimeInterval(hours) * 3600) }
 
@@ -41,12 +50,18 @@ struct SchedulePresetRows: View {
     @State private var loaded = false
 
     var body: some View {
-        HStack(spacing: 8) {
+        HStack(spacing: 6) {
+            Button {
+                date = SchedulePreset.soon(now: Date())
+            } label: {
+                Text("Soon").lineLimit(1).minimumScaleFactor(0.7).frame(maxWidth: .infinity)
+            }
+            .accessibilityIdentifier("schedule-preset-soon")
             ForEach(SchedulePreset.hours, id: \.self) { hours in
                 Button {
                     date = SchedulePreset.after(hours: hours, now: Date())
                 } label: {
-                    Text("+\(hours) ч").frame(maxWidth: .infinity)
+                    Text("+\(hours) ч").lineLimit(1).minimumScaleFactor(0.7).frame(maxWidth: .infinity)
                 }
                 .accessibilityIdentifier("schedule-preset-\(hours)h")
             }

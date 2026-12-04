@@ -150,12 +150,21 @@ data class GatewayLimits(val gatewayId: String, val connectionName: String, val 
     val id: String get() = gatewayId.lowercase()
 }
 
-/** Quick choices for a scheduled time: hours from now, or a later 5-hour limit cycle. */
+/** Quick choices for a scheduled time: as soon as possible, hours from now, or a later 5-hour limit cycle. */
 object SchedulePreset {
     val hours = listOf(1, 2, 3, 5)
     const val CYCLE_SECONDS = 5L * 60 * 60
     /** Sent a little after the reset, so the message does not land in the old window. */
     const val RESET_MARGIN_SECONDS = 2L * 60
+    /** The shortest wait the time sheets accept. */
+    const val MINIMUM_LEAD_SECONDS = 60L
+    /** "Soon": just over the minimum, so it is still accepted when confirmed at once. */
+    const val SOON_LEAD_SECONDS = 75L
+
+    fun soon(now: Instant): Instant = now.plusSeconds(SOON_LEAD_SECONDS)
+
+    /** A time that came too close while the sheet stayed open is moved just far enough to be accepted. */
+    fun sendable(date: Instant, now: Instant): Instant = maxOf(date, now.plusSeconds(MINIMUM_LEAD_SECONDS + 5))
 
     fun after(hours: Int, now: Instant): Instant = now.plusSeconds(hours * 3600L)
 

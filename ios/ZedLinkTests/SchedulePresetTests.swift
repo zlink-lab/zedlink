@@ -14,6 +14,14 @@ final class SchedulePresetTests: XCTestCase {
         XCTAssertEqual(SchedulePreset.after(hours: 3, now: now), now.addingTimeInterval(3 * 3600))
     }
 
+    func testSoonStaysSendable() {
+        let soon = SchedulePreset.soon(now: now)
+        XCTAssertEqual(soon, now.addingTimeInterval(75))
+        XCTAssertEqual(SchedulePreset.sendable(soon, now: now), soon)
+        let later = now.addingTimeInterval(600)
+        XCTAssertEqual(SchedulePreset.sendable(soon, now: later), later.addingTimeInterval(65))
+    }
+
     func testCyclesFollowTheReset() {
         let reset = now.addingTimeInterval(600)
         XCTAssertEqual(SchedulePreset.cycle(1, reset: reset, now: now), reset.addingTimeInterval(120))

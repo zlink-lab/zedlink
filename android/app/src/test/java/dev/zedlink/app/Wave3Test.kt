@@ -210,6 +210,14 @@ class SchedulePresetTest {
     private fun agent(id: String, resetsIn: Long) = AgentLimits.parse(JSONObject().put("agent", id)
         .put("windows", JSONArray().put(JSONObject().put("kind", "five_hour").put("used_percent", 50).put("resets_at", now.epochSecond + resetsIn))))!!
 
+    @Test fun soonStaysSendable() {
+        val soon = SchedulePreset.soon(now)
+        assertEquals(now.plusSeconds(75), soon)
+        assertEquals(soon, SchedulePreset.sendable(soon, now))
+        val later = now.plusSeconds(600)
+        assertEquals(later.plusSeconds(65), SchedulePreset.sendable(soon, later))
+    }
+
     @Test fun hoursCountFromNow() = assertEquals(now.plusSeconds(3 * 3600), SchedulePreset.after(3, now))
 
     @Test fun cyclesFollowTheReset() {

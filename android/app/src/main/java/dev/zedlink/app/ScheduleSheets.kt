@@ -136,10 +136,12 @@ internal fun DateTimeRow(label: String, date: Instant, onChange: (Instant) -> Un
     }
 }
 
-/** The preset buttons under a time picker: +1/2/3/5 ч, and the next 5-hour cycles when known. */
+/** The preset buttons under a time picker: Soon, +1/2/3/5 ч, and the next 5-hour cycles when known. */
 @Composable
 internal fun SchedulePresetRows(onPick: (Instant) -> Unit, fiveHourReset: (suspend () -> Instant?)?) {
-    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+        OutlinedButton(onClick = { onPick(SchedulePreset.soon(Instant.now())) }, modifier = Modifier.weight(1f).testTag("schedule-preset-soon"),
+            contentPadding = PaddingValues(horizontal = 4.dp)) { Text("Soon", maxLines = 1) }
         SchedulePreset.hours.forEach { hours ->
             OutlinedButton(onClick = { onPick(SchedulePreset.after(hours, Instant.now())) }, modifier = Modifier.weight(1f).testTag("schedule-preset-${hours}h"),
                 contentPadding = PaddingValues(horizontal = 4.dp)) { Text("+$hours ч") }
@@ -207,7 +209,7 @@ internal fun ContinueAtSheet(
     val seriesMessages = steps.map { it.text.trim() }.takeIf { it.isNotEmpty() && "" !in it }
     FormSheet(heading, "Запланировать", !(isSeries && seriesMessages == null), busy, dismiss, confirmTag = "autopilot-schedule", onConfirm = {
         busy = true; issue = ""
-        val chosen = date
+        val chosen = SchedulePreset.sendable(date, Instant.now())
         val trimmed = text.trim()
         val series = if (isSeries) seriesMessages?.let { AutopilotSequence(it, cycles, pauseMinutes) } else null
         jobs.launch {
@@ -268,7 +270,7 @@ internal fun SeriesEditSheet(threadTitle: String, date: Instant, sequence: Autop
     var issue by remember { mutableStateOf("") }
     FormSheet("Серия", "Сохранить", edit.isValid && (moved || edit.changed), busy, dismiss, confirmTag = "series-edit-save", onConfirm = {
         busy = true; issue = ""
-        val chosen = if (moved) next else null
+        val chosen = if (moved) SchedulePreset.sendable(next, Instant.now()) else null
         val changes = edit
         jobs.launch {
             val failure = save(chosen, changes)

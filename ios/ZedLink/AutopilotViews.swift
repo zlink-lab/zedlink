@@ -915,7 +915,7 @@ struct ContinueAtSheet: View {
     private func submit() {
         busy = true; issue = ""
         let trimmed: String = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        let chosen: Date = date
+        let chosen: Date = SchedulePreset.sendable(date, now: Date())
         let series: AutopilotSequence? = isSeries ? seriesMessages.map {
             AutopilotSequence(messages: $0, cycles: cycles, pauseMinutes: pauseMinutes)
         } : nil
@@ -1054,7 +1054,7 @@ struct SeriesEditSheet: View {
 
     private func submit() {
         busy = true; issue = ""
-        let chosen: Date? = moved ? date : nil
+        let chosen: Date? = moved ? SchedulePreset.sendable(date, now: Date()) : nil
         let changes: AutopilotSeriesEdit = edit
         Task {
             let failure: String? = await save(chosen, changes)
