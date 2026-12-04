@@ -63,7 +63,8 @@ jobs:
           apk="zlink-$VERSION.apk"
           cp android/app/build/outputs/apk/release/app-release.apk "$apk"
           "$tools/apksigner" verify --print-certs "$apk" | tee "$RUNNER_TEMP/certs.txt"
-          signer=$(sed -n 's/^Signer #1 certificate SHA-256 digest: //p' "$RUNNER_TEMP/certs.txt")
+          # The line prefix differs between build-tools ("Signer #1", "V2 Signer:"); all signers must agree.
+          signer=$(sed -n 's/^.*Signer.*certificate SHA-256 digest: //p' "$RUNNER_TEMP/certs.txt" | sort -u)
           expected=$(tr -d '[:space:]' < android/release-signer.sha256)
           test "$signer" = "$expected" || { echo "::error::APK signed by $signer, expected $expected"; exit 1; }
           "$tools/aapt2" dump badging "$apk" > "$RUNNER_TEMP/badging.txt"
