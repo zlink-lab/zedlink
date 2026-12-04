@@ -375,6 +375,7 @@ private struct ConnectionDetailView: View {
     @State private var draft = ConnectionDraft()
     @State private var removing = false
     @State private var connecting = false
+    @State private var inviting = false
     private var profile: ConnectionProfile? { profiles.profiles.first { $0.id == profileID } }
     var body: some View {
         List {
@@ -406,6 +407,8 @@ private struct ConnectionDetailView: View {
                     }.disabled(connecting)
                         .accessibilityIdentifier("connect-\(profile.id)")
                     Button("Edit connection") { draft = ConnectionDraft(profile); editing = true }.disabled(connecting)
+                    Button("Пригласить другой телефон") { inviting = true }.disabled(connecting)
+                        .accessibilityIdentifier("invite-phone-\(profile.id)")
                 }
                 Section {
                     DisclosureGroup("Identity & access") {
@@ -418,6 +421,7 @@ private struct ConnectionDetailView: View {
         }.listStyle(.plain).scrollContentBackground(.hidden).background(ZLTheme.background)
             .navigationTitle("Connection details").navigationBarTitleDisplayMode(.inline)
             .sheet(isPresented: $editing) { AddConnectionView(draft: $draft) }
+            .sheet(isPresented: $inviting) { if let profile { InvitePhoneView(profile: profile) } }
             .confirmationDialog("Remove this saved connection?", isPresented: $removing) {
                 Button("Remove connection", role: .destructive) {
                     guard let profile else { return }
@@ -641,27 +645,16 @@ struct AddConnectionView: View {
     }
 
     private func applyPairingLink(_ value: String) {
-        guard let components = URLComponents(string: value.trimmingCharacters(in: .whitespacesAndNewlines)),
-              components.scheme == "https", components.host != nil,
-              components.user == nil, components.password == nil, components.query == nil,
-              components.path.isEmpty || components.path == "/", let fragment = components.fragment,
-              let query = URLComponents(string: "?\(fragment)")?.queryItems,
-              Set(query.map(\.name)).count == query.count,
-              (Set(query.map(\.name)) == Set(["gateway"]) || Set(query.map(\.name)) == Set(["v", "gateway", "pair"])),
-              let gatewayID = query.first(where: { $0.name == "gateway" })?.value,
-              UUID(uuidString: gatewayID) != nil,
-              (query.count == 1 || (query.first(where: { $0.name == "v" })?.value == "1" &&
-                                    query.first(where: { $0.name == "pair" })?.value?.count == 10 &&
-                                    query.first(where: { $0.name == "pair" })?.value?.allSatisfy(\.isNumber) == true)) else {
-            issue = "Scan the ZedLink desktop QR, or paste its HTTPS pairing link."; return
+        guard let link = PairingLink.parse(value) else {
+            issue = "Scan the ZedLink desktop QR or a phone invite, or paste its HTTPS pairing link."; return
         }
-        var endpointParts = components
-        endpointParts.fragment = nil
-        guard let address = endpointParts.url?.absoluteString else { issue = "The pairing address is invalid."; return }
-        endpoint = address
-        if let detected = RouteKind.detect(endpoint: address) { route = detected }
-        expectedID = gatewayID
-        code = query.first(where: { $0.name == "pair" })?.value ?? ""
+        endpoint = link.endpoint
+        if let detected = RouteKind.detect(endpoint: link.endpoint) { route = detected }
+        expectedID = link.gatewayID
+        code = link.code
+        if !link.meshEndpoint.isEmpty { draft.meshEndpoint = link.meshEndpoint }
+        let defaultName: String = ConnectionDraft().name
+        if !link.name.isEmpty && [defaultName, ""].contains(name.trimmingCharacters(in: .whitespacesAndNewlines)) { name = link.name }
         observedID = ""
         issue = "Address and gateway identity loaded. Checking HTTPS before pairing."
         Task { await testEndpoint() }

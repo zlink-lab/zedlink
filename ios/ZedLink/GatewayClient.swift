@@ -24,6 +24,11 @@ enum GatewayFailure: LocalizedError {
     /// HTTPS identity (certificate) failure, as mapped in `GatewayClient.call`.
     static let tlsFailureMessage = "HTTPS identity could not be verified. Check the hostname and certificate."
 
+    static func isInvalidResponse(_ error: Error) -> Bool {
+        if case GatewayFailure.invalidResponse = error { return true }
+        return false
+    }
+
     /// The address could not be reached at all (connect, timeout, TLS, no route), as opposed to an
     /// answer from a gateway. Only these switch between a profile's two configured addresses.
     static func isTransport(_ error: Error) -> Bool {
@@ -281,6 +286,31 @@ struct GatewayClient {
             throw GatewayFailure.invalidResponse
         }
         return (deviceID, token)
+    }
+
+    /// Opens a one-time pairing window for another phone (gateway-v13+). The new phone pairs
+    /// with the returned 10-digit code and gets its own device credential.
+    func invitePhone() async throws -> (pairingID: String, code: String, expiresSeconds: Int) {
+        let endpoint: String = try await verifyIdentity()
+        let object: [String: Any]
+        do {
+            object = try await call("/v1/pair/invite", at: endpoint, payload: [:], authorized: true)
+        } catch let error where !(error is URLError) && (!(error is GatewayFailure) || GatewayFailure.isInvalidResponse(error)) {
+            // Older gateways answer this path with an empty 404, which is not JSON.
+            throw GatewayFailure.native("Этот gateway не умеет приглашать телефоны. Обновите gateway до v13 или новее.")
+        }
+        guard let id = object["pairing_id"] as? String, let code = object["code"] as? String,
+              code.count == 10, code.allSatisfy(\.isNumber) else { throw GatewayFailure.invalidResponse }
+        return (id, code, object["expires_seconds"] as? Int ?? 300)
+    }
+
+    /// `waiting` (with seconds left), `paired` (with the new phone's name) or `closed`.
+    func inviteStatus(_ pairingID: String) async throws -> (status: String, deviceName: String?, expiresSeconds: Int?) {
+        let endpoint: String = try await verifyIdentity()
+        let id: String = pairingID.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? pairingID
+        let object = try await call("/v1/pair/invite/status?pairing_id=\(id)", at: endpoint, authorized: true)
+        guard let status = object["status"] as? String else { throw GatewayFailure.invalidResponse }
+        return (status, object["device_name"] as? String, object["expires_seconds"] as? Int)
     }
 
     func rpc(_ method: String, params: [String: Any] = [:], requestID: String = UUID().uuidString) async throws -> [String: Any] {

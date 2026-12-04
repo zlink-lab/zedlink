@@ -23,7 +23,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{BTreeSet, HashMap, HashSet},
+    collections::{BTreeSet, HashMap, HashSet, VecDeque},
     fs::{self, DirBuilder, OpenOptions, Permissions},
     io::Write,
     net::{IpAddr, SocketAddr},
@@ -91,6 +91,8 @@ struct Inner {
     persisted: Mutex<Persisted>,
     pairing: Mutex<Option<Pairing>>,
     pairing_updates: broadcast::Sender<PairingUpdate>,
+    /// Recently completed pairings (id, device name), newest last; read by invite status.
+    paired_invites: std::sync::Mutex<VecDeque<(Uuid, String)>>,
     probe_limit: Arc<Semaphore>,
     websocket_limit: Arc<Semaphore>,
     shutdown: Arc<Notify>,
@@ -691,6 +693,8 @@ fn application(state: Gateway) -> Router {
         .route("/icons/icon-512.png", get(browser_icon_512))
         .route("/v1/gateway", get(info))
         .route("/v1/pair", post(pair))
+        .route("/v1/pair/invite", post(pair_invite))
+        .route("/v1/pair/invite/status", get(pair_invite_status))
         .route("/v1/pairing-events", get(pairing_events))
         .route("/v1/rpc", post(rpc))
         .route("/v1/events", get(events))
@@ -1314,6 +1318,7 @@ impl Gateway {
             persisted: Mutex::new(persisted),
             pairing: Mutex::new(None),
             pairing_updates,
+            paired_invites: std::sync::Mutex::new(VecDeque::new()),
             probe_limit: Arc::new(Semaphore::new(16)),
             websocket_limit: Arc::new(Semaphore::new(MAX_WEBSOCKETS)),
             shutdown: Arc::new(Notify::new()),
@@ -1349,6 +1354,23 @@ impl Gateway {
         result
     }
 
+    /// Opens a new pairing window, replacing any open one, and returns the one-time code. Used by
+    /// the workstation admin socket and by a paired phone inviting another phone.
+    async fn start_pairing(&self, kind: PairingKind) -> Value {
+        let (next, code, watch_token) = new_pairing(kind);
+        let id = next.id;
+        let mut pairing = self.0.pairing.lock().await;
+        if let Some(previous) = pairing.as_ref() {
+            drop(self.0.pairing_updates.send(PairingUpdate {
+                pairing_id: previous.id,
+                status: "replaced",
+                attempts_remaining: 0,
+            }));
+        }
+        *pairing = Some(next);
+        json!({"code":code,"pairing_id":id,
+            "watch_token":hex::encode(watch_token),"expires_seconds":PAIR_TTL.as_secs()})
+    }
     async fn authorize(&self, headers: &HeaderMap) -> Option<Uuid> {
         let token = headers
             .get("authorization")?
@@ -1524,52 +1546,8 @@ impl Gateway {
         let request: Value = serde_json::from_slice(&request)?;
         let shutdown = request["method"].as_str() == Some("shutdown");
         let response = match request["method"].as_str() {
-            Some("pair-code") => {
-                let code: [u8; 32] = rand::random();
-                let watch_token: [u8; 32] = rand::random();
-                let id = Uuid::new_v4();
-                let mut pairing = self.0.pairing.lock().await;
-                if let Some(previous) = pairing.as_ref() {
-                    drop(self.0.pairing_updates.send(PairingUpdate {
-                        pairing_id: previous.id,
-                        status: "replaced",
-                        attempts_remaining: 0,
-                    }));
-                }
-                *pairing = Some(Pairing {
-                    id,
-                    digest: digest(&code),
-                    watch_digest: digest(&watch_token),
-                    kind: PairingKind::Hex,
-                    expires: Instant::now() + PAIR_TTL,
-                    attempts: 0,
-                });
-                json!({"code":hex::encode(code),"pairing_id":id,
-                    "watch_token":hex::encode(watch_token),"expires_seconds":PAIR_TTL.as_secs()})
-            }
-            Some("pair-short-code") => {
-                let code = format!("{:010}", rand::random_range(0..10_000_000_000_u64));
-                let watch_token: [u8; 32] = rand::random();
-                let id = Uuid::new_v4();
-                let mut pairing = self.0.pairing.lock().await;
-                if let Some(previous) = pairing.as_ref() {
-                    drop(self.0.pairing_updates.send(PairingUpdate {
-                        pairing_id: previous.id,
-                        status: "replaced",
-                        attempts_remaining: 0,
-                    }));
-                }
-                *pairing = Some(Pairing {
-                    id,
-                    digest: digest(code.as_bytes()),
-                    watch_digest: digest(&watch_token),
-                    kind: PairingKind::Decimal,
-                    expires: Instant::now() + PAIR_TTL,
-                    attempts: 0,
-                });
-                json!({"code":code,"pairing_id":id,
-                    "watch_token":hex::encode(watch_token),"expires_seconds":PAIR_TTL.as_secs()})
-            }
+            Some("pair-code") => self.start_pairing(PairingKind::Hex).await,
+            Some("pair-short-code") => self.start_pairing(PairingKind::Decimal).await,
             Some("devices") => {
                 let persisted = self.0.persisted.lock().await;
                 json!({"gateway_id":persisted.gateway_id,
@@ -2237,6 +2215,98 @@ async fn info(State(state): State<Gateway>) -> Json<Value> {
         "route_origins": state.0.route_origins,
     }))
 }
+/// A fresh pairing window with its one-time code (hex or 10 digits) and watch token.
+fn new_pairing(kind: PairingKind) -> (Pairing, String, [u8; 32]) {
+    let code = match kind {
+        PairingKind::Hex => hex::encode(rand::random::<[u8; 32]>()),
+        PairingKind::Decimal => format!("{:010}", rand::random_range(0..10_000_000_000_u64)),
+    };
+    let code_digest = match kind {
+        PairingKind::Hex => digest(&hex::decode(&code).unwrap_or_default()),
+        PairingKind::Decimal => digest(code.as_bytes()),
+    };
+    let watch_token: [u8; 32] = rand::random();
+    let pairing = Pairing {
+        id: Uuid::new_v4(),
+        digest: code_digest,
+        watch_digest: digest(&watch_token),
+        kind,
+        expires: Instant::now() + PAIR_TTL,
+        attempts: 0,
+    };
+    (pairing, code, watch_token)
+}
+
+/// A paired phone invites another phone: a one-time 10-digit code that the new phone uses like a
+/// workstation code, so it gets its own device credential. Any open pairing window is replaced.
+async fn pair_invite(State(state): State<Gateway>, headers: HeaderMap) -> impl IntoResponse {
+    let Some(device_id) = state.authorize(&headers).await else {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({"error":"UNAUTHENTICATED"})),
+        );
+    };
+    if state.0.persisted.lock().await.devices.len() >= MAX_DEVICES {
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(json!({"error":"RATE_LIMITED"})),
+        );
+    }
+    let response = state.start_pairing(PairingKind::Decimal).await;
+    eprintln!("pairing invite opened by device {device_id}");
+    (StatusCode::OK, Json(response))
+}
+
+/// Status of an invite for the inviting phone: `waiting`, `paired` (with the new device name)
+/// or `closed` (expired, used up or replaced by another code).
+async fn pair_invite_status(
+    State(state): State<Gateway>,
+    headers: HeaderMap,
+    Query(query): Query<PairingEventQuery>,
+) -> impl IntoResponse {
+    if state.authorize(&headers).await.is_none() {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({"error":"UNAUTHENTICATED"})),
+        );
+    }
+    let Ok(pairing_id) = Uuid::parse_str(&query.pairing_id) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error":"INVALID_REQUEST"})),
+        );
+    };
+    if let Some(active) = state
+        .0
+        .pairing
+        .lock()
+        .await
+        .as_ref()
+        .filter(|active| active.id == pairing_id)
+    {
+        let now = Instant::now();
+        if now < active.expires && active.attempts < 5 {
+            return (
+                StatusCode::OK,
+                Json(json!({"status":"waiting",
+                    "expires_seconds":active.expires.duration_since(now).as_secs(),
+                    "attempts_remaining":5_u8.saturating_sub(active.attempts)})),
+            );
+        }
+    }
+    let paired = state.0.paired_invites.lock().ok().and_then(|recent| {
+        recent
+            .iter()
+            .find(|(id, _)| *id == pairing_id)
+            .map(|(_, name)| name.clone())
+    });
+    let body = match paired {
+        Some(name) => json!({"status":"paired","device_name":name}),
+        None => json!({"status":"closed"}),
+    };
+    (StatusCode::OK, Json(body))
+}
+
 async fn pair(State(state): State<Gateway>, Json(request): Json<PairRequest>) -> impl IntoResponse {
     if request.device_name.trim().is_empty() || request.device_name.len() > 64 {
         return (
@@ -2295,6 +2365,7 @@ async fn pair(State(state): State<Gateway>, Json(request): Json<PairRequest>) ->
     }
     let token: [u8; 32] = rand::random();
     let id = Uuid::new_v4();
+    let device_name = request.device_name.clone();
     let mut next = persisted.clone();
     next.devices.push(Device {
         id,
@@ -2309,6 +2380,12 @@ async fn pair(State(state): State<Gateway>, Json(request): Json<PairRequest>) ->
         );
     }
     *persisted = next;
+    if let Ok(mut recent) = state.0.paired_invites.lock() {
+        if recent.len() >= 8 {
+            recent.pop_front();
+        }
+        recent.push_back((active.id, device_name));
+    }
     drop(state.0.pairing_updates.send(PairingUpdate {
         pairing_id: active.id,
         status: "paired",
@@ -3493,6 +3570,21 @@ mod tests {
             "host.add",
             &json!({"command": "x".repeat(600)})
         ));
+    }
+
+    #[test]
+    fn pairing_codes_match_their_kind() {
+        let (pairing, code, _) = new_pairing(PairingKind::Decimal);
+        assert_eq!(code.len(), 10);
+        assert!(code.bytes().all(|byte| byte.is_ascii_digit()));
+        assert!(bool::from(pairing.digest.ct_eq(&digest(code.as_bytes()))));
+        let (pairing, code, watch) = new_pairing(PairingKind::Hex);
+        assert_eq!(code.len(), 64);
+        assert!(bool::from(
+            pairing.digest.ct_eq(&digest(&hex::decode(&code).unwrap()))
+        ));
+        assert!(bool::from(pairing.watch_digest.ct_eq(&digest(&watch))));
+        assert_eq!(pairing.attempts, 0);
     }
 
     #[test]
