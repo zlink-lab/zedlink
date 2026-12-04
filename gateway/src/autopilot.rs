@@ -19,6 +19,16 @@ const SCHEDULE_HORIZON: i64 = 7 * 86_400;
 const BRIDGE_WAIT: Duration = Duration::from_secs(90);
 const THREAD_OPEN_WAIT: Duration = Duration::from_secs(30);
 const NOT_READY_DEFER: i64 = 5 * 60;
+/// A job that keeps failing (Zed down, thread not loading, project offline) is retried this
+/// long after it first failed, then dropped.
+const RETRY_WINDOW: i64 = 6 * 3600;
+/// The wall clock ahead of the monotonic one by this much means the machine slept.
+const SLEEP_DETECT: i64 = 60;
+/// No sends this long after a wake-up: Zed notices dead SSH links within about four minutes.
+const AFTER_WAKE: i64 = 5 * 60;
+/// When a sent message is looked for in the thread, and how often.
+const CONFIRM_AFTER: Duration = Duration::from_secs(3 * 60);
+const CONFIRM_CHECKS: u32 = 3;
 const ZED_DEFER: i64 = 10 * 60;
 const AFTER_RESET: i64 = 2 * 60;
 const SOON: i64 = 30;
@@ -100,6 +110,9 @@ pub(super) struct Job {
     /// "Send now": the next run skips the waits and interrupts a running turn.
     #[serde(default)]
     pub(super) forced: bool,
+    /// When the job was due as it first failed; cleared by any other kind of wait.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) failing_since: Option<i64>,
 }
 
 /// Messages sent in turn, `cycles` times over, each one after the thread is Idle again.
@@ -160,6 +173,7 @@ impl Job {
         self.at = now;
         self.forced = true;
         self.attempts = 0;
+        self.failing_since = None;
         self.reason = "user".to_owned();
     }
 
@@ -182,6 +196,7 @@ impl Job {
         if let Some(at) = at {
             self.at = at;
             self.attempts = 0;
+            self.failing_since = None;
         }
         self.reason = "user".to_owned();
     }
@@ -218,6 +233,7 @@ impl Job {
         self.text = text.to_owned();
         self.at = now + (i64::from(sequence.pause_minutes) * 60).max(SEQUENCE_RECHECK);
         self.attempts = 0;
+        self.failing_since = None;
         self.forced = false;
         self.request_id = format!("autopilot:{}", Uuid::new_v4());
         true
@@ -277,6 +293,24 @@ pub(super) struct AutopilotState {
     pub(super) log: Vec<LogEntry>,
     /// Series whose last message went out and whose completion is not announced yet.
     pub(super) finished_series: Vec<FinishedSeries>,
+    /// Threads last seen Generating. Kept on disk so that a turn cut short by a Zed restart
+    /// is noticed even when the gateway restarted too.
+    pub(super) running: Vec<RunningTurn>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub(super) struct RunningTurn {
+    pub(super) target_id: String,
+    pub(super) thread_id: String,
+    /// The bridge epoch of the Zed run the turn belongs to.
+    pub(super) epoch: String,
+    pub(super) since: i64,
+    #[serde(default)]
+    pub(super) title: String,
+    #[serde(default)]
+    pub(super) host_label: String,
+    #[serde(default)]
+    pub(super) workspace_label: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -481,11 +515,65 @@ pub(super) fn new_job(
         request_id: format!("autopilot:{}", Uuid::new_v4()),
         sequence: None,
         forced: false,
+        failing_since: None,
     }
 }
 
 // ---------------------------------------------------------------------------------------------
 // Pure decisions (unit tested)
+
+/// The wall clock ran ahead of the monotonic one (which stops while the machine sleeps):
+/// SSH projects are dead until Zed notices, a few minutes later, and reconnects them.
+fn woke_up_quiet_until(before: (i64, Instant), after: (i64, Instant)) -> Option<i64> {
+    let monotonic = after.1.saturating_duration_since(before.1).as_secs() as i64;
+    (after.0 - before.0 - monotonic >= SLEEP_DETECT).then_some(after.0 + AFTER_WAKE)
+}
+
+/// `project @ host` for the service log; never the thread title or text.
+fn job_place(snapshot: &Value) -> String {
+    let project = nonempty(&snapshot["workspace_label"]).unwrap_or("?");
+    match nonempty(&snapshot["host_label"]) {
+        Some(host) => format!("{project} @ {host}"),
+        None => project.to_owned(),
+    }
+}
+
+/// Whether the tail of a snapshot holds a user message with this text.
+fn has_user_message(snapshot: &Value, text: &str) -> bool {
+    let text = text.trim();
+    snapshot["entries_markdown"]
+        .as_array()
+        .is_some_and(|entries| {
+            entries.iter().filter_map(Value::as_str).any(|entry| {
+                entry
+                    .strip_prefix("## User")
+                    .is_some_and(|body| body.contains(text))
+            })
+        })
+}
+
+#[derive(Debug, PartialEq)]
+struct RetryDecision {
+    exhausted: bool,
+    /// Whether this wait uses up an attempt.
+    counted: bool,
+    failing_since: Option<i64>,
+    first_failure: bool,
+}
+
+/// How a deferred job goes on. The user's own sends spend no attempts on failures: a night
+/// with Zed or the project offline must not use them up before `RETRY_WINDOW` does.
+fn retry_decision(job: &Job, counted: bool, failure: bool, now: i64) -> RetryDecision {
+    let counted = counted && !(failure && job.reason == "user");
+    let failing_since = failure.then(|| job.failing_since.unwrap_or(job.at));
+    let window_over = failing_since.is_some_and(|since| now - since >= RETRY_WINDOW);
+    RetryDecision {
+        exhausted: window_over || (counted && job.attempts + 1 >= MAX_DEFERS),
+        counted,
+        failing_since,
+        first_failure: failure && job.failing_since.is_none(),
+    }
+}
 
 /// Texts the bridge accepts as a plain message (not a slash command).
 pub(super) fn valid_job_text(text: &str) -> bool {
@@ -900,6 +988,9 @@ enum Outcome {
         action: &'static str,
         detail: String,
         counted: bool,
+        /// Zed, the thread or its project is not reachable (as opposed to a thread that is
+        /// busy, waiting for the user or for the budget): limited by `RETRY_WINDOW`.
+        failure: bool,
         reason: Option<&'static str>,
     },
     Drop {
@@ -915,6 +1006,20 @@ fn defer(seconds: i64, action: &'static str, detail: impl Into<String>) -> Outco
         action,
         detail: detail.into(),
         counted: true,
+        failure: true,
+        reason: None,
+    }
+}
+
+/// Zed is not running or not answering. Waiting for it uses up no attempts: the job runs as
+/// soon as a new Zed run is seen, within `RETRY_WINDOW`.
+fn defer_zed(action: &'static str, detail: impl Into<String>) -> Outcome {
+    Outcome::Defer {
+        at: now_seconds() + ZED_DEFER,
+        action,
+        detail: detail.into(),
+        counted: false,
+        failure: true,
         reason: None,
     }
 }
@@ -1245,6 +1350,147 @@ impl Gateway {
         .await;
     }
 
+    /// Monitor hook, after each thread observation: remembers which threads are Generating in
+    /// which Zed run.
+    pub(super) async fn autopilot_track_turn(
+        &self,
+        target_id: &str,
+        epoch: &str,
+        thread: &Value,
+        thread_id: &str,
+        generating: bool,
+    ) {
+        let matches =
+            |turn: &RunningTurn| turn.target_id == target_id && turn.thread_id == thread_id;
+        let marked = self
+            .0
+            .persisted
+            .lock()
+            .await
+            .autopilot
+            .running
+            .iter()
+            .any(|turn| matches(turn) && turn.epoch == epoch);
+        if marked == generating {
+            return;
+        }
+        let text = |field: &str| nonempty(&thread[field]).unwrap_or("").to_owned();
+        let turn = RunningTurn {
+            target_id: target_id.to_owned(),
+            thread_id: thread_id.to_owned(),
+            epoch: epoch.to_owned(),
+            since: now_seconds(),
+            title: text("title"),
+            host_label: text("host_label"),
+            workspace_label: nonempty(&thread["workspace_label"])
+                .or_else(|| nonempty(&thread["project"]))
+                .unwrap_or("")
+                .to_owned(),
+        };
+        self.mutate_persisted(|state| {
+            let running = &mut state.autopilot.running;
+            running.retain(|turn| !matches(turn));
+            if generating {
+                if running.len() >= MAX_THREADS {
+                    running.remove(0);
+                }
+                running.push(turn);
+            }
+        })
+        .await;
+    }
+
+    /// Monitor hook, on every pass over a Zed that answers, before its threads are observed.
+    /// Turns marked in an earlier Zed run were cut short by its restart: the autopilot
+    /// continues them at once, or the user is told. On a Zed run not seen before (`new_run`),
+    /// jobs that were waiting out a failure run right away instead of at their next retry.
+    /// A marked thread no longer listed in the same run was closed and is forgotten.
+    pub(super) async fn autopilot_zed_seen(
+        &self,
+        target_id: &str,
+        epoch: &str,
+        new_run: bool,
+        listed: &HashSet<&str>,
+    ) {
+        let now = now_seconds();
+        let retrying =
+            |job: &Job| job.target_id == target_id && job.failing_since.is_some() && job.at > now;
+        let is_cut_short = |turn: &RunningTurn| turn.target_id == target_id && turn.epoch != epoch;
+        let is_closed = |turn: &RunningTurn| {
+            turn.target_id == target_id
+                && turn.epoch == epoch
+                && !listed.contains(turn.thread_id.as_str())
+        };
+        {
+            let persisted = self.0.persisted.lock().await;
+            let autopilot = &persisted.autopilot;
+            let marks_changed = autopilot
+                .running
+                .iter()
+                .any(|turn| is_cut_short(turn) || is_closed(turn));
+            let jobs_pulled = new_run && autopilot.jobs.iter().any(retrying);
+            if !marks_changed && !jobs_pulled {
+                return;
+            }
+        }
+        let cut_short = self
+            .mutate_persisted(|state| {
+                let autopilot = &mut state.autopilot;
+                if new_run {
+                    for job in autopilot.jobs.iter_mut().filter(|job| retrying(job)) {
+                        job.at = now;
+                    }
+                    autopilot.jobs.sort_by_key(|job| job.at);
+                }
+                let (cut_short, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut autopilot.running)
+                    .into_iter()
+                    .partition(is_cut_short);
+                autopilot.running = kept;
+                autopilot.running.retain(|turn| !is_closed(turn));
+                cut_short
+            })
+            .await;
+        for turn in cut_short {
+            let heading = json!({"title": turn.title, "host_label": turn.host_label,
+                "workspace_label": turn.workspace_label});
+            if self.autopilot_active(target_id, &turn.thread_id).await.0 {
+                if self
+                    .schedule_auto_continue(target_id, &turn.thread_id, now, "zed_restarted")
+                    .await
+                {
+                    self.autopilot_log(log_entry(
+                        target_id,
+                        &turn.thread_id,
+                        "scheduled",
+                        "zed_restarted",
+                        "",
+                    ))
+                    .await;
+                }
+            } else {
+                self.autopilot_push(
+                    target_id,
+                    &turn.thread_id,
+                    &heading,
+                    format!(
+                        "Zed перезапустился, работа в «{}» прервана",
+                        short_title(&heading)
+                    ),
+                )
+                .await;
+            }
+        }
+        let wake = self
+            .0
+            .autopilot_runtime
+            .lock()
+            .ok()
+            .map(|runtime| runtime.wake.clone());
+        if let Some(wake) = wake {
+            wake.notify_one();
+        }
+    }
+
     /// Monitor hook: a Generating thread without new events for `stall_minutes`.
     pub(super) async fn autopilot_stalled(
         &self,
@@ -1441,12 +1687,25 @@ impl Gateway {
             .unwrap_or_default();
         let mut interval = tokio::time::interval(JOB_POLL);
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut clocks = (now_seconds(), Instant::now());
+        let mut quiet_until = 0;
         loop {
             tokio::select! {
                 _ = interval.tick() => {}
                 _ = wake.notified() => {}
             }
             let now = now_seconds();
+            if let Some(until) = woke_up_quiet_until(clocks, (now, Instant::now())) {
+                eprintln!(
+                    "autopilot: the machine slept; no sends until {}",
+                    local_clock(until)
+                );
+                quiet_until = until;
+            }
+            clocks = (now, Instant::now());
+            if now < quiet_until {
+                continue;
+            }
             let due = self
                 .0
                 .persisted
@@ -1488,6 +1747,19 @@ impl Gateway {
 
     async fn finish_job(&self, job: &Job, outcome: Outcome, snapshot: &Value) {
         let title = short_title(snapshot);
+        let outcome_label = match &outcome {
+            Outcome::Sent => "sent".to_owned(),
+            Outcome::Defer { action, detail, .. } | Outcome::Drop { action, detail, .. } => {
+                format!("{action} {detail}")
+            }
+        };
+        eprintln!(
+            "autopilot: {} {} thread {} in {}: {outcome_label}",
+            job.kind,
+            job.reason,
+            job.thread_id.get(..8).unwrap_or(&job.thread_id),
+            job_place(snapshot),
+        );
         let mut push = None;
         match outcome {
             Outcome::Sent => {
@@ -1513,9 +1785,12 @@ impl Gateway {
                 action,
                 detail,
                 counted,
+                failure,
                 reason,
             } => {
-                let exhausted = counted && job.attempts + 1 >= MAX_DEFERS;
+                let now = now_seconds();
+                let retry = retry_decision(job, counted, failure, now);
+                let exhausted = retry.exhausted;
                 self.mutate_persisted(|state| {
                     // Moved or rewritten while this attempt ran: the user's change stands.
                     if state.autopilot.jobs.iter().any(|item| {
@@ -1538,7 +1813,8 @@ impl Gateway {
                         .find(|item| item.job_id == job.job_id)
                     {
                         item.at = at;
-                        if counted {
+                        item.failing_since = retry.failing_since;
+                        if retry.counted {
                             item.attempts += 1;
                         }
                         if let Some(reason) = reason {
@@ -1551,9 +1827,19 @@ impl Gateway {
                 if exhausted {
                     self.job_log(job, "failed", &format!("gave up: {detail}"))
                         .await;
-                    push = Some(format!("Автопилот: не удалось продолжить «{title}»"));
+                    push = Some(if job.reason == "user" {
+                        format!("Автопилот: не удалось отправить в «{title}», задание снято")
+                    } else {
+                        format!("Автопилот: не удалось продолжить «{title}»")
+                    });
                 } else {
                     self.job_log(job, action, &detail).await;
+                    if retry.first_failure && job.reason == "user" {
+                        push = Some(format!(
+                            "Автопилот: пока не удалось отправить в «{title}», повторяю до {}",
+                            local_clock(retry.failing_since.unwrap_or(now) + RETRY_WINDOW)
+                        ));
+                    }
                 }
             }
         }
@@ -1636,6 +1922,41 @@ impl Gateway {
     }
 
     /// Step 1: the bridge must be up; start or restart Zed when the settings allow it.
+    /// A send the bridge accepted can still be lost: in the minutes before Zed notices a dead
+    /// SSH link, the message goes to a project that will reload without it. The message is
+    /// looked for in the thread a few times; if it is not there, the user is told. It is never
+    /// sent again on a guess.
+    async fn confirm_delivery(&self, job: Job, title: String) {
+        let params = json!({"thread_id": job.thread_id, "tail_entry_count": 64});
+        let mut last = Value::Null;
+        for _ in 0..CONFIRM_CHECKS {
+            tokio::time::sleep(CONFIRM_AFTER).await;
+            match self
+                .native_call(&job.target_id, "thread.snapshot", params.clone(), None)
+                .await
+            {
+                Ok(snapshot) if has_user_message(&snapshot, &job.text) => return,
+                Ok(snapshot) => last = snapshot,
+                // Not loaded or Zed busy: look again later.
+                Err(_) => {}
+            }
+        }
+        eprintln!(
+            "autopilot: message not seen in thread {} in {}",
+            job.thread_id.get(..8).unwrap_or(&job.thread_id),
+            job_place(&last),
+        );
+        self.job_log(&job, "unconfirmed", "message_not_in_thread")
+            .await;
+        self.autopilot_push(
+            &job.target_id,
+            &job.thread_id,
+            &last,
+            format!("Автопилот: сообщение в «{title}» не появилось в треде, проверьте"),
+        )
+        .await;
+    }
+
     async fn ensure_bridge(
         &self,
         job: &Job,
@@ -1647,20 +1968,20 @@ impl Gateway {
             zed_control::BridgeState::Up => return Ok(()),
             zed_control::BridgeState::Down => {
                 if !settings.allow_zed_start || target.zed_unit.is_none() {
-                    return Err(defer(ZED_DEFER, "skipped", "zed_down"));
+                    return Err(defer_zed("skipped", "zed_down"));
                 }
                 let (_, result) = self
                     .zed_rpc("zed.start", Some(&target.id), &json!({}))
                     .await;
                 if let Err(error) = result {
                     let code = error["code"].as_str().unwrap_or("START_FAILED").to_owned();
-                    return Err(defer(ZED_DEFER, "failed", code));
+                    return Err(defer_zed("failed", code));
                 }
                 self.job_log(job, "zed_started", "zed_down").await;
             }
             zed_control::BridgeState::Hung => {
                 if !settings.allow_zed_restart || target.zed_unit.is_none() {
-                    return Err(defer(ZED_DEFER, "skipped", "zed_hung"));
+                    return Err(defer_zed("skipped", "zed_hung"));
                 }
                 let (_, result) = self
                     .zed_rpc("zed.restart", Some(&target.id), &json!({"force": false}))
@@ -1670,7 +1991,7 @@ impl Gateway {
                         .as_str()
                         .unwrap_or("RESTART_FAILED")
                         .to_owned();
-                    return Err(defer(ZED_DEFER, "failed", code));
+                    return Err(defer_zed("failed", code));
                 }
                 self.job_log(job, "zed_restarted", "zed_hung").await;
             }
@@ -1682,7 +2003,7 @@ impl Gateway {
                 return Ok(());
             }
         }
-        Err(defer(ZED_DEFER, "failed", "bridge_timeout"))
+        Err(defer_zed("failed", "bridge_timeout"))
     }
 
     /// Step 2: the thread's snapshot, opening the thread when it is not loaded.
@@ -1804,6 +2125,7 @@ impl Gateway {
                 action: "deferred",
                 detail: "waiting_user".to_owned(),
                 counted: job.sequence.is_none(),
+                failure: false,
                 reason: None,
             };
         }
@@ -1821,10 +2143,18 @@ impl Gateway {
                     action: "deferred",
                     detail: "busy".to_owned(),
                     counted: false,
+                    failure: false,
                     reason: None,
                 };
             }
-            return defer(NOT_READY_DEFER, "deferred", "busy");
+            return Outcome::Defer {
+                at: now_seconds() + NOT_READY_DEFER,
+                action: "deferred",
+                detail: "busy".to_owned(),
+                counted: true,
+                failure: false,
+                reason: None,
+            };
         }
 
         // Step 4: budget hold.
@@ -1862,6 +2192,7 @@ impl Gateway {
                 action: "deferred",
                 detail: format!("until {}", local_clock(reset)),
                 counted: false,
+                failure: false,
                 // A series stays the user's job, so switching auto-continue off keeps it.
                 reason: (!in_series).then_some("budget_hold"),
             };
@@ -1904,9 +2235,12 @@ impl Gateway {
                 Some(&job.request_id),
             )
             .await;
+        // A message held in Zed's queue enters the thread later, when the turn ends.
+        let mut queued = false;
         let delivered = match sent {
             Ok(result) => {
-                if job.forced && result["outcome"] == "queued" {
+                queued = result["outcome"] == "queued";
+                if job.forced && queued {
                     let pushed = self
                         .native_call(
                             &target.id,
@@ -1983,6 +2317,12 @@ impl Gateway {
         })
         .await;
         self.job_log(job, action, "").await;
+        if job.kind == "continue" && !queued {
+            let gateway = self.clone();
+            let job = job.clone();
+            let title = title.clone();
+            tokio::spawn(async move { gateway.confirm_delivery(job, title).await });
+        }
         // A series is announced once, when all its cycles are done.
         if !in_series {
             self.autopilot_push(&job.target_id, &job.thread_id, &snapshot, body)
@@ -2663,6 +3003,89 @@ mod tests {
         assert!(job.advance(100) && !job.forced);
         assert!(job.advance(200));
         assert_eq!(job.text, "c");
+    }
+
+    #[test]
+    fn the_users_sends_retry_failures_for_a_window_not_a_count() {
+        let mut job = new_job("d", "t", "continue", 1_000, "a", "user", 0);
+        job.attempts = MAX_DEFERS;
+        let first = retry_decision(&job, true, true, 1_000);
+        assert_eq!(
+            first,
+            RetryDecision {
+                exhausted: false,
+                counted: false,
+                failing_since: Some(1_000),
+                first_failure: true,
+            }
+        );
+        job.failing_since = first.failing_since;
+        job.at = 5_000;
+        let later = retry_decision(&job, true, true, 1_000 + RETRY_WINDOW - 1);
+        assert!(!later.exhausted && !later.first_failure);
+        assert_eq!(later.failing_since, Some(1_000));
+        assert!(retry_decision(&job, true, true, 1_000 + RETRY_WINDOW).exhausted);
+        // Waiting for the user's answer still counts, and ends the failure streak.
+        let waiting = retry_decision(&job, true, false, 2_000);
+        assert!(waiting.counted && waiting.exhausted && waiting.failing_since.is_none());
+    }
+
+    #[test]
+    fn automatic_jobs_count_failures_but_not_waiting_for_zed() {
+        let mut job = new_job("d", "t", "continue", 1_000, "продолжай", "rate_limit", 0);
+        job.attempts = MAX_DEFERS - 1;
+        assert!(retry_decision(&job, true, true, 1_000).exhausted);
+        let zed_down = retry_decision(&job, false, true, 1_000);
+        assert!(!zed_down.exhausted && !zed_down.counted);
+        job.failing_since = Some(1_000);
+        assert!(retry_decision(&job, false, true, 1_000 + RETRY_WINDOW).exhausted);
+    }
+
+    #[test]
+    fn a_clock_jump_means_the_machine_slept() {
+        let start = Instant::now();
+        let later = start + Duration::from_secs(15);
+        assert_eq!(woke_up_quiet_until((1_000, start), (1_015, later)), None);
+        assert_eq!(
+            woke_up_quiet_until((1_000, start), (2_815, later)),
+            Some(2_815 + AFTER_WAKE)
+        );
+    }
+
+    #[test]
+    fn finds_the_sent_message_in_the_thread_tail() {
+        let snapshot = json!({"entries_markdown": [
+            "## User\n\nпродолжай\n\n", "## Assistant\n\nпродолжай работу\n\n"]});
+        assert!(has_user_message(&snapshot, " продолжай "));
+        assert!(!has_user_message(&snapshot, "работу"));
+        assert!(!has_user_message(&Value::Null, "продолжай"));
+        assert_eq!(
+            job_place(&json!({"workspace_label": "openpost", "host_label": "guibot2"})),
+            "openpost @ guibot2"
+        );
+    }
+
+    #[test]
+    fn rescheduling_forgets_earlier_failures() {
+        let mut job = new_job("d", "t", "continue", 1_000, "a", "user", 0);
+        job.failing_since = Some(1_000);
+        job.edit(None, Some(9_000));
+        assert_eq!(job.failing_since, None);
+        job.failing_since = Some(9_000);
+        job.send_now(9_500);
+        assert_eq!(job.failing_since, None);
+    }
+
+    #[test]
+    fn state_without_running_turns_still_loads() {
+        let state: AutopilotState =
+            serde_json::from_value(json!({"jobs": [{"job_id": Uuid::nil(), "target_id": "d",
+                "thread_id": "t", "kind": "continue", "at": 1, "text": "a", "reason": "user",
+                "created_at": 0, "attempts": 0}]}))
+            .unwrap_or_default();
+        assert_eq!(state.jobs.len(), 1);
+        assert_eq!(state.jobs[0].failing_since, None);
+        assert!(state.running.is_empty());
     }
 
     #[test]

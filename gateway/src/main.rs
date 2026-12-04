@@ -1791,6 +1791,8 @@ impl Gateway {
     /// counters, per-turn usage and the autopilot depend on it; only pushes need subscribers.
     async fn notification_monitor(&self) {
         let mut prior = HashMap::<String, ThreadObservation>::new();
+        // Target → the bridge epoch of the Zed run seen last.
+        let mut zed_runs = HashMap::<String, String>::new();
         // Targets whose bridge failed: polled again only after a growing pause, so a hung
         // Zed's socket backlog is not filled by this loop (the watchdog must still see it).
         let mut backoff = HashMap::<String, (Instant, Duration)>::new();
@@ -1833,6 +1835,16 @@ impl Gateway {
                     continue;
                 };
                 current.retain(|key, _| !key.starts_with(&format!("{}:", target.id)));
+                let new_run = zed_runs
+                    .insert(target.id.clone(), epoch.to_owned())
+                    .as_deref()
+                    != Some(epoch);
+                let listed = threads
+                    .iter()
+                    .filter_map(|thread| thread["thread_id"].as_str())
+                    .collect::<HashSet<_>>();
+                self.autopilot_zed_seen(&target.id, epoch, new_run, &listed)
+                    .await;
                 self.codex_status_seen(&target.id, threads).await;
                 for thread in threads {
                     let Some(thread_id) = thread["thread_id"].as_str() else {
@@ -2085,6 +2097,14 @@ impl Gateway {
                     .await;
             }
         }
+        self.autopilot_track_turn(
+            &target.id,
+            epoch,
+            thread,
+            thread_id,
+            observation.status == "Generating",
+        )
+        .await;
         Some(observation)
     }
 
