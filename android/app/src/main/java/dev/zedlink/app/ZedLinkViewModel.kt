@@ -213,12 +213,19 @@ class ZedLinkViewModel(application: Application) : AndroidViewModel(application)
         extrasJob = viewModelScope.launch {
             while (isActive) {
                 runCatching { extras.refresh(state.profiles, state.profile) }
+                runCatching { refreshSummary() }
                 delay(60_000)
             }
         }
     }
 
     fun stopExtrasRefresh() { extrasJob?.cancel(); extrasJob = null }
+
+    /** Сводка: the threads of every saved gateway and Zed target, not only the connected one. */
+    suspend fun refreshSummary() {
+        val profiles = GatewayExtrasStore.gateways(state.profiles, state.profile)
+        summary.refresh(profiles) { profile, target -> GatewayClient(profile, TokenVault.read(getApplication(), profile.gatewayId), target) }
+    }
 
     init {
         // Remember which of a profile's two addresses worked, so the next launch starts there.
