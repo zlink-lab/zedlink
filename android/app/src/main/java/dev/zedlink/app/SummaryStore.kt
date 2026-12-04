@@ -132,6 +132,32 @@ object SessionPins {
 }
 
 /** Threads across every saved connection, Zed target, host and workspace, newest first. */
+/** A remote project whose Zed window shows the Disconnected overlay. */
+data class DisconnectedProject(
+    val gatewayId: String,
+    val connectionName: String,
+    val targetId: String,
+    val hostId: String,
+    val hostLabel: String,
+    val projectName: String,
+    val paths: List<String>,
+    val reconnectAt: Instant?,
+    val reconnecting: Boolean,
+    val error: String?,
+) {
+    val id: String get() = listOf(gatewayId.lowercase(), targetId, hostId, paths.joinToString("\u0001")).joinToString("\n")
+
+    companion object {
+        fun of(gatewayId: String, connectionName: String, targetId: String, hosts: List<WorkspaceHost>) =
+            hosts.flatMap { host ->
+                host.projects.filter { it.disconnected }.map { project ->
+                    DisconnectedProject(gatewayId, connectionName, targetId, host.id, host.label, project.name, project.paths,
+                        project.reconnectAt, project.opening, project.error)
+                }
+            }
+    }
+}
+
 class SummaryStore(
     context: Context,
     private val scope: CoroutineScope,
@@ -143,6 +169,8 @@ class SummaryStore(
     /** Connection name → why it could not be refreshed (its rows stay as last known). */
     var issues by mutableStateOf<Map<String, String>>(emptyMap()); private set
     var lastRefresh by mutableStateOf<Instant?>(null); private set
+    /** Remote projects Zed lost the connection to, kept per gateway until its next refresh. */
+    var disconnected by mutableStateOf<List<DisconnectedProject>>(emptyList()); private set
 
     init {
         entries = runCatching {
@@ -188,6 +216,7 @@ class SummaryStore(
             }
             // Rows of removed connections disappear.
             entries = entries.filter { entry -> profiles.any { it.gatewayId.equals(entry.gatewayId, true) } }
+            disconnected = disconnected.filter { item -> profiles.any { it.gatewayId.equals(item.gatewayId, true) } }
             issues = nextIssues
             save()
         } finally {
@@ -213,6 +242,28 @@ class SummaryStore(
                 WorkspaceHost.list(target.rpc("workspace.list", jsonParams("instance_id" to instance, "epoch" to epoch)))
             }.getOrDefault(emptyList()) else emptyList()
             entries = replace(entries, profile.gatewayId, profile.name, targetId, threadRows, hosts, Instant.now()) { isPinned(it) }
+            disconnected = disconnected.filterNot { it.gatewayId.equals(profile.gatewayId, true) && it.targetId == targetId } +
+                DisconnectedProject.of(profile.gatewayId, profile.name, targetId, hosts)
+        }
+    }
+
+    /** Asks Zed to reconnect now (`workspace.open` of a dead project), then reads the outcome. */
+    suspend fun reconnect(project: DisconnectedProject, profiles: List<ConnectionProfile>,
+                          client: (ConnectionProfile, String?) -> GatewayClient) {
+        val profile = profiles.firstOrNull { it.gatewayId.equals(project.gatewayId, true) }
+            ?: throw GatewayException("Подключение удалено.")
+        val target = client(profile, project.targetId)
+        val info = target.rpc("instance.info")
+        val instance = info.opt("instance_id") as? String ?: throw GatewayException("Gateway response was incomplete.")
+        val epoch = info.opt("epoch") as? String ?: throw GatewayException("Gateway response was incomplete.")
+        target.rpc("workspace.open", JSONObject().put("instance_id", instance).put("epoch", epoch)
+            .put("host_id", project.hostId).put("paths", JSONArray(project.paths)))
+        disconnected = disconnected.map { if (it.id == project.id) it.copy(reconnecting = true, error = null) else it }
+        // The SSH handshake and project load take a few seconds.
+        repeat(6) {
+            kotlinx.coroutines.delay(5_000)
+            refresh(profiles, client)
+            if (disconnected.none { it.id == project.id && it.reconnecting }) return
         }
     }
 

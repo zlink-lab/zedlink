@@ -242,6 +242,12 @@ class ZedLinkViewModel(application: Application) : AndroidViewModel(application)
         summary.refresh(profiles) { profile, target -> GatewayClient(profile, TokenVault.read(getApplication(), profile.gatewayId), target) }
     }
 
+    /** Сводка: asks Zed to reconnect a remote project its window shows as disconnected. */
+    suspend fun reconnectProject(project: DisconnectedProject) {
+        val profiles = GatewayExtrasStore.gateways(state.profiles, state.profile)
+        summary.reconnect(project, profiles) { profile, target -> GatewayClient(profile, TokenVault.read(getApplication(), profile.gatewayId), target) }
+    }
+
     init {
         // Remember which of a profile's two addresses worked, so the next launch starts there.
         EndpointSelection.onChange = { profileId, endpoint ->

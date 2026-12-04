@@ -63,6 +63,7 @@ import kotlinx.coroutines.launch
             SummaryScope.UNREAD to (if (unreadThreads > 0) "Непрочитанные · $unreadThreads" else "Непрочитанные"),
             SummaryScope.NOTIFICATIONS to (if (extras.unreadFeedCount > 0) "Уведомления · ${extras.unreadFeedCount}" else "Уведомления")),
             nav.summaryScope) { nav.summaryScope = it }
+        summary.disconnected.forEach { project -> key(project.id) { DisconnectedProjectRow(model, project) } }
         Refreshable({
             model.refreshSummary()
             extras.refresh(state.profiles, state.profile)
@@ -165,5 +166,46 @@ private fun androidx.compose.foundation.lazy.LazyListScope.notificationItems(mod
             Text(ExtrasFormat.ago(item.at), color = Muted, fontSize = 11.sp)
         }
         HorizontalDivider(color = Line, modifier = Modifier.padding(start = 44.dp))
+    }
+}
+
+/** A remote project whose Zed window shows "Disconnected"; Zed retries on its own, the button asks it to try now. */
+@Composable private fun DisconnectedProjectRow(model: ZedLinkViewModel, project: DisconnectedProject) {
+    val scope = rememberCoroutineScope()
+    var requesting by remember { mutableStateOf(false) }
+    var failure by remember { mutableStateOf<String?>(null) }
+    var now by remember { mutableStateOf(java.time.Instant.now()) }
+    LaunchedEffect(project.reconnectAt) {
+        while (true) { now = java.time.Instant.now(); kotlinx.coroutines.delay(1_000) }
+    }
+    val busy = requesting || project.reconnecting
+    val seconds = project.reconnectAt?.let { java.time.Duration.between(now, it).seconds }
+    val status = when {
+        busy -> "Zed переподключается…"
+        seconds == null -> "Zed больше не пробует сам."
+        seconds > 0 -> "Zed попробует сам через $seconds с."
+        else -> "Zed переподключается…"
+    }
+    Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp),
+        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Text("${project.hostLabel} › ${project.projectName}: нет связи", color = Warning, fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
+            Text(status, color = Muted, fontSize = 12.sp)
+            (failure ?: project.error)?.let { Text(it, color = Muted, fontSize = 11.sp, maxLines = 2, overflow = TextOverflow.Ellipsis) }
+        }
+        if (busy) {
+            CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
+        } else {
+            OutlinedButton(onClick = {
+                requesting = true
+                failure = null
+                scope.launch {
+                    try { model.reconnectProject(project) } catch (error: Exception) {
+                        if (error is kotlinx.coroutines.CancellationException) throw error
+                        failure = error.message ?: error.javaClass.simpleName
+                    } finally { requesting = false }
+                }
+            }) { Text("Переподключить") }
+        }
     }
 }

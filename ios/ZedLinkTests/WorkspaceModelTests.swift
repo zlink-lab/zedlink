@@ -26,6 +26,24 @@ final class WorkspaceModelTests: XCTestCase {
         XCTAssertNil(WorkspaceHost(row: ["kind": "local"]))
     }
 
+    func testDecodesDisconnectedProjects() throws {
+        let host = try XCTUnwrap(WorkspaceHost(row: [
+            "host_id": "ssh-2", "kind": "ssh", "label": "win10",
+            "projects": [
+                ["project_id": "dead", "paths": ["/c/prj"], "name": "prj", "open": false, "disconnected": true,
+                 "reconnect_at": 1_796_000_000, "opening": false, "error": "ssh: timeout"] as [String: Any],
+                ["project_id": "live", "paths": ["/c/other"], "name": "other", "open": true] as [String: Any],
+            ] as [[String: Any]],
+        ]))
+        let dead = try XCTUnwrap(host.projects.first { $0.id == "dead" })
+        XCTAssertTrue(dead.disconnected)
+        XCTAssertEqual(dead.reconnectAt, Date(timeIntervalSince1970: 1_796_000_000))
+        XCTAssertEqual(dead.error, "ssh: timeout")
+        let live = try XCTUnwrap(host.projects.first { $0.id == "live" })
+        XCTAssertFalse(live.disconnected)
+        XCTAssertNil(live.reconnectAt)
+    }
+
     func testRecentHistoryIsNewestFirstAcrossProjects() throws {
         func project(_ id: String, _ thread: String, _ date: String) -> [String: Any] {
             ["project_id": id, "paths": ["/p/" + id], "name": id,

@@ -590,6 +590,13 @@ struct WorkspaceProject: Identifiable, Equatable {
     let name: String
     let open: Bool
     let threads: [WorkspaceHistoryThread]
+    /// A Zed window still holds the project with its remote server lost (Disconnected overlay).
+    var disconnected: Bool = false
+    /// When Zed tries again on its own; nil once the automatic attempts stopped.
+    var reconnectAt: Date? = nil
+    /// A reconnect or open is in progress.
+    var opening: Bool = false
+    var error: String? = nil
 }
 
 struct WorkspaceHost: Identifiable, Equatable {
@@ -735,7 +742,11 @@ extension WorkspaceProject {
         let name: String = rawName.isEmpty ? (paths.first ?? "Untitled project") : rawName
         let rows: [[String: Any]] = row["threads"] as? [[String: Any]] ?? []
         let threads: [WorkspaceHistoryThread] = rows.compactMap { WorkspaceHistoryThread(row: $0) }
-        self.init(id: id, hostID: hostID, paths: paths, name: name, open: row["open"] as? Bool ?? false, threads: threads)
+        let error: String? = (row["error"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+        self.init(id: id, hostID: hostID, paths: paths, name: name, open: row["open"] as? Bool ?? false, threads: threads,
+                  disconnected: row["disconnected"] as? Bool ?? false,
+                  reconnectAt: (row["reconnect_at"] as? Double).map { Date(timeIntervalSince1970: $0) },
+                  opening: row["opening"] as? Bool ?? false, error: error)
     }
 }
 

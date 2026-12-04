@@ -101,6 +101,13 @@ data class WorkspaceProject(
     val name: String,
     val open: Boolean,
     val threads: List<WorkspaceHistoryThread>,
+    /** A Zed window still holds the project with its remote server lost (Disconnected overlay). */
+    val disconnected: Boolean = false,
+    /** When Zed tries again on its own; null once the automatic attempts stopped. */
+    val reconnectAt: Instant? = null,
+    /** A reconnect or open is in progress. */
+    val opening: Boolean = false,
+    val error: String? = null,
 ) {
     companion object {
         fun decode(row: JSONObject, hostId: String): WorkspaceProject? {
@@ -110,7 +117,11 @@ data class WorkspaceProject(
             val rawName = row.opt("name") as? String ?: ""
             val threads = row.optJSONArray("threads").objectList().mapNotNull(WorkspaceHistoryThread::decode)
             return WorkspaceProject(id, hostId, paths, rawName.ifEmpty { paths.firstOrNull() ?: "Untitled project" },
-                row.opt("open") as? Boolean ?: false, threads)
+                row.opt("open") as? Boolean ?: false, threads,
+                disconnected = row.opt("disconnected") as? Boolean ?: false,
+                reconnectAt = (row.opt("reconnect_at") as? Number)?.let { Instant.ofEpochSecond(it.toLong()) },
+                opening = row.opt("opening") as? Boolean ?: false,
+                error = (row.opt("error") as? String)?.takeIf(String::isNotEmpty))
         }
     }
 }

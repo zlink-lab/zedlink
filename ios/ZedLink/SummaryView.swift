@@ -43,13 +43,16 @@ struct SummaryView: View {
                 List {
                     switch scope {
                     case .all:
+                        disconnectedSection
                         statusSection
                         statisticsSpoiler
                         threadsSection
                     case .unread:
+                        disconnectedSection
                         openIssueRow
                         unreadSection
                     case .notifications:
+                        disconnectedSection
                         openIssueRow
                         NotificationInbox(filter: $feedFilter, search: search)
                     }
@@ -170,6 +173,15 @@ struct SummaryView: View {
         if summary.entries.isEmpty && !profiles.profiles.isEmpty {
             Text(summary.refreshing ? "Loading threads from your connections…" : "No threads yet.")
                 .font(.subheadline).foregroundStyle(ZLTheme.muted)
+        }
+    }
+
+    /// Remote projects whose Zed window shows "Disconnected"; Zed retries on its own, the
+    /// button asks it to try now.
+    @ViewBuilder private var disconnectedSection: some View {
+        ForEach(summary.disconnected) { project in
+            DisconnectedProjectRow(project: project, profiles: profiles.profiles)
+                .listRowBackground(ZLTheme.background)
         }
     }
 
@@ -350,5 +362,55 @@ private struct SummaryRow: View {
         if let agent = entry.agent, !agent.isEmpty { parts.append(agent) }
         parts.append(ExtrasFormat.ago(entry.activityAt))
         return parts.joined(separator: " · ")
+    }
+}
+
+private struct DisconnectedProjectRow: View {
+    @EnvironmentObject private var summary: SummaryStore
+    let project: DisconnectedProject
+    let profiles: [ConnectionProfile]
+    @State private var requesting = false
+    @State private var failure: String?
+
+    var body: some View {
+        HStack(alignment: .center, spacing: 10) {
+            VStack(alignment: .leading, spacing: 2) {
+                Label("\(project.hostLabel) › \(project.projectName): нет связи", systemImage: "bolt.horizontal.circle")
+                    .font(.subheadline.weight(.semibold)).foregroundStyle(ZLTheme.warning)
+                TimelineView(.periodic(from: .now, by: 1)) { context in
+                    Text(status(now: context.date)).font(.caption).foregroundStyle(ZLTheme.muted)
+                }
+                if let error = failure ?? project.error {
+                    Text(error).font(.caption2).foregroundStyle(ZLTheme.muted).lineLimit(2)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            if busy {
+                ProgressView().controlSize(.small)
+            } else {
+                Button("Переподключить") { reconnect() }
+                    .buttonStyle(.bordered).controlSize(.small)
+                    .accessibilityIdentifier("summary-reconnect")
+            }
+        }
+        .accessibilityIdentifier("summary-disconnected")
+    }
+
+    private var busy: Bool { requesting || project.reconnecting }
+
+    private func status(now: Date) -> String {
+        if busy { return "Zed переподключается…" }
+        guard let reconnectAt = project.reconnectAt else { return "Zed больше не пробует сам." }
+        let seconds = Int(reconnectAt.timeIntervalSince(now).rounded(.up))
+        return seconds > 0 ? "Zed попробует сам через \(seconds) с." : "Zed переподключается…"
+    }
+
+    private func reconnect() {
+        requesting = true
+        failure = nil
+        Task {
+            do { try await summary.reconnect(project, profiles: profiles) } catch { failure = error.localizedDescription }
+            requesting = false
+        }
     }
 }

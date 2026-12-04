@@ -76,8 +76,26 @@ struct SummaryEntry: Codable, Identifiable, Equatable {
 }
 
 /// Threads across every saved connection, Zed target, host and workspace, newest first.
+/// A remote project whose Zed window shows the Disconnected overlay.
+struct DisconnectedProject: Identifiable, Equatable {
+    let gatewayID: String
+    let connectionName: String
+    let targetID: String
+    let hostID: String
+    let hostLabel: String
+    let projectName: String
+    let paths: [String]
+    var reconnectAt: Date?
+    var reconnecting: Bool
+    var error: String?
+
+    var id: String { [gatewayID.lowercased(), targetID, hostID, paths.joined(separator: "\u{1}")].joined(separator: "\n") }
+}
+
 @MainActor final class SummaryStore: ObservableObject {
     @Published private(set) var entries: [SummaryEntry] = []
+    /// Remote projects Zed lost the connection to, kept per gateway until its next refresh.
+    @Published private(set) var disconnected: [DisconnectedProject] = []
     @Published private(set) var refreshing = false
     /// Connection name → why it could not be refreshed (its rows stay as last known).
     @Published private(set) var issues: [String: String] = [:]
@@ -124,6 +142,7 @@ struct SummaryEntry: Codable, Identifiable, Equatable {
         }
         // Rows of removed connections disappear.
         entries.removeAll { entry in !profiles.contains(where: { $0.gatewayID.lowercased() == entry.gatewayID.lowercased() }) }
+        disconnected.removeAll { item in !profiles.contains(where: { $0.gatewayID.lowercased() == item.gatewayID.lowercased() }) }
         issues = nextIssues
         save()
     }
@@ -147,6 +166,40 @@ struct SummaryEntry: Codable, Identifiable, Equatable {
             }
             replace(gatewayID: profile.gatewayID, connectionName: profile.name, targetID: targetID,
                     rows: threadRows, hosts: hosts)
+            replaceDisconnected(gatewayID: profile.gatewayID, connectionName: profile.name, targetID: targetID, hosts: hosts)
+        }
+    }
+
+    private func replaceDisconnected(gatewayID: String, connectionName: String, targetID: String, hosts: [WorkspaceHost]) {
+        disconnected.removeAll { $0.gatewayID.lowercased() == gatewayID.lowercased() && $0.targetID == targetID }
+        for host in hosts {
+            for project in host.projects where project.disconnected {
+                disconnected.append(DisconnectedProject(gatewayID: gatewayID, connectionName: connectionName, targetID: targetID,
+                                                        hostID: host.id, hostLabel: host.label, projectName: project.name,
+                                                        paths: project.paths, reconnectAt: project.reconnectAt,
+                                                        reconnecting: project.opening, error: project.error))
+            }
+        }
+    }
+
+    /// Asks Zed to reconnect now (`workspace.open` of a dead project), then reads the outcome.
+    func reconnect(_ project: DisconnectedProject, profiles: [ConnectionProfile]) async throws {
+        guard let profile = profiles.first(where: { $0.gatewayID.lowercased() == project.gatewayID.lowercased() }),
+              let token = await CredentialVault.shared.read(profile) else { throw GatewayFailure.native("Pair this device first.") }
+        let client = GatewayClient(profile: profile, token: token, targetID: project.targetID)
+        let info = try await client.rpc("instance.info")
+        guard let instance = info["instance_id"] as? String, let epoch = info["epoch"] as? String else { throw GatewayFailure.invalidResponse }
+        _ = try await client.rpc("workspace.open", params: ["instance_id": instance, "epoch": epoch,
+                                                            "host_id": project.hostID, "paths": project.paths])
+        if let index = disconnected.firstIndex(where: { $0.id == project.id }) {
+            disconnected[index].reconnecting = true
+            disconnected[index].error = nil
+        }
+        // The SSH handshake and project load take a few seconds.
+        for _ in 0..<6 {
+            try? await Task.sleep(for: .seconds(5))
+            await refresh(profiles: profiles)
+            if !disconnected.contains(where: { $0.id == project.id && $0.reconnecting }) { break }
         }
     }
 
