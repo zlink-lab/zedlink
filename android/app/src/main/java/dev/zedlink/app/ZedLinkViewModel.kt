@@ -88,6 +88,8 @@ data class AppState(
     val contextScope: List<String?> = emptyList(),
     val attachments: List<PromptImageAttachment> = emptyList(),
     val supportsImages: Boolean? = null,
+    /** Files uploaded into the project for the next message (`project.upload.*`, ProjectUploader.kt). */
+    val uploads: List<ComposerUpload> = emptyList(),
 )
 
 internal fun AppState.clearProjectAccess() = copy(
@@ -96,7 +98,7 @@ internal fun AppState.clearProjectAccess() = copy(
     projectFolderEntries = null, projectFolderPath = "", projectFolderLoading = false, projectFolderError = "", projectFolderTruncated = false,
     previewTitle = "", previewContent = "", previewLoading = false, previewReadable = false, previewError = "", previewTruncated = false,
     terminalSnapshot = null, terminals = emptyList(), terminalInputPending = false, terminalInputUncertain = false,
-    terminalDelivery = "", terminalAcceptedDraft = null,
+    terminalDelivery = "", terminalAcceptedDraft = null, uploads = emptyList(),
 )
 
 internal fun projectAccessScope(state: AppState) = listOf(state.profile?.gatewayId, state.targetId, state.instanceId, state.epoch, state.selectedThreadId)
@@ -152,8 +154,10 @@ class ZedLinkViewModel(application: Application) : AndroidViewModel(application)
     private var eventSocket: WebSocket? = null
     private var eventStreamLive = false
     private var eventStreamGeneration = 0L
-    private var pendingId: String? = null
-    private var pendingText: String? = null
+    private var pendingId by mutableStateOf<String?>(null)
+    private var pendingText by mutableStateOf<String?>(null)
+    private var pendingUploadRefs: List<String> = emptyList()
+    private var lastReconcile = 0L
     private var pendingScope: List<String?>? = null
     private var pendingContextPaths: Set<String> = emptySet()
     private var pendingAttachments: List<PromptImageAttachment> = emptyList()
@@ -328,6 +332,12 @@ class ZedLinkViewModel(application: Application) : AndroidViewModel(application)
                     instanceId = info.getString("instance_id"), epoch = info.getString("epoch"),
                     capabilities = info.optJSONArray("capabilities").strings().toSet(), issue = "",
                 )
+                if (pendingId == null) PendingDelivery.load(preferences, profile.gatewayId, selectedTarget.id)?.let { saved ->
+                    // A send from before a relaunch: reconcile by id, never resend.
+                    pendingId = saved.id; pendingText = null
+                    pendingScope = listOf(saved.gatewayId, saved.targetId, saved.instanceId, saved.epoch, saved.threadId)
+                    state = state.copy(delivery = "Previous send has uncertain delivery. Check its status before another send.")
+                }
                 loadThreads()
                 if (generation != connectionGeneration) return@launch
                 if (state.selectedThreadId != null) loadSnapshot(state.selectedThreadId!!)
@@ -528,6 +538,11 @@ class ZedLinkViewModel(application: Application) : AndroidViewModel(application)
     fun reportIssue(message: String) { state = state.copy(issue = message) }
 
     fun addImage(data: ByteArray) {
+        if (ProjectUploader.CAPABILITY in state.capabilities) {
+            if (state.supportsImages == false) { reportIssue("The selected model does not support images."); return }
+            addUpload(ProjectUploader.photoName(), "image/jpeg", data)
+            return
+        }
         if ("thread.attachments" !in state.capabilities || state.supportsImages == false) {
             reportIssue("This thread or model does not support image attachments.")
             return
@@ -552,7 +567,8 @@ class ZedLinkViewModel(application: Application) : AndroidViewModel(application)
         dismissLocalCommand(); send(localConfirmed = true)
     }
 
-    fun send(localConfirmed: Boolean = false) = viewModelScope.launch {
+    /** `interrupting`: if Zed queues the message, "Send Now" it, which stops the running turn. */
+    fun send(localConfirmed: Boolean = false, interrupting: Boolean = false) = viewModelScope.launch {
         val text = state.draft.trim()
         val threadId = state.selectedThreadId ?: return@launch
         val instance = state.instanceId ?: return@launch
@@ -567,14 +583,22 @@ class ZedLinkViewModel(application: Application) : AndroidViewModel(application)
             state = state.copy(delivery = "Delivery unknown: retry the original request before sending another message.")
             return@launch
         }
-        if ((text.isEmpty() && state.attachments.isEmpty() && state.contextPaths.isEmpty()) || state.sending || !state.live) return@launch
+        if (state.uploads.any { it.isUploading }) { state = state.copy(issue = "Wait for the uploads to finish, or remove them."); return@launch }
+        val uploadRefs = state.uploads.mapNotNull { it.ref }
+        if ((text.isEmpty() && state.attachments.isEmpty() && state.contextPaths.isEmpty() && uploadRefs.isEmpty()) || state.sending || !state.live) return@launch
         val command = state.commands.firstOrNull { "/${it.name}" == text && it.execution == "local" }
+        if (command != null && (state.contextPaths.isNotEmpty() || state.attachments.isNotEmpty() || uploadRefs.isNotEmpty())) { state = state.copy(issue = "Run local commands without attachments."); return@launch }
         if (command != null && !localConfirmed) {
             localConfirmationText = text
             localConfirmationScope = listOf(state.profile?.gatewayId, state.targetId, instance, epoch, threadId)
             state = state.copy(localConfirmation = command); return@launch
         }
-        if (command != null && (state.contextPaths.isNotEmpty() || state.attachments.isNotEmpty())) { state = state.copy(issue = "Run local commands without attachments."); return@launch }
+        if (state.attachments.isNotEmpty() || state.contextPaths.isNotEmpty() || uploadRefs.isNotEmpty()) {
+            val first = text.split(Regex("\\s+")).firstOrNull().orEmpty()
+            if (state.commands.any { "/${it.name}" == first && it.category == "native" }) {
+                state = state.copy(issue = "Send attachments with a normal prompt; run the native slash command separately."); return@launch
+            }
+        }
         if (state.contextPaths.isNotEmpty() && scopedAttachments(state.contextPaths, state.contextScope, projectAccessScope(state)).isEmpty()) {
             state = state.copy(contextPaths = emptySet(), contextScope = emptyList(), issue = "Attached files belong to another session. Select files again before sending.")
             return@launch
@@ -583,7 +607,7 @@ class ZedLinkViewModel(application: Application) : AndroidViewModel(application)
             state = state.copy(contextPaths = emptySet(), contextScope = emptyList(), issue = "Prompt attachments are unavailable in this Zed session. Your message was not sent; send it without attachments or enable them in desktop Zed.")
             return@launch
         }
-        if (state.attachments.isNotEmpty() && ("thread.attachments" !in state.capabilities || state.supportsImages == false)) {
+        if (state.attachments.isNotEmpty() && ("thread.attachments" !in state.capabilities || (state.supportsImages == false && state.attachments.any { it.mimeType.startsWith("image/") }))) {
             state = state.copy(issue = "The selected model does not support images. Remove the image or select a supported model.")
             return@launch
         }
@@ -593,28 +617,40 @@ class ZedLinkViewModel(application: Application) : AndroidViewModel(application)
         pendingScope = listOf(state.profile?.gatewayId, state.targetId, instance, epoch, threadId)
         pendingContextPaths = state.contextPaths.toSet()
         pendingAttachments = state.attachments.toList()
+        pendingUploadRefs = uploadRefs
+        PendingDelivery.save(preferences, PendingDelivery(requestId, state.profile?.gatewayId, state.targetId, instance, epoch, threadId))
         state = state.copy(sending = true, delivery = "Sending to native Zed…")
         try {
-            val result = activeClient.rpc("thread.send", JSONObject()
-                .put("instance_id", instance).put("epoch", epoch).put("thread_id", threadId).put("text", text)
-                .apply {
-                    if (pendingContextPaths.isNotEmpty()) put("context_paths", JSONArray(pendingContextPaths.toList()))
-                    if (pendingAttachments.isNotEmpty()) put("uploads", JSONArray(pendingAttachments.map { image -> JSONObject()
-                        .put("name", image.name).put("mime_type", image.mimeType)
-                        .put("data", Base64.encodeToString(image.data, Base64.NO_WRAP)) }))
-                    if (pendingLocalConfirmed) put("local_confirmed", true)
-                }, requestId)
+            val result = ServerActivity.around("Отправляю сообщение…") {
+                activeClient.rpc("thread.send", submissionParams(instance, epoch, threadId, text), requestId)
+            }
             if (!current() || pendingId != requestId) return@launch
-            pendingId = null; pendingText = null
+            AutopilotInterception.message(result)?.let { note ->
+                // `/auto …` was handled by the gateway and never reached the agent: no receipt to
+                // wait for, the draft is done.
+                settlePending()
+                if (state.draft == submittedDraft) setDraft("")
+                state = state.copy(sending = false, delivery = "")
+                showAutopilotNote(note)
+                return@launch
+            }
+            settlePending()
             if (state.draft == submittedDraft) setDraft("")
             val sentImageIds = pendingAttachments.map { it.id }.toSet()
+            val sentRefs = uploadRefs.toSet()
             state = state.copy(sending = false, contextPaths = if (state.contextPaths == pendingContextPaths) emptySet() else state.contextPaths,
                 attachments = state.attachments.filterNot { it.id in sentImageIds },
+                uploads = state.uploads.filterNot { it.ref in sentRefs },
                 delivery = if (result.optString("outcome") == "queued")
                 "Queued in desktop Zed." else "Received by desktop Zed. Watching native progress.")
             if (result.optString("outcome") == "local_completed" || result.optString("outcome") == "desktop_review_required") {
                 state = state.copy(delivery = if (text == "/not-helpful") "Complete the feedback form in desktop Zed." else "Desktop action completed.")
                 if (text == "/remote-control") { closeThread(); loadThreads(); return@launch }
+            }
+            if (result.optString("outcome") == "queued") {
+                val entryId = ExtrasJson.int(result.opt("queue_entry_id"))
+                if (interrupting && entryId != null) sendQueuedNow(NativeQueueEntry(-1, "", false, entryId))
+                else showAutopilotNote("Агент занят: сообщение добавлено в очередь Zed.")
             }
             loadSnapshot(threadId)
         } catch (error: Exception) {
@@ -623,6 +659,22 @@ class ZedLinkViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
+    private fun submissionParams(instance: String, epoch: String, threadId: String, text: String): JSONObject =
+        JSONObject().put("instance_id", instance).put("epoch", epoch).put("thread_id", threadId).put("text", text).apply {
+            if (pendingContextPaths.isNotEmpty()) put("context_paths", JSONArray(pendingContextPaths.toList()))
+            if (pendingAttachments.isNotEmpty()) put("uploads", JSONArray(pendingAttachments.map { image -> JSONObject()
+                .put("name", image.name).put("mime_type", image.mimeType)
+                .put("data", Base64.encodeToString(image.data, Base64.NO_WRAP)) }))
+            if (pendingUploadRefs.isNotEmpty()) put("upload_refs", JSONArray(pendingUploadRefs))
+            if (pendingLocalConfirmed) put("local_confirmed", true)
+        }
+
+    private fun settlePending() {
+        pendingId = null; pendingText = null; pendingUploadRefs = emptyList()
+        PendingDelivery.clear(preferences, state.profile?.gatewayId, state.targetId)
+    }
+
+    /** Resends the same request id, only on the user's tap: the gateway never runs it twice. */
     fun retryPending() = viewModelScope.launch {
         val id = pendingId ?: return@launch
         val text = pendingText ?: return@launch
@@ -642,22 +694,67 @@ class ZedLinkViewModel(application: Application) : AndroidViewModel(application)
         }
         state = state.copy(sending = true)
         try {
-            activeClient.rpc("thread.send", JSONObject().put("instance_id", instance).put("epoch", epoch)
-                .put("thread_id", threadId).put("text", text).apply {
-                    if (pendingContextPaths.isNotEmpty()) put("context_paths", JSONArray(pendingContextPaths.toList()))
-                    if (pendingAttachments.isNotEmpty()) put("uploads", JSONArray(pendingAttachments.map { image -> JSONObject()
-                        .put("name", image.name).put("mime_type", image.mimeType)
-                        .put("data", Base64.encodeToString(image.data, Base64.NO_WRAP)) }))
-                    if (pendingLocalConfirmed) put("local_confirmed", true)
-                }, id)
+            val result = ServerActivity.around("Отправляю сообщение…") {
+                activeClient.rpc("thread.send", submissionParams(instance, epoch, threadId, text), id)
+            }
             if (!current()) return@launch
-            pendingId = null; pendingText = null
+            val sentRefs = pendingUploadRefs.toSet()
+            settlePending()
             if (state.draft == retryDraft && retryDraft.trim() == text) setDraft("")
             val sentImageIds = pendingAttachments.map { it.id }.toSet()
-            state = state.copy(sending = false, attachments = state.attachments.filterNot { it.id in sentImageIds }, delivery = "Request reached desktop Zed.")
+            state = state.copy(sending = false, attachments = state.attachments.filterNot { it.id in sentImageIds },
+                uploads = state.uploads.filterNot { it.ref in sentRefs }, delivery = "Request reached desktop Zed.")
+            AutopilotInterception.message(result)?.let { state = state.copy(delivery = ""); showAutopilotNote(it) }
             loadSnapshot(threadId)
         } catch (error: Exception) { if (current()) state = state.copy(sending = false, issue = error.message.orEmpty()) }
     }
+
+    /** `request.status` for a send whose answer was lost. It never resends anything. */
+    fun reconcilePending() = viewModelScope.launch { reconcileDelivery() }
+
+    private suspend fun reconcileDelivery() {
+        val id = pendingId ?: return
+        val scope = pendingScope ?: return
+        val activeClient = client ?: return
+        lastReconcile = System.currentTimeMillis()
+        if (scope.getOrNull(2) != state.instanceId || scope.getOrNull(3) != state.epoch) {
+            state = state.copy(delivery = "Zed restarted. Delivery remains unknown; inspect the desktop thread.")
+            return
+        }
+        try {
+            val result = activeClient.rpc("request.status", JSONObject().put("instance_id", scope[2]).put("epoch", scope[3]).put("original_request_id", id))
+            if (pendingId != id) return
+            state = state.copy(delivery = PendingDelivery.statusText(result))
+        } catch (error: Exception) {
+            if (pendingId == id) state = state.copy(delivery = "Request status unavailable: ${error.message}")
+        }
+    }
+
+    /** Forgets an uncertain send on this phone only; the user checked the desktop thread. */
+    fun clearPending() {
+        settlePending()
+        state = state.copy(sending = false, delivery = "Uncertain delivery cleared locally. Check desktop Zed before sending similar text.")
+    }
+
+    // MARK: Composer support (ComposerActions.kt, SendMenu.kt, Outbox.kt)
+
+    val hasPendingDelivery: Boolean get() = pendingId != null
+    val pendingCanRetry: Boolean get() = pendingId != null && pendingText != null
+    internal val rpcClient: GatewayClient? get() = client
+    internal fun updateState(change: (AppState) -> AppState) { state = change(state) }
+    internal suspend fun reloadAuxiliary(id: String) = loadAuxiliaryState(id)
+
+    /** The gateway's answer to `/auto …`, or that the agent was busy; hides itself after 8 s. */
+    var autopilotNote by mutableStateOf<String?>(null)
+        private set
+    private var autopilotNoteJob: Job? = null
+    fun showAutopilotNote(message: String) {
+        autopilotNote = message
+        autopilotNoteJob?.cancel()
+        autopilotNoteJob = viewModelScope.launch { delay(8_000); if (autopilotNote == message) autopilotNote = null }
+        state.profile?.let { profile -> viewModelScope.launch { runCatching { extras.refreshAutopilot(profile) } } }
+    }
+    fun dismissAutopilotNote() { autopilotNoteJob?.cancel(); autopilotNote = null }
 
     fun cancel() = viewModelScope.launch {
         val snapshot = state.snapshot ?: return@launch
@@ -756,6 +853,7 @@ class ZedLinkViewModel(application: Application) : AndroidViewModel(application)
                     if (eventRows.isNotEmpty() || state.snapshot?.isBusy == true || (state.snapshot?.subagents?.isNotEmpty() == true && System.currentTimeMillis() - lastChildSnapshot > 3000)) loadSnapshot(selected)
                 }
                 if (state.selectedThreadId != null && System.currentTimeMillis() - lastCommandsRefresh >= 5000) loadCommands(state.selectedThreadId!!)
+                if (pendingId != null && !state.sending && System.currentTimeMillis() - lastReconcile >= 15_000) reconcileDelivery()
                 if (generation != connectionGeneration) return
                 state = state.copy(live = true, status = "Connected to Zed", issue = "")
             } catch (error: Exception) {
@@ -946,7 +1044,8 @@ class ZedLinkViewModel(application: Application) : AndroidViewModel(application)
             val result = activeClient.rpc("thread.queue", JSONObject(base.toString()))
             if (!current()) return
             queued = result.optJSONArray("entries").objects().map { row ->
-                NativeQueueEntry(row.optInt("index"), row.optString("preview", "Attachment"), row.optBoolean("steer"))
+                NativeQueueEntry(row.optInt("index"), row.optString("preview", "Attachment"), row.optBoolean("steer"),
+                    ExtrasJson.int(row.opt("id")), row.opt("text") as? String)
             }
         }
         if ("thread.edit_review" in state.capabilities) {

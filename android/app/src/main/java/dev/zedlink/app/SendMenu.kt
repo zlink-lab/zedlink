@@ -1,0 +1,114 @@
+package dev.zedlink.app
+
+import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.background
+import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.*
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.onLongClick
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.unit.dp
+
+// One send button (Views.swift sendOrStopButton): a tap does the usual thing (Send, or Stop while
+// a turn runs and nothing is written); holding it opens every other way to send.
+
+/** What the send button can do right now. */
+internal data class SendAvailability(
+    val canSend: Boolean,
+    val hasContent: Boolean,
+    val canCancel: Boolean,
+    val canInterrupt: Boolean,
+    val canSchedule: Boolean,
+) {
+    val showsStop: Boolean get() = canCancel && !hasContent
+    val ready: Boolean get() = canSend && hasContent
+    val hasMenu: Boolean get() = ready || canSchedule || canCancel
+
+    companion object {
+        fun of(state: AppState, pendingDelivery: Boolean, autopilotAvailable: Boolean): SendAvailability {
+            val live = state.live && state.selectedThreadId != null && state.snapshot?.threadId == state.selectedThreadId
+            val canSend = live && !state.sending && !pendingDelivery
+            val canCancel = live && state.snapshot?.currentTurnId != null && "thread.cancel" in state.capabilities
+            // A scheduled message is plain text: the gateway sends it later through the autopilot.
+            val canSchedule = live && state.profile != null && state.targetId != null && autopilotAvailable &&
+                state.attachments.isEmpty() && state.contextPaths.isEmpty() && state.uploads.isEmpty()
+            return SendAvailability(canSend, state.hasSendableContent, canCancel, "thread.queue.send_now" in state.capabilities, canSchedule)
+        }
+    }
+}
+
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+internal fun SendButton(
+    availability: SendAvailability,
+    send: (interrupting: Boolean) -> Unit,
+    stop: () -> Unit,
+    sendLater: (series: Boolean) -> Unit,
+) {
+    var menu by remember { mutableStateOf(false) }
+    val haptics = LocalHapticFeedback.current
+    val label = when {
+        availability.showsStop -> "Stop current turn"
+        availability.canCancel -> "Добавить в очередь"
+        else -> "Send"
+    }
+    val tag = when {
+        availability.showsStop -> "stop-current-turn"
+        availability.canCancel -> "queue-prompt"
+        else -> "send-prompt"
+    }
+    Box {
+        Box(Modifier.size(44.dp).clip(CircleShape)
+            .combinedClickable(
+                onClick = { if (availability.showsStop) stop() else if (availability.ready) send(false) },
+                onLongClick = { if (availability.hasMenu) { haptics.performHapticFeedback(HapticFeedbackType.LongPress); menu = true } },
+                onLongClickLabel = "Удерживайте, чтобы выбрать способ отправки",
+            )
+            .semantics { contentDescription = label; onLongClick("Способы отправки") { menu = availability.hasMenu; true } }
+            .testTag(tag), contentAlignment = Alignment.Center) {
+            if (availability.showsStop) {
+                Box(Modifier.size(32.dp).background(DangerRed.copy(alpha = 0.12f), CircleShape), contentAlignment = Alignment.Center) {
+                    Icon(Icons.Default.Stop, null, tint = DangerRed, modifier = Modifier.size(16.dp))
+                }
+            } else {
+                // Dimmed, not disabled: the menu stays reachable with an empty field.
+                Box(Modifier.size(40.dp).alpha(if (availability.ready) 1f else 0.35f).background(Ink, CircleShape), contentAlignment = Alignment.Center) {
+                    Icon(Icons.Default.ArrowUpward, null, tint = Black)
+                }
+            }
+        }
+        DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
+            val close = { menu = false }
+            if (availability.ready) {
+                if (availability.canCancel) {
+                    if (availability.canInterrupt) MenuAction("Прервать и отправить", Icons.Default.Bolt, close) { send(true) }
+                    MenuAction("В очередь", Icons.Default.PlaylistAdd, close) { send(false) }
+                } else MenuAction("Отправить", Icons.Default.ArrowUpward, close) { send(false) }
+            }
+            if (availability.canSchedule) {
+                MenuAction("Отправить позже…", Icons.Default.Schedule, close) { sendLater(false) }
+                MenuAction("Серия по кругу…", Icons.Default.Repeat, close) { sendLater(true) }
+            }
+            if (availability.canCancel) MenuAction("Остановить агента", Icons.Default.Stop, close, danger = true) { stop() }
+        }
+    }
+}
+
+@Composable
+internal fun MenuAction(text: String, icon: androidx.compose.ui.graphics.vector.ImageVector, close: () -> Unit, danger: Boolean = false,
+                        enabled: Boolean = true, action: () -> Unit) {
+    DropdownMenuItem(text = { Text(text, color = if (danger) DangerRed else Ink) }, enabled = enabled,
+        leadingIcon = { Icon(icon, null, tint = if (danger) DangerRed else Ink) }, onClick = { close(); action() })
+}
