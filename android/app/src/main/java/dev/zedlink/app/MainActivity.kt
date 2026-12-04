@@ -67,6 +67,8 @@ class MainActivity : ComponentActivity() {
         if (receipt == null && intent.hasExtra("zedlink_notification_receipt")) model.expiredNotification()
         receipt?.let { (data, action) ->
             val locked = getSystemService(android.app.KeyguardManager::class.java).isDeviceLocked
+            // A tapped notification opens its thread on the Сводка tab's stack.
+            model.navigator.prepareForNotification()
             model.handleApprovalNotification(data, if (locked) "review" else action)
         }
         val link = when (intent.action) {

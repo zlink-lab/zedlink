@@ -166,6 +166,38 @@ class ZedLinkViewModel(application: Application) : AndroidViewModel(application)
     val extras = GatewayExtrasStore(application, viewModelScope)
     private var extrasJob: Job? = null
     private var lastMarkedSequence: Pair<String, Int>? = null
+    // Lists stream: tabs with their stacks, Сводка, workspaces of the active connection, Zed control.
+    val navigator = AppNavigator()
+    val summary = SummaryStore(application, viewModelScope)
+    val workspaces = SessionWorkspaces(application, this)
+    val zed = ZedControl(application, this, viewModelScope)
+
+    /** `thread.list` of the active connection now (the poll would pick it up within seconds). */
+    suspend fun reloadThreads() { runCatching { loadThreads() } }
+
+    /** Connects to `profile` (and Zed `targetId`) unless that is already the live connection; true once live there. */
+    suspend fun connectAndWait(profile: ConnectionProfile, targetId: String?): Boolean {
+        connectionJob?.join()
+        val same = state.profile?.gatewayId.equals(profile.gatewayId, true)
+        when {
+            same && (targetId == null || targetId == state.targetId) -> if (!state.live) connect()
+            same -> if (state.targets.any { it.id == targetId && it.available }) selectTarget(targetId!!) else return false
+            else -> {
+                if (targetId != null) preferences.edit().putString("target.${profile.gatewayId}", targetId).apply()
+                connect(profile)
+            }
+        }
+        connectionJob?.join()
+        return state.live && state.profile?.gatewayId.equals(profile.gatewayId, true) && (targetId == null || state.targetId == targetId)
+    }
+
+    /** Pins of any connection; the active one also updates the Sessions list state. */
+    fun setPin(gatewayId: String, targetId: String, threadId: String, pinned: Boolean) {
+        if (state.profile?.gatewayId.equals(gatewayId, true) && state.targetId == targetId) {
+            if ((threadId in state.pinnedThreads) != pinned) toggleSessionPin(threadId)
+            SessionPins.bump()
+        } else SessionPins.set(preferences, gatewayId, targetId, threadId, pinned)
+    }
 
     /** Refreshes every saved gateway's local state now, then once a minute while the app is open. */
     fun startExtrasRefresh() {

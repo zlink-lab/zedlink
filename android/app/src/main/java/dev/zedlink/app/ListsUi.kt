@@ -1,0 +1,148 @@
+package dev.zedlink.app
+
+import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.KeyboardArrowDown
+import androidx.compose.material.icons.filled.KeyboardArrowUp
+import androidx.compose.material3.*
+import androidx.compose.material3.pulltorefresh.PullToRefreshBox
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import kotlinx.coroutines.launch
+
+// Shared pieces of the list screens (Сводка, Sessions, Workspaces, Автопилот, Settings).
+
+/** iOS `ZLTheme.danger`. */
+internal val Danger: Color @Composable get() = MaterialTheme.colorScheme.error
+
+/** A navigation bar of a pushed or root screen: back arrow, title, trailing actions. */
+@Composable internal fun ScreenBar(title: String, onBack: (() -> Unit)? = null, actions: @Composable RowScope.() -> Unit = {}) {
+    Row(Modifier.fillMaxWidth().heightIn(min = 52.dp).padding(horizontal = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+        if (onBack != null) IconButton(onClick = onBack) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "Назад", tint = Ink) }
+        else Spacer(Modifier.width(12.dp))
+        Text(title, fontSize = 17.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f))
+        actions()
+    }
+    HorizontalDivider(color = Line, thickness = 1.dp)
+}
+
+/** A small upper-case caption above a group of rows (iOS `SectionLabel`). */
+@Composable internal fun SectionCaption(text: String, modifier: Modifier = Modifier) {
+    Text(text.uppercase(), color = Muted, fontFamily = FontFamily.Monospace, fontWeight = FontWeight.SemiBold,
+        fontSize = 10.sp, letterSpacing = 1.1.sp, modifier = modifier.padding(start = 16.dp, end = 16.dp, top = 16.dp, bottom = 6.dp))
+}
+
+/** A caption that folds its section (iOS `CollapsibleHeader`). */
+@Composable internal fun FoldHeader(title: String, expanded: Boolean, toggle: () -> Unit) {
+    Row(Modifier.fillMaxWidth().clickable(onClick = toggle).padding(horizontal = 16.dp, vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically) {
+        Text(title.uppercase(), color = Muted, fontFamily = FontFamily.Monospace, fontWeight = FontWeight.SemiBold,
+            fontSize = 10.sp, letterSpacing = 1.1.sp, modifier = Modifier.weight(1f))
+        Icon(if (expanded) Icons.Default.KeyboardArrowUp else Icons.Default.KeyboardArrowDown, if (expanded) "свернуть" else "развернуть",
+            tint = Muted, modifier = Modifier.size(18.dp))
+    }
+}
+
+/** Where a thread lives: a host letter badge plus "host · workspace" (iOS `PlaceBadge`). */
+@Composable internal fun PlaceLabel(host: String?, workspace: String?) {
+    if (host == null && workspace == null) return
+    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+        if (host != null) {
+            val letter = host.firstOrNull { it.isLetterOrDigit() }?.uppercase() ?: "?"
+            Box(Modifier.size(16.dp).clip(RoundedCornerShape(4.dp)).background(Muted), contentAlignment = Alignment.Center) {
+                Text(letter, color = Black, fontSize = 10.sp, fontWeight = FontWeight.Bold, fontFamily = FontFamily.Monospace)
+            }
+        }
+        Text(listOfNotNull(host, workspace).joinToString(" · "), color = Muted, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+    }
+}
+
+/** A capsule count ("99+" above 99). */
+@Composable internal fun CountBadge(count: Int, selected: Boolean = false) {
+    Box(Modifier.defaultMinSize(minWidth = 20.dp, minHeight = 20.dp).clip(CircleShape).background(if (selected) Black else Blue)
+        .padding(horizontal = 6.dp), contentAlignment = Alignment.Center) {
+        Text(if (count > 99) "99+" else count.toString(), color = if (selected) Ink else Black, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+    }
+}
+
+/** A plain row with a muted note. */
+@Composable internal fun MutedNote(text: String, color: Color = Muted, modifier: Modifier = Modifier) {
+    Text(text, color = color, fontSize = 13.sp, modifier = modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp))
+}
+
+/** A label/value line of a details screen (iOS `LabeledContent`). */
+@Composable internal fun ValueRow(label: String, value: String?) {
+    if (value.isNullOrEmpty()) return
+    Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp), verticalAlignment = Alignment.Top) {
+        Text(label, fontSize = 14.sp, modifier = Modifier.padding(end = 12.dp))
+        Spacer(Modifier.weight(1f))
+        Text(value, color = Muted, fontSize = 14.sp, textAlign = androidx.compose.ui.text.style.TextAlign.End)
+    }
+}
+
+/** One choice out of a few, as a segmented control (iOS `.pickerStyle(.segmented)`). */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable internal fun <T> SegmentedChoice(options: List<Pair<T, String>>, selected: T, modifier: Modifier = Modifier, select: (T) -> Unit) {
+    SingleChoiceSegmentedButtonRow(modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp)) {
+        options.forEachIndexed { index, (value, label) ->
+            SegmentedButton(selected = value == selected, onClick = { select(value) },
+                shape = SegmentedButtonDefaults.itemShape(index, options.size),
+                colors = SegmentedButtonDefaults.colors(activeContainerColor = Raised, activeContentColor = Ink, inactiveContainerColor = Black,
+                    inactiveContentColor = Ink, activeBorderColor = Line, inactiveBorderColor = Line),
+                icon = {}) { Text(label, fontSize = 12.sp, maxLines = 1) }
+        }
+    }
+}
+
+/** Pull to refresh around a list; `refresh` suspends until done. */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable internal fun Refreshable(refresh: suspend () -> Unit, modifier: Modifier = Modifier, content: @Composable BoxScope.() -> Unit) {
+    val scope = rememberCoroutineScope()
+    var refreshing by remember { mutableStateOf(false) }
+    PullToRefreshBox(isRefreshing = refreshing, onRefresh = {
+        refreshing = true
+        scope.launch { try { refresh() } finally { refreshing = false } }
+    }, modifier = modifier.fillMaxSize(), content = content)
+}
+
+/** Tap and long press (iOS context menus are long presses here). */
+@OptIn(ExperimentalFoundationApi::class)
+internal fun Modifier.tapAndHold(enabled: Boolean = true, onLongClick: (() -> Unit)?, onClick: () -> Unit): Modifier =
+    combinedClickable(enabled = enabled, onLongClick = onLongClick, onClick = onClick)
+
+/** A menu entry of a long-press menu. */
+internal data class HoldAction(val label: String, val enabled: Boolean = true, val action: () -> Unit)
+
+/** The long-press menu anchored to a row. */
+@Composable internal fun HoldMenu(expanded: Boolean, dismiss: () -> Unit, actions: List<HoldAction>) {
+    DropdownMenu(expanded = expanded, onDismissRequest = dismiss) {
+        actions.forEach { item ->
+            DropdownMenuItem(text = { Text(item.label) }, enabled = item.enabled, onClick = { dismiss(); item.action() })
+        }
+    }
+}
+
+/** A spinner with a caption ("Загружаю…"). */
+@Composable internal fun LoadingRow(text: String) {
+    Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 10.dp), verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        CircularProgressIndicator(Modifier.size(14.dp), strokeWidth = 1.5.dp, color = Ink)
+        Text(text, color = Muted, fontSize = 13.sp)
+    }
+}
