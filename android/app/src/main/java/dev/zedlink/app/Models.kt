@@ -6,7 +6,26 @@ data class ConnectionProfile(
     val gatewayId: String,
     val id: String = java.util.UUID.randomUUID().toString(),
     val route: String = "Private HTTPS",
-)
+    /** A second address of the same gateway on the Yggdrasil mesh; profiles saved before it have none. */
+    val meshEndpoint: String? = null,
+    /** The address (`endpoint` or `meshEndpoint`) that passed the identity check last. */
+    val lastWorkingEndpoint: String? = null,
+) {
+    /** The configured addresses of this gateway: the main one first, then the mesh one. */
+    val endpoints: List<String> get() {
+        val mesh = meshEndpoint?.trim().orEmpty()
+        return if (mesh.isEmpty() || mesh == endpoint) listOf(endpoint) else listOf(endpoint, mesh)
+    }
+    /** Where a connection attempt starts: the address that worked last, else the main one. */
+    val preferredEndpoint: String get() = lastWorkingEndpoint?.takeIf { it in endpoints } ?: endpoint
+    fun isMeshEndpoint(address: String) = endpoints.size > 1 && address == endpoints[1]
+    /** "через локалку" / "через mesh" for the address in use. */
+    fun routeLabel(address: String): String = when {
+        isMeshEndpoint(address) || (address == endpoint && route == RouteKind.MESH) -> "через mesh"
+        route == RouteKind.LOCAL -> "через локалку"
+        else -> "через $route"
+    }
+}
 
 data class ZedTarget(val id: String, val label: String, val available: Boolean)
 data class AgentOption(val id: String, val name: String, val kind: String)
@@ -18,7 +37,85 @@ data class NativeThread(
     val currentTurnId: Int?,
     val agentName: String = "Zed Agent", val retrying: Boolean = false, val failed: Boolean = false,
     val approvalCount: Int? = null, val inputCount: Int? = null,
-)
+    val activity: NativeAgentActivity = NativeAgentActivity.READY,
+    /** Display name of the Zed project that owns this thread, when desktop Zed reports one. */
+    val project: String? = null,
+    /** Agent id from `thread.list` (`agent.id`), used to start a sibling session with the same agent. */
+    val agentId: String? = null,
+    /** Workspace identity reported by newer bridges; older bridges omit these. */
+    val hostId: String? = null,
+    val projectId: String? = null,
+    val workspacePaths: List<String> = emptyList(),
+    val hostLabel: String? = null,
+    val workspaceLabel: String? = null,
+    /** When the gateway last saw a message (epoch seconds); null on older gateways. */
+    val lastMessageAt: java.time.Instant? = null,
+) {
+    val searchText: String get() = listOf(title, agentName, id, project.orEmpty(), hostLabel.orEmpty(), workspaceLabel.orEmpty()).joinToString(" ")
+
+    companion object {
+        private fun org.json.JSONObject.text(key: String): String? =
+            (opt(key) as? String)?.trim()?.takeIf { it.isNotEmpty() }
+
+        /** One `thread.list` row; tolerant to fields older bridges omit. */
+        fun decode(row: org.json.JSONObject): NativeThread? {
+            val id = row.text("thread_id") ?: return null
+            val status = row.optString("status", "Unknown")
+            val turn = if (row.has("current_turn_id") && !row.isNull("current_turn_id")) row.optInt("current_turn_id") else null
+            val agent = row.optJSONObject("agent")
+            val paths = row.optJSONArray("workspace_paths")
+            return NativeThread(
+                id = id, title = row.optString("title", "Untitled Agent thread"), status = status, currentTurnId = turn,
+                agentName = agent?.text("name") ?: "Zed Agent",
+                retrying = row.optJSONObject("retry_status") != null,
+                failed = row.optBoolean("had_error") || row.optJSONObject("agent_error") != null,
+                activity = NativeAgentActivity.decode(row.opt("activity"), status, turn),
+                project = row.text("project"), agentId = agent?.text("id"),
+                hostId = row.text("host_id"), projectId = row.text("project_id"),
+                workspacePaths = if (paths == null) emptyList() else (0 until paths.length()).mapNotNull { (paths.opt(it) as? String)?.takeIf(String::isNotEmpty) },
+                hostLabel = row.text("host_label"), workspaceLabel = row.text("workspace_label"),
+                lastMessageAt = ExtrasJson.instant(row.opt("last_message_at")),
+            )
+        }
+    }
+}
+
+data class NativeAgentActivity(val phase: String, val label: String, val detail: String?) {
+    val isWorking get() = phase != "idle"
+    val isCompacting get() = phase == "compacting"
+    val isWaitingForApproval get() = phase == "waiting_for_approval"
+    val displayText get() = detail?.let { "$label · $it" } ?: label
+    companion object {
+        val READY = NativeAgentActivity("idle", "Ready", null)
+        fun decode(value: Any?, status: String, currentTurnId: Int?): NativeAgentActivity {
+            val row = value as? org.json.JSONObject
+            val working = currentTurnId != null || status == "Generating"
+            return NativeAgentActivity(
+                (row?.opt("phase") as? String) ?: if (working) "responding" else "idle",
+                (row?.opt("label") as? String) ?: if (working) "Agent is responding" else "Ready",
+                (row?.opt("detail") as? String)?.takeIf { it.isNotBlank() },
+            )
+        }
+    }
+}
+
+/** When a transcript entry appeared and last changed, as the gateway saw it. */
+data class NativeEntryTime(val at: java.time.Instant, val updatedAt: java.time.Instant) {
+    companion object {
+        fun page(raw: org.json.JSONArray?): Map<Int, NativeEntryTime> {
+            val times = mutableMapOf<Int, NativeEntryTime>()
+            if (raw == null) return times
+            for (i in 0 until raw.length()) {
+                val row = raw.optJSONObject(i) ?: continue
+                val index = (row.opt("index") as? Number)?.toInt() ?: continue
+                val at = (row.opt("at") as? Number)?.toDouble() ?: continue
+                val updated = (row.opt("updated_at") as? Number)?.toDouble() ?: continue
+                times[index] = NativeEntryTime(ExtrasJson.instantOf(at), ExtrasJson.instantOf(updated))
+            }
+            return times
+        }
+    }
+}
 
 enum class SessionActivity(val label: String) {
     APPROVAL("Approval needed"), INPUT("Input needed"), FAILED("Request failed"),
@@ -81,7 +178,11 @@ data class NativeElicitationField(
 data class NativeElicitation(
     val id: String, val message: String, val url: String?, val fields: List<NativeElicitationField>,
 )
-data class NativeQueueEntry(val id: Int, val preview: String, val steer: Boolean)
+data class NativeQueueEntry(val id: Int, val preview: String, val steer: Boolean,
+    /** The queue's own id; null on bridges without per-message actions. */
+    val entryId: Int? = null,
+    /** The whole text, when the message can be moved back to the composer. */
+    val text: String? = null)
 data class NativeEditReview(val changedFiles: Int, val linesAdded: Int, val linesRemoved: Int)
 data class NativeModelOption(val id: String, val modelId: String, val providerId: String, val name: String)
 data class NativeAgentProfile(val id: String, val name: String)
@@ -90,7 +191,63 @@ data class NativeThreadSettings(
     val usedTokens: Int?, val maxTokens: Int?,
     val profileId: String? = null, val profiles: List<NativeAgentProfile> = emptyList(),
     val thinkingEnabled: Boolean? = null, val thinkingSupported: Boolean = false, val thinkingCanDisable: Boolean = false,
-)
+    val inputTokens: Int? = null, val outputTokens: Int? = null, val remainingTokens: Int? = null,
+    /** `false` when the agent (for example an external ACP agent) owns its configuration. */
+    val editable: Boolean? = null,
+    val configurationOwner: String? = null,
+    val modes: NativeSessionModes? = null,
+    val configOptions: List<NativeConfigOption> = emptyList(),
+) {
+    val managedByAgent get() = editable == false
+    /** Model choices can still be offered for an external agent that advertises them. */
+    val canSelectModels get() = editable != false || models.any { it.providerId == "acp" }
+
+    companion object {
+        /** Loosely typed scalar (string, number or bool) as the string the update call sends back. */
+        fun scalarText(value: Any?): String? = when (value) {
+            is String -> value
+            is Boolean -> value.toString()
+            is Number -> ExtrasJson.text(value)
+            else -> null
+        }
+
+        /** `modes: {current, available: [{id, name, description}]}`; null when absent. */
+        fun decodeModes(value: Any?): NativeSessionModes? {
+            val row = value as? org.json.JSONObject ?: return null
+            val rows = row.optJSONArray("available") ?: row.optJSONArray("available_modes") ?: return null
+            val available = (0 until rows.length()).mapNotNull { index ->
+                val item = rows.optJSONObject(index) ?: return@mapNotNull null
+                val id = (item.opt("id") as? String)?.takeIf(String::isNotEmpty) ?: return@mapNotNull null
+                val name = (item.opt("name") as? String)?.takeIf(String::isNotEmpty) ?: id
+                NativeSessionMode(id, name, (item.opt("description") as? String)?.takeIf(String::isNotEmpty))
+            }
+            if (available.isEmpty()) return null
+            return NativeSessionModes(scalarText(row.opt("current")) ?: scalarText(row.opt("current_mode_id")), available)
+        }
+
+        /** `config_options: [{id, name, description, current_value, options: [{value, name}]}]`. */
+        fun decodeConfigOptions(value: Any?): List<NativeConfigOption> {
+            val rows = value as? org.json.JSONArray ?: return emptyList()
+            return (0 until rows.length()).mapNotNull { index ->
+                val row = rows.optJSONObject(index) ?: return@mapNotNull null
+                val id = (row.opt("id") as? String)?.takeIf(String::isNotEmpty) ?: return@mapNotNull null
+                val choiceRows = row.optJSONArray("options") ?: org.json.JSONArray()
+                val choices = (0 until choiceRows.length()).mapNotNull { i ->
+                    val item = choiceRows.optJSONObject(i) ?: return@mapNotNull null
+                    val v = scalarText(item.opt("value")) ?: return@mapNotNull null
+                    NativeConfigChoice(v, (item.opt("name") as? String)?.takeIf(String::isNotEmpty) ?: v)
+                }
+                if (choices.isEmpty()) return@mapNotNull null
+                NativeConfigOption(id, (row.opt("name") as? String)?.takeIf(String::isNotEmpty) ?: id,
+                    (row.opt("description") as? String)?.takeIf(String::isNotEmpty), scalarText(row.opt("current_value")), choices)
+            }
+        }
+    }
+}
+data class NativeSessionMode(val id: String, val name: String, val description: String?)
+data class NativeSessionModes(val currentId: String?, val available: List<NativeSessionMode>)
+data class NativeConfigChoice(val value: String, val name: String)
+data class NativeConfigOption(val id: String, val name: String, val description: String?, val currentValue: String?, val options: List<NativeConfigChoice>)
 data class NativeRewindPoint(val id: String, val entryIndex: Int, val entriesRemoved: Int)
 data class NativeSubagent(val id: String, val title: String, val status: String, val currentTurnId: Int?, val entries: List<String>,
     val entryStartIndex: Int = 0, val totalEntries: Int = 0, val entriesTruncated: Boolean = false) {
@@ -147,6 +304,9 @@ data class ThreadSnapshot(
     val subagents: List<NativeSubagent>,
     val agentError: NativeAgentError? = null,
     val entryMeta: List<NativeEntryMeta?> = emptyList(),
+    /** By entry index; entries from before the gateway recorded times have none. */
+    val entryTimes: Map<Int, NativeEntryTime> = emptyMap(),
+    val activity: NativeAgentActivity = NativeAgentActivity.READY,
 ) { val isBusy: Boolean get() = status == "Generating" || currentTurnId != null }
 
 enum class EntryKind { USER, ASSISTANT, TOOL, PLAN, APPROVAL, CONTEXT, OTHER }

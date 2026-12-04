@@ -12,9 +12,9 @@ android {
         applicationId = "cx.m42.zlink"
         minSdk = 26
         targetSdk = 35
-        versionCode = 18
-        versionName = "0.2.16"
-        buildConfigField("String", "UI_REVISION", "\"2026.10.30.2\"")
+        versionCode = 19
+        versionName = "0.3.0"
+        buildConfigField("String", "UI_REVISION", "\"2026.12.04.1\"")
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
     buildTypes {
@@ -47,6 +47,8 @@ dependencies {
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
     implementation("com.journeyapps:zxing-android-embedded:4.3.0")
     testImplementation("junit:junit:4.13.2")
+    // android.jar's org.json is a stub in JVM unit tests; use the real library there.
+    testImplementation("org.json:json:20240303")
     androidTestImplementation("androidx.test.ext:junit:1.2.1")
     androidTestImplementation("androidx.test.espresso:espresso-core:3.6.1")
     androidTestImplementation("androidx.compose.ui:ui-test-junit4")

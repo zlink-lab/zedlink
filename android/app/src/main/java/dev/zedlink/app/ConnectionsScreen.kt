@@ -32,11 +32,15 @@ data class ConnectionDraft(
     val name: String = "Desktop", val endpoint: String = "", val gateway: String = "",
     val code: String = "", val device: String = "Android phone", val route: String = "Private HTTPS",
     val id: String = java.util.UUID.randomUUID().toString(), val editing: Boolean = false,
+    /** Optional second address of the same gateway on the Yggdrasil mesh. */
+    val mesh: String = "", val lastWorking: String? = null,
 ) {
-    fun profile() = ConnectionProfile(name.trim(), endpoint.trim(), gateway.trim().lowercase(), id, route)
+    fun profile() = ConnectionProfile(name.trim(), endpoint.trim().trimEnd('/'), gateway.trim().lowercase(), id, route,
+        mesh.trim().trimEnd('/').takeIf { it.isNotEmpty() }, lastWorking)
     companion object {
         fun edit(profile: ConnectionProfile) = ConnectionDraft(name = profile.name, endpoint = profile.endpoint,
-            gateway = profile.gatewayId, route = profile.route, id = profile.id, editing = true)
+            gateway = profile.gatewayId, route = profile.route, id = profile.id, editing = true,
+            mesh = profile.meshEndpoint.orEmpty(), lastWorking = profile.lastWorkingEndpoint)
     }
 }
 
@@ -118,6 +122,7 @@ data class ConnectionDraft(
     ConnectionPage("Connection details", close) {
         Text(profile.name, fontWeight = FontWeight.SemiBold)
         Text(profile.route, color = Muted)
+        if (profile.meshEndpoint != null) Text("Сейчас " + profile.routeLabel(EndpointSelection.active(profile)), color = Muted, fontSize = 12.sp)
         if (state.profile?.id == profile.id) {
             Text(state.status)
             if (state.issue.isNotBlank()) Text(state.issue, color = MaterialTheme.colorScheme.error)
@@ -139,6 +144,7 @@ data class ConnectionDraft(
         TextButton(onClick = { identity = !identity }) { Text(if (identity) "Hide address & identity" else "Address & identity") }
         if (identity) {
             Text(profile.endpoint)
+            profile.meshEndpoint?.let { Text("Mesh · $it") }
             Text(profile.gatewayId, color = Muted, fontSize = 12.sp)
             Text("HTTPS and gateway identity are checked before the credential is sent. Manage remote permissions in desktop Zed.", color = Muted, fontSize = 12.sp)
         }
@@ -154,6 +160,7 @@ data class ConnectionDraft(
     var issue by remember { mutableStateOf("") }
     var testing by remember { mutableStateOf(false) }
     var advanced by remember { mutableStateOf(false) }
+    var meshResult by remember { mutableStateOf("") }
     val latest by rememberUpdatedState(draft)
     val scope = rememberCoroutineScope()
     val busy = testing || model.pairingScanInFlight || state.connectionBusy || state.connecting
@@ -174,13 +181,36 @@ data class ConnectionDraft(
         Box {
             TextButton(onClick = { routeMenu = true }, enabled = !busy) { Text("Route · ${draft.route}") }
             DropdownMenu(routeMenu, { routeMenu = false }) {
-                listOf("Tailscale", "WireGuard", "Other VPN", "Local HTTPS", "Custom HTTPS", "Private HTTPS").forEach { route ->
+                (RouteKind.all + "Private HTTPS").forEach { route ->
                     DropdownMenuItem(text = { Text(route) }, onClick = { change(draft.copy(route = route)); routeMenu = false })
                 }
             }
         }
         Text("Connect your private route separately. ZLink checks HTTPS and pairing; it does not turn your VPN on.", color = Muted, fontSize = 12.sp)
-        OutlinedTextField(draft.endpoint, { change(draft.copy(endpoint = it)); observed = ""; tested = null }, label = { Text("HTTPS address") }, enabled = !busy, modifier = Modifier.fillMaxWidth())
+        OutlinedTextField(draft.endpoint, { value ->
+            // Suggest the route an address clearly belongs to, as iOS does.
+            val detected = RouteKind.detect(value)?.takeIf { it != RouteKind.MESH }
+            change(draft.copy(endpoint = value, route = detected ?: draft.route)); observed = ""; tested = null
+        }, label = { Text("HTTPS address") }, enabled = !busy, modifier = Modifier.fillMaxWidth())
+        OutlinedTextField(draft.mesh, { change(draft.copy(mesh = it)); meshResult = "" }, label = { Text("Адрес в mesh (необязательно)") },
+            placeholder = { Text("https://[201:abcd::1]:8443") }, enabled = !busy, singleLine = true, modifier = Modifier.fillMaxWidth())
+        if (draft.mesh.isNotBlank()) {
+            if (!RouteKind.isYggdrasil(runCatching { java.net.URI(draft.mesh.trim()).host }.getOrNull().orEmpty()))
+                Text("Это не адрес Yggdrasil (200::/7). Его всё равно можно сохранить.", color = Muted, fontSize = 12.sp)
+            TextButton(onClick = {
+                testing = true; meshResult = ""
+                scope.launch {
+                    meshResult = try {
+                        ConnectionLinks.endpoint(draft.mesh.trim())
+                        val id = GatewayClient(draft.profile(), null).gatewayId(draft.mesh.trim())
+                        if (id.equals(draft.gateway.trim(), true)) "Mesh: тот же gateway, адрес работает." else "Mesh-адрес ведёт на другой gateway."
+                    } catch (error: Exception) { "Mesh: " + connectionFailure(error) }
+                    finally { testing = false }
+                }
+            }, enabled = !busy) { Text("Проверить mesh-адрес") }
+            if (meshResult.isNotBlank()) Text(meshResult, fontSize = 12.sp)
+            Text("ZLink пробует второй адрес, только когда первый недоступен по сети.", color = Muted, fontSize = 12.sp)
+        }
         TextButton(onClick = { advanced = !advanced }) { Text(if (advanced) "Hide gateway identity" else "Gateway identity") }
         if (advanced) OutlinedTextField(draft.gateway, { change(draft.copy(gateway = it)); observed = ""; tested = null }, label = { Text("Expected identity from workstation") }, enabled = !busy && !draft.editing, modifier = Modifier.fillMaxWidth())
         TextButton(onClick = {
@@ -188,7 +218,7 @@ data class ConnectionDraft(
             testing = true; issue = ""
             scope.launch {
                 try {
-                    observed = GatewayClient(candidate, null).gatewayId()
+                    observed = GatewayClient(candidate, null).gatewayId(candidate.endpoint)
                     tested = candidate
                     issue = if (observed.equals(candidate.gatewayId, true)) "HTTPS and gateway identity verified." else "HTTPS reached, but identity must match the workstation value."
                 } catch (error: Exception) { issue = connectionFailure(error) }

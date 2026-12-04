@@ -93,4 +93,14 @@ class MainActivity : ComponentActivity() {
         setContent { ZedLinkApp(model) }
         handleNotification(intent)
     }
+
+    override fun onStart() {
+        super.onStart()
+        model.startExtrasRefresh()
+    }
+
+    override fun onStop() {
+        model.stopExtrasRefresh()
+        super.onStop()
+    }
 }

@@ -162,8 +162,29 @@ class ZedLinkViewModel(application: Application) : AndroidViewModel(application)
     private var localConfirmationText = ""
     private var lastCommandsRefresh = 0L
     private val preferences = application.getSharedPreferences("zedlink-profile", 0)
+    /** Unread, limits, autopilot, machines and feed of every saved gateway (one client per profile). */
+    val extras = GatewayExtrasStore(application, viewModelScope)
+    private var extrasJob: Job? = null
+    private var lastMarkedSequence: Pair<String, Int>? = null
+
+    /** Refreshes every saved gateway's local state now, then once a minute while the app is open. */
+    fun startExtrasRefresh() {
+        if (extrasJob?.isActive == true) return
+        extrasJob = viewModelScope.launch {
+            while (isActive) {
+                runCatching { extras.refresh(state.profiles, state.profile) }
+                delay(60_000)
+            }
+        }
+    }
+
+    fun stopExtrasRefresh() { extrasJob?.cancel(); extrasJob = null }
 
     init {
+        // Remember which of a profile's two addresses worked, so the next launch starts there.
+        EndpointSelection.onChange = { profileId, endpoint ->
+            viewModelScope.launch(Dispatchers.Main) { rememberWorkingEndpoint(profileId, endpoint) }
+        }
         val saved = loadProfiles()
         val preferred = loadProfile(saved)
         state = state.copy(profile = preferred, profiles = saved, notificationsEnabled = approvalNotifications.enabled, appearance = preferences.getString("appearance", "dark") ?: "dark")
@@ -725,12 +746,7 @@ class ZedLinkViewModel(application: Application) : AndroidViewModel(application)
         val result = rpcClient.rpc("thread.list")
         if (scope != listOf(connectionGeneration, state.profile?.gatewayId, state.targetId, state.instanceId, state.epoch)) return
         checkIdentity(result)
-        val threads = result.optJSONArray("threads").objects().mapNotNull { row ->
-            val id = row.optString("thread_id"); if (id.isBlank()) null else NativeThread(
-                id, row.optString("title", "Untitled Agent thread"), row.optString("status", "Unknown"), row.optIntOrNull("current_turn_id"),
-                row.optJSONObject("agent")?.optString("name")?.takeIf { it.isNotBlank() } ?: "Zed Agent",
-                row.optJSONObject("retry_status") != null, row.optBoolean("had_error") || row.optJSONObject("agent_error") != null)
-        }.map { thread ->
+        val threads = result.optJSONArray("threads").objects().mapNotNull(NativeThread::decode).map { thread ->
             if (scope != listOf(connectionGeneration, state.profile?.gatewayId, state.targetId, state.instanceId, state.epoch)) return
             if (state.selectedThreadId != null) thread else {
                 val cacheKey = (scope + thread.id).joinToString("\n")
@@ -836,8 +852,17 @@ class ZedLinkViewModel(application: Application) : AndroidViewModel(application)
                 else child
                 childHistory[child.id] = ChildHistory(childScope(), merged.entryStartIndex, merged.entryStartIndex + merged.entries.size, merged.entries)
                 merged
-            }, agentError = NativeAgentError.decode(result), entryMeta = mergedMeta))
+            }, agentError = NativeAgentError.decode(result), entryMeta = mergedMeta,
+            // Times are keyed by absolute entry index, so older pages keep theirs.
+            entryTimes = (if (canMerge) old!!.entryTimes else emptyMap()) + NativeEntryTime.page(result.optJSONArray("entry_times")),
+            activity = NativeAgentActivity.decode(result.opt("activity"), result.optString("status", "Unknown"), result.optIntOrNull("current_turn_id"))))
         lastChildSnapshot = System.currentTimeMillis()
+        val shown = state.snapshot
+        val profile = state.profile; val target = state.targetId
+        if (shown != null && profile != null && target != null && lastMarkedSequence != (shown.threadId to shown.lastSequence)) {
+            lastMarkedSequence = shown.threadId to shown.lastSequence
+            extras.markRead(profile, target, shown.threadId)
+        }
         approvalNotifications.update(state)
         approvalNotifications.notifyCompaction(state, id, state.snapshot?.currentTurnId,
             result.optJSONObject("activity")?.optString("phase").orEmpty())
@@ -1494,6 +1519,19 @@ class ZedLinkViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
+    private fun rememberWorkingEndpoint(profileId: String, endpoint: String) {
+        val profiles = loadProfiles()
+        val profile = profiles.firstOrNull { it.id == profileId } ?: return
+        val saved = profile.endpoints.firstOrNull { it.trimEnd('/') == endpoint } ?: return
+        if (profile.lastWorkingEndpoint == saved) return
+        val updated = profile.copy(lastWorkingEndpoint = saved)
+        persistProfiles(profiles.map { if (it.id == profileId) updated else it })
+        state = state.copy(profiles = loadProfiles(), profile = if (state.profile?.id == profileId) state.profile?.copy(lastWorkingEndpoint = updated.lastWorkingEndpoint) else state.profile)
+    }
+
+    /** The address in use for the active profile and how it is reached ("через mesh"). */
+    val activeRouteLabel: String? get() = state.profile?.let { it.routeLabel(EndpointSelection.active(it)) }
+
     private fun saveProfile(profile: ConnectionProfile): ConnectionProfile {
         val profiles = loadProfiles()
         val saved = ConnectionProfiles.profileForSave(profile, profiles)
@@ -1508,7 +1546,8 @@ class ZedLinkViewModel(application: Application) : AndroidViewModel(application)
                 val gateway = row.optString("gateway_id")
                 if (endpoint.isBlank() || gateway.isBlank()) null else ConnectionProfile(
                     row.optString("name", "Desktop"), endpoint, gateway,
-                    row.optString("id").ifBlank { java.util.UUID.nameUUIDFromBytes("$gateway|$endpoint".toByteArray()).toString() }, row.optString("route", "Private HTTPS"))
+                    row.optString("id").ifBlank { java.util.UUID.nameUUIDFromBytes("$gateway|$endpoint".toByteArray()).toString() }, row.optString("route", "Private HTTPS"),
+                    row.optString("mesh_endpoint").takeIf { it.isNotBlank() }, row.optString("last_working_endpoint").takeIf { it.isNotBlank() })
             }
         }.getOrNull().orEmpty()
         if (saved.isNotEmpty()) return saved
@@ -1531,7 +1570,9 @@ class ZedLinkViewModel(application: Application) : AndroidViewModel(application)
     private fun persistProfiles(profiles: List<ConnectionProfile>) {
         val rows = JSONArray()
         profiles.forEach { profile -> rows.put(JSONObject().put("name", profile.name)
-            .put("endpoint", profile.endpoint).put("gateway_id", profile.gatewayId).put("id", profile.id).put("route", profile.route)) }
+            .put("endpoint", profile.endpoint).put("gateway_id", profile.gatewayId).put("id", profile.id).put("route", profile.route)
+            .apply { profile.meshEndpoint?.takeIf { it.isNotBlank() }?.let { put("mesh_endpoint", it) } }
+            .apply { profile.lastWorkingEndpoint?.let { put("last_working_endpoint", it) } }) }
         // Empty saved profiles must not resurrect a removed legacy connection.
         preferences.edit().putString("profiles", rows.toString())
             .remove("endpoint").remove("gateway").remove("name").apply()

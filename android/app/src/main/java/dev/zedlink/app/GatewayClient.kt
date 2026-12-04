@@ -13,19 +13,108 @@ import okhttp3.*
 
 class GatewayException(message: String, val code: String? = null) : IOException(message)
 
-class GatewayClient(private val profile: ConnectionProfile, private val token: String?, private val targetId: String? = null) {
-    private val origin = profile.endpoint.trimEnd('/')
+/** `zed.restart` refused because Agent turns are running (`TURNS_RUNNING`). */
+class TurnsRunningException(val generating: Int) :
+    IOException("Agent turns are running ($generating). Restarting Zed would interrupt them.")
 
-    suspend fun gatewayId(): String = request("/v1/gateway").getString("gateway_id")
+/** The address answered with a different gateway; no credential was sent. */
+class ChangedIdentityException : IOException("Gateway identity changed. Pair this address again.")
 
-    suspend fun verifyIdentity() {
-        if (!gatewayId().equals(profile.gatewayId, ignoreCase = true)) throw GatewayException("Gateway identity changed. Pair this address again.")
+object GatewayErrors {
+    private val unsupportedCodes = setOf("UNSUPPORTED_CAPABILITY", "UNKNOWN_METHOD", "METHOD_NOT_FOUND", "UNSUPPORTED_METHOD", "HTTP 403")
+
+    /**
+     * The address could not be reached at all (connect, timeout, TLS, DNS, no route), as opposed to an
+     * answer from a gateway. Only these switch between a profile's two configured addresses.
+     */
+    fun isTransport(error: Throwable): Boolean = when (error) {
+        is GatewayException, is ChangedIdentityException, is TurnsRunningException -> false
+        is kotlinx.coroutines.CancellationException -> false
+        is javax.net.ssl.SSLException, is java.net.UnknownHostException, is java.net.SocketTimeoutException,
+        is java.net.ConnectException, is java.net.NoRouteToHostException, is java.net.SocketException -> true
+        else -> false
+    }
+
+    /** A gateway that predates a gateway-local method answers HTTP 403 `UNSUPPORTED_CAPABILITY`. */
+    fun isUnsupported(error: Throwable): Boolean = (error as? GatewayException)?.code in unsupportedCodes
+
+    /** The thread exists but Zed has not loaded it; `thread.open` recovers it. */
+    fun isThreadNotLoaded(error: Throwable) = (error as? GatewayException)?.code in setOf("THREAD_NOT_LOADED", "THREAD_NOT_EXPOSED")
+
+    /** The project is known but not open in Zed (a closed SSH project); `workspace.open` opens it. */
+    fun isProjectNotOpen(error: Throwable) = (error as? GatewayException)?.code == "PROJECT_NOT_OPEN"
+}
+
+/**
+ * Which configured address of each profile is in use, shared by every `GatewayClient` of the
+ * process. Listeners get real switches so the profile can store `lastWorkingEndpoint`.
+ */
+object EndpointSelection {
+    private val active = java.util.concurrent.ConcurrentHashMap<String, String>()
+    @Volatile var onChange: ((profileId: String, endpoint: String) -> Unit)? = null
+
+    fun active(profile: ConnectionProfile): String =
+        active[profile.id]?.takeIf { value -> profile.endpoints.any { it.trimEnd('/') == value } } ?: profile.preferredEndpoint.trimEnd('/')
+
+    fun record(endpoint: String, profile: ConnectionProfile) {
+        val previous = active.put(profile.id, endpoint)
+        if (previous != endpoint) onChange?.invoke(profile.id, endpoint)
+    }
+
+    internal fun reset() = active.clear()
+}
+
+class GatewayClient(val profile: ConnectionProfile, private val token: String?, val targetId: String? = null) {
+    /** The address requests go to now (see `EndpointSelection`). */
+    val activeEndpoint: String get() = EndpointSelection.active(profile).trimEnd('/')
+
+    /** Copy bound to another Zed target of the same gateway. */
+    fun withTarget(target: String?) = GatewayClient(profile, token, target)
+
+    /** The `gateway_id` at one exact address (the connection editor's "Test" buttons). */
+    suspend fun gatewayId(at: String): String = request(at.trimEnd('/'), "/v1/gateway").getString("gateway_id")
+
+    /** The running gateway's release (`gateway-v8+<commit>`); null on gateways that do not say. */
+    suspend fun gatewayBuild(): String? = request(activeEndpoint, "/v1/gateway").optString("build").takeIf(String::isNotBlank)
+
+    /** The `gateway_id` at the active address, trying the other address only on a transport failure. */
+    suspend fun gatewayId(): String {
+        val first = activeEndpoint
+        return try { gatewayId(first) } catch (error: Exception) {
+            if (!GatewayErrors.isTransport(error)) throw error
+            val other = profile.endpoints.map { it.trimEnd('/') }.firstOrNull { it != first } ?: throw error
+            try { gatewayId(other) } catch (second: Exception) { if (GatewayErrors.isTransport(second)) throw error else throw second }
+        }
+    }
+
+    /**
+     * Checks HTTPS and `gateway_id == profile.gatewayId` at the active address. On a transport
+     * failure (never on an HTTP answer or a different gateway) the other configured address is
+     * checked the same way. The address that passed becomes the active one and is returned.
+     */
+    suspend fun verifyIdentity(): String {
+        val first = activeEndpoint
+        try {
+            verifyIdentity(first)
+            EndpointSelection.record(first, profile)
+            return first
+        } catch (error: Exception) {
+            if (!GatewayErrors.isTransport(error)) throw error
+            val other = profile.endpoints.map { it.trimEnd('/') }.firstOrNull { it != first } ?: throw error
+            try { verifyIdentity(other) } catch (second: Exception) { if (GatewayErrors.isTransport(second)) throw error else throw second }
+            EndpointSelection.record(other, profile)
+            return other
+        }
+    }
+
+    private suspend fun verifyIdentity(endpoint: String) {
+        if (!gatewayId(endpoint).equals(profile.gatewayId, ignoreCase = true)) throw ChangedIdentityException()
     }
 
     suspend fun pair(code: String, deviceName: String): Pair<String, String> {
-        verifyIdentity()
+        val endpoint = verifyIdentity()
         val body = JSONObject().put("code", code).put("device_name", deviceName)
-        val result = request("/v1/pair", body)
+        val result = request(endpoint, "/v1/pair", body)
         if (!result.optString("gateway_id").equals(profile.gatewayId, ignoreCase = true)) throw GatewayException("Pairing identity did not match.")
         val nextToken = result.optString("token")
         if (!nextToken.matches(Regex("[0-9a-f]{64}"))) throw GatewayException("Gateway returned an invalid credential.")
@@ -33,24 +122,27 @@ class GatewayClient(private val profile: ConnectionProfile, private val token: S
     }
 
     suspend fun rpc(method: String, params: JSONObject = JSONObject(), requestId: String = UUID.randomUUID().toString()): JSONObject {
-        verifyIdentity()
+        // Recheck before every authenticated call. A changed endpoint never receives the token.
+        // The request itself is never retried on the other address: delivery stays unknown.
+        val endpoint = verifyIdentity()
         val body = JSONObject()
             .put("version", 1)
             .put("request_id", requestId)
             .put("method", method)
             .put("params", params)
         if (method != "instance.list" && targetId != null) body.put("target_id", targetId)
-        val envelope = request("/v1/rpc", body, authorized = true)
+        val envelope = request(endpoint, "/v1/rpc", body, authorized = true)
         if (envelope.optInt("version") != 1 || envelope.optString("request_id") != requestId) {
             throw GatewayException("Gateway response did not match this request.")
         }
-        envelope.optJSONObject("error")?.let { throw GatewayException(apiMessage(it.optString("code")), it.optString("code")) }
+        envelope.optJSONObject("error")?.let { throwError(it) }
         return envelope.optJSONObject("result") ?: throw GatewayException("Gateway response was incomplete.")
     }
 
     fun eventStream(threadId: String, afterSequence: Int, onEvent: (JSONObject) -> Unit, onFailure: (Throwable) -> Unit): WebSocket {
         val credential = token ?: throw GatewayException("Pair this device first.")
-        val base = URI(origin)
+        // The address the last identity check passed on (every caller made an RPC before).
+        val base = URI(activeEndpoint)
         val target = targetId?.let { "&target_id=${java.net.URLEncoder.encode(it, "UTF-8")}" }.orEmpty()
         val url = "wss://${base.rawAuthority}/v1/events?thread_id=${java.net.URLEncoder.encode(threadId, "UTF-8")}&after_sequence=$afterSequence$target"
         val request = Request.Builder().url(url).header("Sec-WebSocket-Protocol", "zedlink-v1, zedlink-token-$credential").build()
@@ -70,7 +162,7 @@ class GatewayClient(private val profile: ConnectionProfile, private val token: S
         })
     }
 
-    private suspend fun request(path: String, body: JSONObject? = null, authorized: Boolean = false): JSONObject = withContext(Dispatchers.IO) {
+    private suspend fun request(origin: String, path: String, body: JSONObject? = null, authorized: Boolean = false): JSONObject = withContext(Dispatchers.IO) {
         ConnectionLinks.endpoint(origin)
         val url = URL(origin + path)
         if (url.protocol != "https") throw GatewayException("ZLink requires a trusted HTTPS address.")
@@ -106,18 +198,20 @@ class GatewayClient(private val profile: ConnectionProfile, private val token: S
             val bytes = stream?.use { input ->
                 val output = ByteArrayOutputStream()
                 val buffer = ByteArray(8192)
-                while (output.size() <= 1_048_576) {
+                while (output.size() <= MaxResponseBytes) {
                     val count = input.read(buffer)
                     if (count < 0) break
                     output.write(buffer, 0, count)
                 }
                 output.toByteArray()
             } ?: ByteArray(0)
-            if (bytes.size > 1_048_576) throw GatewayException("Gateway response was too large.")
+            if (bytes.size > MaxResponseBytes) throw GatewayException("Gateway response was too large.")
             val objectValue = runCatching { JSONObject(bytes.toString(Charsets.UTF_8)) }
                 .getOrElse { throw GatewayException("Gateway returned an invalid response.") }
             if (status !in 200..299) {
-                val code = objectValue.optJSONObject("error")?.optString("code") ?: objectValue.optString("error", "HTTP $status")
+                // Gateway-level methods (zed.*) send `{"error":{"code":…}}`; older paths send a string.
+                objectValue.optJSONObject("error")?.let { throwError(it) }
+                val code = objectValue.optString("error").takeIf(String::isNotBlank) ?: "HTTP $status"
                 throw GatewayException(apiMessage(code), code)
             }
             objectValue
@@ -128,7 +222,15 @@ class GatewayClient(private val profile: ConnectionProfile, private val token: S
     }
 
     companion object {
+        /** Files and images over `project.file` arrive base64 in JSON (iOS allows 4 MiB too). */
+        const val MaxResponseBytes = 4_194_304
         private val socketClient = OkHttpClient()
+
+        private fun throwError(error: JSONObject): Nothing {
+            val code = error.optString("code")
+            if (code == "TURNS_RUNNING") throw TurnsRunningException(error.optInt("generating"))
+            throw GatewayException(apiMessage(code), code)
+        }
 
         fun profileFromPairingLink(text: String): Pair<ConnectionProfile, String?> = ConnectionLinks.parse(text)
 
@@ -140,7 +242,11 @@ class GatewayClient(private val profile: ConnectionProfile, private val token: S
             "UNSUPPORTED_CAPABILITY" -> "This operation is unavailable in the current Zed build."
             "UNSUPPORTED_FILE" -> "This file is binary or is not UTF-8 text. Open it in desktop Zed."
             "FILE_UNAVAILABLE" -> "This file is missing or excluded from remote project access."
-            "FILE_TOO_LARGE" -> "This file exceeds the supported size limit."
+            "FILE_TOO_LARGE" -> "Files can be up to 25 MiB (FILE_TOO_LARGE)."
+            "THREAD_NOT_LOADED" -> "Desktop Zed has not loaded this thread (THREAD_NOT_LOADED)."
+            "HOST_UNAVAILABLE" -> "Zed could not connect to that host. Check desktop Zed for a password prompt or error."
+            "INVALID_COMMAND" -> "Zed could not read that SSH command. Use the form ssh user@host -p 2222."
+            "PROJECT_NOT_OPEN" -> "Проект не открыт в Zed (PROJECT_NOT_OPEN). Откройте его в Zed, чтобы работать с файлами."
             else -> code.ifBlank { "Gateway request failed." }
         }
     }
