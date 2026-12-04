@@ -12,13 +12,25 @@ android {
         applicationId = "cx.m42.zlink"
         minSdk = 26
         targetSdk = 35
-        versionCode = 20
-        versionName = "0.4.0"
-        buildConfigField("String", "UI_REVISION", "\"2026.12.04.2\"")
+        versionCode = 21
+        versionName = "0.5.0"
+        buildConfigField("String", "UI_REVISION", "\"2026.12.04.3\"")
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+    }
+    // Release key: the same one for every release, or Android refuses to update in place (self-update).
+    // CI decodes it from GitHub secrets (android-release.yml); locally set the same variables.
+    val releaseKeystore = System.getenv("ZLINK_KEYSTORE")?.takeIf { it.isNotBlank() }
+    signingConfigs {
+        if (releaseKeystore != null) create("release") {
+            storeFile = file(releaseKeystore)
+            storePassword = System.getenv("ZLINK_KEYSTORE_PASSWORD")
+            keyAlias = System.getenv("ZLINK_KEY_ALIAS")
+            keyPassword = System.getenv("ZLINK_KEY_PASSWORD")
+        }
     }
     buildTypes {
         release {
+            if (releaseKeystore != null) signingConfig = signingConfigs.getByName("release")
             isMinifyEnabled = true
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
         }

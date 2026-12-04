@@ -1,0 +1,86 @@
+name: Android release
+
+# Push an annotated tag `android-v<versionName>` (its message becomes the release notes shown in the app).
+# Builds the APK signed with the permanent release key, checks it, and publishes it with update.json —
+# installed apps find it through AppUpdater.kt / UpdateFeed.kt and offer to update.
+on:
+  push:
+    tags: ['android-v*']
+
+permissions:
+  contents: write
+
+concurrency:
+  group: android-release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      TAG: ${{ github.ref_name }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Read tag message
+        run: |
+          git fetch --force origin "refs/tags/$TAG:refs/tags/$TAG"
+          git for-each-ref "refs/tags/$TAG" --format='%(contents)' | sed '/-----BEGIN PGP SIGNATURE-----/,$d' > "$RUNNER_TEMP/notes.md"
+          test -s "$RUNNER_TEMP/notes.md" || echo "ZLink Android ${TAG#android-v}" > "$RUNNER_TEMP/notes.md"
+          cat "$RUNNER_TEMP/notes.md"
+      - name: Check tag matches versionName
+        run: |
+          version=$(sed -n 's/^ *versionName = "\(.*\)"/\1/p' android/app/build.gradle.kts)
+          code=$(sed -n 's/^ *versionCode = \([0-9]*\)/\1/p' android/app/build.gradle.kts)
+          test "$TAG" = "android-v$version" || { echo "::error::tag $TAG but versionName is $version"; exit 1; }
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+          echo "CODE=$code" >> "$GITHUB_ENV"
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.10.2"
+      - name: Decode release key
+        env:
+          KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+        run: |
+          test -n "$KEYSTORE_BASE64" || { echo "::error::ANDROID_KEYSTORE_BASE64 secret is missing"; exit 1; }
+          printf %s "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/zlink-release.jks"
+          echo "ZLINK_KEYSTORE=$RUNNER_TEMP/zlink-release.jks" >> "$GITHUB_ENV"
+      - name: Test and build signed release APK
+        env:
+          ZLINK_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ZLINK_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ZLINK_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: gradle -p android --no-daemon testDebugUnitTest assembleRelease
+      - name: Verify APK
+        run: |
+          rm -f "$RUNNER_TEMP/zlink-release.jks"
+          tools=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)
+          apk="zlink-$VERSION.apk"
+          cp android/app/build/outputs/apk/release/app-release.apk "$apk"
+          "$tools/apksigner" verify --print-certs "$apk" | tee "$RUNNER_TEMP/certs.txt"
+          signer=$(sed -n 's/^Signer #1 certificate SHA-256 digest: //p' "$RUNNER_TEMP/certs.txt")
+          expected=$(tr -d '[:space:]' < android/release-signer.sha256)
+          test "$signer" = "$expected" || { echo "::error::APK signed by $signer, expected $expected"; exit 1; }
+          "$tools/aapt2" dump badging "$apk" > "$RUNNER_TEMP/badging.txt"
+          head -1 "$RUNNER_TEMP/badging.txt"
+          grep -q "^package: name='cx.m42.zlink' versionCode='$CODE' versionName='$VERSION'" "$RUNNER_TEMP/badging.txt"
+          minsdk=$(sed -n "s/^minSdkVersion:'\([0-9]*\)'/\1/p" "$RUNNER_TEMP/badging.txt")
+          python3 - "$apk" "$signer" "$minsdk" <<'PY'
+          import hashlib, json, os, sys
+          apk, signer, minsdk = sys.argv[1], sys.argv[2], int(sys.argv[3])
+          json.dump({
+              "versionCode": int(os.environ["CODE"]), "versionName": os.environ["VERSION"], "apk": apk,
+              "sha256": hashlib.sha256(open(apk, "rb").read()).hexdigest(), "size": os.path.getsize(apk),
+              "signer": signer, "minSdk": minsdk,
+          }, open("update.json", "w"), indent=2)
+          PY
+          cat update.json
+      - name: Publish release
+        run: |
+          gh release create "$TAG" "zlink-$VERSION.apk" update.json \
+            --title "ZLink Android $VERSION" --notes-file "$RUNNER_TEMP/notes.md" --latest=false --verify-tag

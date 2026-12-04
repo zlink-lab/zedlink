@@ -105,17 +105,18 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
         TextButton(onClick = { model.navigator.push(Route.Statistics) }) { Text("Статистика") }
         TextButton(onClick = { model.navigator.push(Route.AutopilotSettings) }) { Text("Настройки автопилота") }
         state.profile?.let { profile -> TextButton(onClick = { removing = profile }) { Text("Remove local access", color = MaterialTheme.colorScheme.error) } }
+        UpdateSettings(model.updates)
         SettingsSection("Support")
         TextButton(onClick = { help = true }) { Text("Help & about") }
         Spacer(Modifier.height(16.dp))
     }
 }
 
-@Composable private fun SettingsSection(title: String) {
+@Composable internal fun SettingsSection(title: String) {
     Text(title.uppercase(), color = Muted, fontSize = 11.sp, fontWeight = FontWeight.SemiBold,
         modifier = Modifier.padding(top = 22.dp, bottom = 8.dp))
 }
-@Composable private fun SettingsValue(label: String, value: String) {
+@Composable internal fun SettingsValue(label: String, value: String) {
     Column(Modifier.fillMaxWidth().padding(vertical = 4.dp).clip(RoundedCornerShape(14.dp)).background(Surface)
         .padding(horizontal = 14.dp, vertical = 12.dp)) {
         Text(label, fontWeight = FontWeight.Medium)

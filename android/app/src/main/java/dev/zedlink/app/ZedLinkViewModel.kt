@@ -177,6 +177,8 @@ class ZedLinkViewModel(application: Application) : AndroidViewModel(application)
     val navigator = AppNavigator()
     val summary = SummaryStore(application, viewModelScope)
     val workspaces = SessionWorkspaces(application, this)
+    /** Self-update from GitHub Releases (AppUpdater.kt). */
+    val updates = AppUpdater(application, viewModelScope)
 
     /** `thread.list` of the active connection now (the poll would pick it up within seconds). */
     suspend fun reloadThreads() { runCatching { loadThreads() } }
