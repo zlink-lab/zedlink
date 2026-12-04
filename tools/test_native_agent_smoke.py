@@ -115,10 +115,15 @@ def main():
     worker.start()
     url = f'http://127.0.0.1:{server.server_port}'
     (profile / 'config/settings.json').write_text(json.dumps({
+        # Zed would otherwise replace the build under test with the latest official one.
+        'auto_update': False,
         'zedlink': {'allow_session_creation': True, 'allow_approval_decisions': True},
         'session': {'trust_all_worktrees': True},
         'agent': {'default_model': {'provider': 'openai', 'model': 'zedlink-fixture'},
-                  'default_profile': 'write', 'tool_permissions': {'default': 'confirm'}},
+                  'default_profile': 'write', 'tool_permissions': {'default': 'confirm'},
+                  # The test is about tool approvals. Where bubblewrap cannot run (hosted
+                  # runners), Zed would ask a second question about running unsandboxed.
+                  'sandbox_permissions': {'allow_unsandboxed': True}},
         'language_models': {'openai': {'api_url': url + '/v1', 'available_models': [{
             'name': 'zedlink-fixture', 'max_tokens': 131072, 'max_output_tokens': 2048,
             'capabilities': {'chat_completions': True, 'images': False},
@@ -127,6 +132,7 @@ def main():
     environment = {**os.environ, 'ZED_RELEASE_CHANNEL': 'dev', 'OPENAI_API_KEY': 'disposable-fixture',
                    'ZEDLINK_PROBE_DIR': str(probe), 'ZEDLINK_PROBE_PROJECT_ROOT': str(project)}
     process = None
+    passed = False
     try:
         with (fixture / 'zed.log').open('w') as log:
             process = subprocess.Popen([str(ROOT / 'zed-source/target/debug/zed'),
@@ -238,7 +244,14 @@ def main():
                 assert approval['permission_options']['decisions']
                 rpc(socket_path, 'approval.respond', {**identity, 'approval_id': approval['approval_id'],
                     'turn_id': approval['turn_id'], 'decision': decision})
-                until(lambda: rpc(socket_path, 'thread.snapshot', identity)['status'] == 'Idle')
+                try:
+                    until(lambda: rpc(socket_path, 'thread.snapshot', identity)['status'] == 'Idle')
+                except AssertionError:
+                    stuck = rpc(socket_path, 'thread.snapshot', {**identity, 'tail_entry_count': 4})
+                    print(f'STUCK after {decision}: status={stuck["status"]}')
+                    print(json.dumps(rpc(socket_path, 'thread.approvals', identity)['approvals'])[:2000])
+                    print(json.dumps(stuck['entries_markdown'])[-3000:])
+                    raise
                 delta_page = rpc(socket_path, 'thread.snapshot', {
                     **identity, 'tail_entry_count': 16, 'after_sequence': before_page['last_sequence'],
                     'entry_start_index': before_page['entry_start_index'],
@@ -250,6 +263,7 @@ def main():
                 assert sentinel.exists() == (decision == 'approve_once'), 'Native decision was not respected'
             assert sentinel.read_text() == 'approved'
             print('PASS: isolated native Zed stream/replay, cancellation and deny/allow tool authorization')
+            passed = True
     finally:
         if process:
             process.terminate()
@@ -261,7 +275,11 @@ def main():
         server.shutdown()
         server.server_close()
         worker.join()
-        shutil.rmtree(fixture)
+        # A failed run keeps its folder: CI uploads the logs from it.
+        if passed:
+            shutil.rmtree(fixture)
+        else:
+            print(f'Fixture and logs kept in {fixture}')
 
 
 if __name__ == '__main__':
