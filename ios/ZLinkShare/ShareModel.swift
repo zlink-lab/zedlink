@@ -244,6 +244,7 @@ struct ShareThread: Identifiable, Equatable {
                 done = true
                 return
             }
+            let (sentText, commentFile) = MessageText.split(text, attachmentNames: files.map(\.fileName), capabilities)
             var refs: [String] = []
             for (index, file) in files.enumerated() {
                 status = "Uploading \(file.fileName)…"
@@ -256,8 +257,14 @@ struct ShareThread: Identifiable, Equatable {
                 }
                 refs.append(committed.ref)
             }
+            if let commentFile {
+                status = "Uploading \(commentFile.fileName)…"
+                let committed = try await ProjectUploader.upload(client: client, instanceID: instanceID, epoch: epoch,
+                                                                 threadID: threadID, projectID: nil, file: commentFile) { _ in }
+                refs.append(committed.ref)
+            }
             status = "Sending…"
-            var params: [String: Any] = ["instance_id": instanceID, "epoch": epoch, "thread_id": threadID, "text": text]
+            var params: [String: Any] = ["instance_id": instanceID, "epoch": epoch, "thread_id": threadID, "text": sentText]
             if !refs.isEmpty { params["upload_refs"] = Array(refs.prefix(ProjectUploader.maxRefsPerMessage)) }
             _ = try await client.rpc("thread.send", params: params)
             status = "Sent to \(project.name)."

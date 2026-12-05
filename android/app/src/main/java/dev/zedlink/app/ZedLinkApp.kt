@@ -116,6 +116,10 @@ private fun ConversationScreen(state: AppState, model: ZedLinkViewModel) {
         text = { Text(command.confirmation ?: "Confirm this desktop action.") },
         confirmButton = { TextButton(onClick = model::confirmLocalCommand) { Text("Run /${command.name}") } },
         dismissButton = { TextButton(onClick = model::dismissLocalCommand) { Text("Cancel") } }) }
+    state.longTextOffer?.let { message -> AlertDialog(onDismissRequest = model::dismissLongText, title = { Text("Слишком длинный текст") },
+        text = { Text("$message Отправить его файлом ${MessageText.FILE_NAME}?") },
+        confirmButton = { TextButton(onClick = model::sendLongTextAsFile) { Text("Отправить файлом") } },
+        dismissButton = { TextButton(onClick = model::dismissLongText) { Text("Править текст") } }) }
     var showClipboard by remember { mutableStateOf(false) }
     if (showClipboard) RemoteClipboardDialog(state, model, model::setDraft, { showClipboard = false }, "prompt")
     var showActions by remember { mutableStateOf(false) }

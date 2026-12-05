@@ -55,6 +55,7 @@ import Combine
             _ = try await client.rpc("thread.open", params: ["instance_id": instance, "epoch": epoch, "thread_id": item.threadID])
             try await Task.sleep(for: .seconds(2))
         }
+        let (sentText, commentFile) = MessageText.split(item.text, attachmentNames: item.files.map(\.fileName), capabilities)
         var refs: [String] = []
         for file in item.files {
             guard let data = SharedInbox.data(file, of: item) else { continue }
@@ -63,7 +64,12 @@ import Combine
                                                              threadID: item.threadID, projectID: nil, file: prepared) { _ in }
             refs.append(committed.ref)
         }
-        var params: [String: Any] = ["instance_id": instance, "epoch": epoch, "thread_id": item.threadID, "text": item.text]
+        if let commentFile {
+            let committed = try await ProjectUploader.upload(client: client, instanceID: instance, epoch: epoch,
+                                                             threadID: item.threadID, projectID: nil, file: commentFile) { _ in }
+            refs.append(committed.ref)
+        }
+        var params: [String: Any] = ["instance_id": instance, "epoch": epoch, "thread_id": item.threadID, "text": sentText]
         if !refs.isEmpty { params["upload_refs"] = refs }
         _ = try await client.rpc("thread.send", params: params, requestID: item.id.uuidString)
     }

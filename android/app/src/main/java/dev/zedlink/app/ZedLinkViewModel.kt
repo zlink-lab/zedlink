@@ -40,6 +40,8 @@ data class AppState(
     val snapshot: ThreadSnapshot? = null,
     val commands: List<NativeCommand> = emptyList(),
     val localConfirmation: NativeCommand? = null,
+    /** Set when the draft is longer than Zed accepts; the composer offers to send it as a file. */
+    val longTextOffer: String? = null,
     val createAgents: List<AgentOption> = emptyList(),
     val creatingThread: Boolean = false,
     val capabilities: Set<String> = emptySet(),
@@ -796,9 +798,15 @@ class ZedLinkViewModel(application: Application) : AndroidViewModel(application)
             state = state.copy(issue = "The selected model does not support images. Remove the image or select a supported model.")
             return@launch
         }
+        if (!MessageText.fits(text, state.capabilities)) {
+            state = state.copy(longTextOffer = MessageText.tooLongMessage(text, state.capabilities)); return@launch
+        }
+        val attachmentNames = state.attachments.map { it.name } + state.contextPaths.sorted().map { it.substringAfterLast('/') } +
+            state.uploads.filter { it.ref != null }.map { it.name }
+        val sentText = MessageText.text(text, attachmentNames, state.capabilities)
         pendingLocalConfirmed = localConfirmed
         val requestId = UUID.randomUUID().toString()
-        pendingId = requestId; pendingText = text
+        pendingId = requestId; pendingText = sentText
         pendingScope = listOf(state.profile?.gatewayId, state.targetId, instance, epoch, threadId)
         pendingContextPaths = state.contextPaths.toSet()
         pendingAttachments = state.attachments.toList()
@@ -807,7 +815,7 @@ class ZedLinkViewModel(application: Application) : AndroidViewModel(application)
         state = state.copy(sending = true, delivery = "Sending to native Zed…")
         try {
             val result = ServerActivity.around("Отправляю сообщение…") {
-                activeClient.rpc("thread.send", submissionParams(instance, epoch, threadId, text), requestId)
+                activeClient.rpc("thread.send", submissionParams(instance, epoch, threadId, sentText), requestId)
             }
             if (!current() || pendingId != requestId) return@launch
             AutopilotInterception.message(result)?.let { note ->
@@ -840,6 +848,14 @@ class ZedLinkViewModel(application: Application) : AndroidViewModel(application)
             loadSnapshot(threadId)
         } catch (error: Exception) {
             if (!current() || pendingId != requestId) return@launch
+            val refusal = MessageText.refusal((error as? GatewayException)?.code)
+            if (refusal != null) {
+                // Zed checked the message and refused it: nothing was delivered, and the same
+                // request would be refused again. The draft and attachments stay for editing.
+                settlePending()
+                state = state.copy(sending = false, delivery = "", issue = refusal)
+                return@launch
+            }
             state = state.copy(sending = false, delivery = "Delivery unknown: ${error.message}. Check desktop Zed before retrying.")
         }
     }
@@ -891,7 +907,12 @@ class ZedLinkViewModel(application: Application) : AndroidViewModel(application)
                 uploads = state.uploads.filterNot { it.ref in sentRefs }, delivery = "Request reached desktop Zed.")
             AutopilotInterception.message(result)?.let { state = state.copy(delivery = ""); showAutopilotNote(it) }
             loadSnapshot(threadId)
-        } catch (error: Exception) { if (current()) state = state.copy(sending = false, issue = error.message.orEmpty()) }
+        } catch (error: Exception) {
+            if (!current()) return@launch
+            val refusal = MessageText.refusal((error as? GatewayException)?.code)
+            if (refusal != null) settlePending()
+            state = state.copy(sending = false, delivery = if (refusal != null) "" else state.delivery, issue = refusal ?: error.message.orEmpty())
+        }
     }
 
     /** `request.status` for a send whose answer was lost. It never resends anything. */

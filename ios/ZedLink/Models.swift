@@ -496,6 +496,54 @@ struct ThreadSnapshot: Equatable {
     var isBusy: Bool { status == "Generating" || currentTurnID != nil }
 }
 
+/// The text of `thread.send` as desktop Zed accepts it.
+enum MessageText {
+    static let longCapability = "thread.send.text_32k"
+    static let attachmentsOnlyCapability = "thread.send.attachments_only"
+    static let fileName = "message.md"
+
+    /// Bytes, not characters: a Cyrillic letter takes two.
+    static func maxBytes(_ capabilities: Set<String>) -> Int {
+        capabilities.contains(longCapability) ? 32 * 1024 : 3000
+    }
+
+    static func fits(_ text: String, _ capabilities: Set<String>) -> Bool {
+        text.utf8.count <= maxBytes(capabilities)
+    }
+
+    static func tooLongMessage(_ text: String, _ capabilities: Set<String>) -> String {
+        let kib = { (bytes: Int) in String(format: "%.1f", Double(bytes) / 1024) }
+        return "Текст длиннее, чем принимает Zed: \(kib(text.utf8.count)) КБ из \(kib(maxBytes(capabilities))) КБ (кириллица — 2 байта на букву)."
+    }
+
+    /// Zed before zlink.16 refuses a message without text, so attachments alone go with their names.
+    static func text(_ text: String, attachmentNames: [String], _ capabilities: Set<String>) -> String {
+        guard text.isEmpty, !attachmentNames.isEmpty, !capabilities.contains(attachmentsOnlyCapability) else { return text }
+        return "Вложения: " + attachmentNames.joined(separator: ", ")
+    }
+
+    /// Text for a message that carries uploaded files: a comment too long for Zed becomes one
+    /// more file to upload.
+    static func split(_ text: String, attachmentNames: [String], _ capabilities: Set<String>) -> (text: String, commentFile: PreparedUpload?) {
+        guard !fits(text, capabilities) else { return (self.text(text, attachmentNames: attachmentNames, capabilities), nil) }
+        let file = ProjectUploader.prepare(fileName: fileName, mimeType: "text/markdown", data: Data(text.utf8))
+        return (self.text("", attachmentNames: attachmentNames + [file.fileName], capabilities), file)
+    }
+
+    /// Why Zed refused a `thread.send` for good: the same request would be refused again.
+    static func refusal(_ error: Error) -> String? {
+        guard case GatewayFailure.native(let code) = error else { return nil }
+        switch code {
+        case "INVALID_REQUEST": return "Zed не принял сообщение (INVALID_REQUEST): пустой текст или слишком длинный. Черновик сохранён."
+        case "FILE_TOO_LARGE": return "Zed не принял вложение: файл слишком большой (FILE_TOO_LARGE). Черновик сохранён."
+        case "UNSUPPORTED_FILE": return "Zed не принял вложение: такой тип файла не поддерживается (UNSUPPORTED_FILE). Черновик сохранён."
+        case "FILE_UNAVAILABLE": return "Zed не нашёл приложенный файл (FILE_UNAVAILABLE). Черновик сохранён."
+        case "UNSUPPORTED_CAPABILITY": return "Эта команда недоступна в Zed (UNSUPPORTED_CAPABILITY). Черновик сохранён."
+        default: return nil
+        }
+    }
+}
+
 struct PendingSend: Codable {
     var localConfirmed: Bool? = nil
     let id: String

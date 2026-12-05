@@ -858,6 +858,10 @@ private struct SessionRow: View {
         .confirmationDialog("Run desktop action?", isPresented: Binding(get: { session.localCommandConfirmation != nil }, set: { if !$0 { session.localCommandConfirmation = nil } })) {
             Button("Run /" + (session.localCommandConfirmation?.name ?? "")) { Task { await session.confirmLocalCommand() } }
         } message: { Text(session.localCommandConfirmation?.confirmation ?? "Confirm this desktop action.") }
+        .confirmationDialog("Слишком длинный текст", isPresented: Binding(get: { session.longTextOffer != nil }, set: { if !$0 { session.longTextOffer = nil } })) {
+            Button("Отправить файлом") { Task { await session.sendLongTextAsFile() } }
+            Button("Править текст", role: .cancel) { session.longTextOffer = nil }
+        } message: { Text((session.longTextOffer ?? "") + " Отправить его файлом message.md?") }
         .onChange(of: session.localExposureStopped) { _, stopped in if stopped { dismiss() } }
         .sheet(isPresented: $showingContext) { NativeContextSheet(initialTab: contextInitialTab) }
     }

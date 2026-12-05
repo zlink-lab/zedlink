@@ -2541,6 +2541,8 @@ import Network
     }
 
     @Published var localCommandConfirmation: NativeCommand?
+    /// Set when the draft is longer than Zed accepts; the composer offers to send it as a file.
+    @Published var longTextOffer: String?
     @Published private(set) var localExposureStopped = false
     private var localCommandScope: [String] = []
     private var localCommandText = ""
@@ -2881,6 +2883,28 @@ import Network
     }
 
     /// `interrupting`: if Zed queues the message, "Send Now" it, which stops the running turn.
+    /// Moves an over-long draft into a text file attached to the same message, then sends it.
+    func sendLongTextAsFile() async {
+        longTextOffer = nil
+        let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
+        let data = Data(text.utf8)
+        if capabilities.contains("thread.attachments") && data.count <= 256 * 1024 {
+            let before = attachments.count
+            addTextFile(name: MessageText.fileName, mimeType: "text/markdown", data: data)
+            guard attachments.count > before else { return }
+        } else if supportsUploads {
+            addUpload(fileName: MessageText.fileName, mimeType: "text/markdown", data: data)
+            draft = ""
+            issue = "Текст загружается файлом; отправьте сообщение, когда загрузка закончится."
+            return
+        } else {
+            issue = "Эта версия Zed не принимает файлы с телефона. Сократите текст или разбейте его на части."
+            return
+        }
+        draft = ""
+        await send()
+    }
+
     func send(localConfirmed: Bool = false, interrupting: Bool = false) async {
         guard canSend, let client, let profile, let instanceID, let epoch,
               let threadID = selectedThreadID else { return }
@@ -2892,6 +2916,7 @@ import Network
             guard attachments.isEmpty, contextPaths.isEmpty, uploadRefs.isEmpty else { issue = "Run local commands without attachments."; return }
             if !localConfirmed { localCommandScope = operationScope; localCommandText = text; localCommandConfirmation = command; return }
         }
+        guard MessageText.fits(text, capabilities) else { longTextOffer = MessageText.tooLongMessage(text, capabilities); return }
         guard attachments.count + contextPaths.count <= 8 else { issue = "A prompt can include at most eight attachments."; return }
         guard !attachments.contains(where: \.isImage) || supportsImages != false else { issue = "The selected model does not support images. Remove the image or select a supported model."; return }
         if !attachments.isEmpty || !contextPaths.isEmpty || !uploadRefs.isEmpty {
@@ -2900,8 +2925,11 @@ import Network
                 issue = "Send attachments with a normal prompt; run the native slash command separately."; return
             }
         }
+        let attachmentNames = attachments.map(\.name) + contextPaths.sorted().map { ($0 as NSString).lastPathComponent }
+            + uploads.filter { $0.ref != nil }.map(\.name)
+        let sentText = MessageText.text(text, attachmentNames: attachmentNames, capabilities)
         pending = PendingSend(id: UUID().uuidString, instanceID: instanceID,
-                              epoch: epoch, threadID: threadID, text: text, contextPaths: Array(contextPaths), attachments: attachments)
+                              epoch: epoch, threadID: threadID, text: sentText, contextPaths: Array(contextPaths), attachments: attachments)
         pending?.localConfirmed = localConfirmed ? true : nil
         pending?.uploadRefs = uploadRefs
         persistPending(for: profile)
@@ -2954,6 +2982,14 @@ import Network
             try await loadSnapshot(pending.threadID)
         } catch {
             guard scope == operationScope, self.pending?.id == pending.id else { return }
+            if let refusal = MessageText.refusal(error) {
+                // Zed checked the message and refused it: nothing was delivered, and the same
+                // request would be refused again. The draft and attachments stay for editing.
+                settlePending()
+                delivery = ""
+                issue = refusal
+                return
+            }
             delivery = "Delivery unknown: \(error.localizedDescription) No new request ID was sent."
         }
     }

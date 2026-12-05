@@ -77,6 +77,29 @@ fun ZedLinkViewModel.addTextFile(name: String, mimeType: String, data: ByteArray
     updateState { it.copy(attachments = it.attachments + PromptImageAttachment(name = name, mimeType = mimeType, data = data)) }
 }
 
+fun ZedLinkViewModel.dismissLongText() = updateState { it.copy(longTextOffer = null) }
+
+/** Moves an over-long draft into a text file attached to the same message, then sends it. */
+fun ZedLinkViewModel.sendLongTextAsFile() {
+    dismissLongText()
+    val data = state.draft.trim().toByteArray(Charsets.UTF_8)
+    when {
+        "thread.attachments" in state.capabilities && data.size <= 256 * 1024 -> {
+            val before = state.attachments.size
+            addTextFile(MessageText.FILE_NAME, "text/markdown", data)
+            if (state.attachments.size == before) return
+            setDraft("")
+            send()
+        }
+        state.supportsUploads -> {
+            addUpload(MessageText.FILE_NAME, "text/markdown", data)
+            setDraft("")
+            reportIssue("Текст загружается файлом; отправьте сообщение, когда загрузка закончится.")
+        }
+        else -> reportIssue("Эта версия Zed не принимает файлы с телефона. Сократите текст или разбейте его на части.")
+    }
+}
+
 /** Plain text added to the draft (phone clipboard, desktop clipboard, saved prompts). */
 fun ZedLinkViewModel.appendToDraft(text: String): Boolean {
     if (text.isBlank()) { reportIssue("No text is available to paste into this message."); return false }
