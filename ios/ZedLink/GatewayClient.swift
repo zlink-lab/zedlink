@@ -165,6 +165,21 @@ struct GatewayClient {
 
     private func call(_ path: String, at endpoint: String, payload: [String: Any]? = nil, authorized: Bool = false,
                       method: String? = nil, freshTransport: Bool = false) async throws -> [String: Any] {
+        do {
+            return try await callOnce(path, at: endpoint, payload: payload, authorized: authorized, method: method, freshTransport: freshTransport)
+        } catch {
+            // `/v1/rpc` failures are recorded by `rpc` with the method name.
+            if path != "/v1/rpc" {
+                let verb = method ?? (payload == nil ? "GET" : "POST")
+                let bare = path.split(separator: "?", maxSplits: 1).first.map(String.init) ?? path
+                ErrorLog.shared.recordFailure("\(verb) \(bare)", error, detail: failurePlace(endpoint: endpoint))
+            }
+            throw error
+        }
+    }
+
+    private func callOnce(_ path: String, at endpoint: String, payload: [String: Any]?, authorized: Bool,
+                          method: String?, freshTransport: Bool) async throws -> [String: Any] {
         var request = URLRequest(url: try Self.address(path, at: endpoint))
         request.timeoutInterval = freshTransport ? 20 : 12
         request.cachePolicy = .reloadIgnoringLocalCacheData
@@ -314,6 +329,23 @@ struct GatewayClient {
     }
 
     func rpc(_ method: String, params: [String: Any] = [:], requestID: String = UUID().uuidString) async throws -> [String: Any] {
+        do { return try await rpcOnce(method, params: params, requestID: requestID) }
+        catch {
+            ErrorLog.shared.recordFailure("rpc \(method)", error, detail: failurePlace(threadID: params["thread_id"] as? String))
+            throw error
+        }
+    }
+
+    /// Where a failure happened, for the error journal: gateway, address, Zed target and thread.
+    private func failurePlace(threadID: String? = nil, endpoint: String? = nil) -> String {
+        var parts = ["gateway \(profile.name)"]
+        if let host = URL(string: endpoint ?? activeEndpoint)?.host { parts.append("адрес \(host)") }
+        if let targetID { parts.append("target \(targetID)") }
+        if let threadID, !threadID.isEmpty { parts.append("thread \(threadID)") }
+        return parts.joined(separator: " · ")
+    }
+
+    private func rpcOnce(_ method: String, params: [String: Any], requestID: String) async throws -> [String: Any] {
         // Recheck before every authenticated call. A changed endpoint never receives the token.
         // The request itself is never retried on the other address: delivery stays unknown.
         let endpoint: String = try await verifyIdentity()
@@ -372,7 +404,9 @@ struct GatewayClient {
         guard let url = components.url else { throw GatewayFailure.invalidResponse }
         let task = Self.session.webSocketTask(with: url, protocols: ["zedlink-v1", "zedlink-token-\(token)"])
         task.maximumMessageSize = 4_194_304
-        return AsyncThrowingStream { continuation in
+        let place = failurePlace(threadID: threadID)
+        return AsyncThrowingStream { rawContinuation in
+            let continuation = ErrorRecordingContinuation(rawContinuation, source: "live updates", place: place)
             task.resume()
             let heartbeat = Task {
                 while !Task.isCancelled {
@@ -409,9 +443,27 @@ struct GatewayClient {
                     }
                 } catch { continuation.finish(throwing: error) }
             }
-            continuation.onTermination = { _ in
+            rawContinuation.onTermination = { _ in
                 receiver.cancel(); heartbeat.cancel(); task.cancel(with: .goingAway, reason: nil)
             }
         }
+    }
+}
+
+/// Records why a live event stream ended (not cancellations: closing a thread cancels its stream).
+private struct ErrorRecordingContinuation {
+    let base: AsyncThrowingStream<[String: Any], Error>.Continuation
+    let source: String
+    let place: String
+
+    init(_ base: AsyncThrowingStream<[String: Any], Error>.Continuation, source: String, place: String) {
+        self.base = base; self.source = source; self.place = place
+    }
+
+    func yield(_ value: [String: Any]) { base.yield(value) }
+
+    func finish(throwing error: Error) {
+        if !Task.isCancelled { ErrorLog.shared.recordFailure(source, error, detail: place) }
+        base.finish(throwing: error)
     }
 }

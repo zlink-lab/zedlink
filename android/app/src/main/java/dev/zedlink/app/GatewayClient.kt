@@ -144,7 +144,18 @@ class GatewayClient(val profile: ConnectionProfile, private val token: String?, 
             if (result.has("expires_seconds")) result.optInt("expires_seconds") else null)
     }
 
-    suspend fun rpc(method: String, params: JSONObject = JSONObject(), requestId: String = UUID.randomUUID().toString()): JSONObject {
+    suspend fun rpc(method: String, params: JSONObject = JSONObject(), requestId: String = UUID.randomUUID().toString()): JSONObject =
+        try { rpcOnce(method, params, requestId) } catch (error: Exception) {
+            ErrorLog.recordFailure("rpc $method", error, failurePlace(params.optString("thread_id").takeIf(String::isNotBlank)))
+            throw error
+        }
+
+    /** Where a failure happened, for the error journal: gateway, address, Zed target and thread. */
+    private fun failurePlace(threadId: String? = null): String = listOfNotNull(
+        "gateway ${profile.name}", runCatching { URI(activeEndpoint).host }.getOrNull()?.let { "адрес $it" },
+        targetId?.let { "target $it" }, threadId?.let { "thread $it" }).joinToString(" · ")
+
+    private suspend fun rpcOnce(method: String, params: JSONObject, requestId: String): JSONObject {
         // Recheck before every authenticated call. A changed endpoint never receives the token.
         // The request itself is never retried on the other address: delivery stays unknown.
         val endpoint = verifyIdentity()
@@ -170,7 +181,11 @@ class GatewayClient(val profile: ConnectionProfile, private val token: String?, 
         val url = "wss://${base.rawAuthority}/v1/events?thread_id=${java.net.URLEncoder.encode(threadId, "UTF-8")}&after_sequence=$afterSequence$target"
         val request = Request.Builder().url(url).header("Sec-WebSocket-Protocol", "zedlink-v1, zedlink-token-$credential").build()
         val completed = java.util.concurrent.atomic.AtomicBoolean(false)
-        fun failed(error: Throwable) { if (completed.compareAndSet(false, true)) onFailure(error) }
+        fun failed(error: Throwable) {
+            if (!completed.compareAndSet(false, true)) return
+            ErrorLog.recordFailure("live updates", error, failurePlace(threadId))
+            onFailure(error)
+        }
         return socketClient.newWebSocket(request, object : WebSocketListener() {
             override fun onMessage(webSocket: WebSocket, text: String) {
                 runCatching {
@@ -185,7 +200,15 @@ class GatewayClient(val profile: ConnectionProfile, private val token: String?, 
         })
     }
 
-    private suspend fun request(origin: String, path: String, body: JSONObject? = null, authorized: Boolean = false): JSONObject = withContext(Dispatchers.IO) {
+    private suspend fun request(origin: String, path: String, body: JSONObject? = null, authorized: Boolean = false): JSONObject =
+        try { requestOnce(origin, path, body, authorized) } catch (error: Exception) {
+            // `/v1/rpc` failures are recorded by `rpc` with the method name.
+            if (path != "/v1/rpc") ErrorLog.recordFailure("${if (body == null) "GET" else "POST"} ${path.substringBefore('?')}", error,
+                "gateway ${profile.name} · адрес ${runCatching { URI(origin).host }.getOrNull() ?: origin}")
+            throw error
+        }
+
+    private suspend fun requestOnce(origin: String, path: String, body: JSONObject?, authorized: Boolean): JSONObject = withContext(Dispatchers.IO) {
         ConnectionLinks.endpoint(origin)
         val url = URL(origin + path)
         if (url.protocol != "https") throw GatewayException("ZLink requires a trusted HTTPS address.")

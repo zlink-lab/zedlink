@@ -63,7 +63,9 @@ import Network
     private var storedWorkspaceScope: [String] = []
     @Published private(set) var workspaceLoaded = false
     @Published private(set) var workspaceProgress: String?
-    @Published private(set) var workspaceIssue = ""
+    @Published private(set) var workspaceIssue = "" {
+        didSet { if workspaceIssue != oldValue { ErrorLog.shared.recordNotice("проект", workspaceIssue) } }
+    }
     /// Breadcrumb filter for the sessions list; persisted per connection profile.
     @Published private(set) var workspaceFilter: WorkspaceFilter?
     private var workspaceRequest = UUID()
@@ -179,8 +181,12 @@ import Network
     /// the file browser offers "Открыть в Zed".
     @Published private(set) var projectNotOpen = false
     @Published private(set) var delivery = ""
-    @Published private(set) var issue = ""
-    @Published private(set) var controlsIssue = ""
+    @Published private(set) var issue = "" {
+        didSet { if issue != oldValue { ErrorLog.shared.recordNotice("экран", issue) } }
+    }
+    @Published private(set) var controlsIssue = "" {
+        didSet { if controlsIssue != oldValue { ErrorLog.shared.recordNotice("управление тредом", controlsIssue) } }
+    }
     @Published private(set) var notificationNeedsWorkspace = false
     @Published private(set) var pending: PendingSend?
     /// The gateway's answer to an intercepted `/auto …` command (`result.intercepted == "autopilot"`).

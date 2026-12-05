@@ -8,6 +8,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
@@ -825,13 +826,15 @@ private fun ComposerDraftField(state: AppState, model: ZedLinkViewModel, modifie
     }
 }
 @Composable internal fun SectionHeading(label: String, value: String) { Row(Modifier.fillMaxWidth().padding(16.dp, 14.dp, 16.dp, 7.dp)) { Text(label, style = monoLabel()); Spacer(Modifier.weight(1f)); Text(value, color = Subtle, style = monoLabel()) } }
+@OptIn(androidx.compose.foundation.ExperimentalFoundationApi::class)
 @Composable internal fun Notice(text: String) {
     var expanded by remember(text) { mutableStateOf(false) }
     var dismissed by remember(text) { mutableStateOf(false) }
     if (!dismissed) Row(Modifier.fillMaxWidth().background(Surface), verticalAlignment = Alignment.CenterVertically) {
         Text(text, color = Warning, fontSize = 12.sp, maxLines = if (expanded) Int.MAX_VALUE else 2,
             overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f).heightIn(max = 120.dp)
-                .verticalScroll(rememberScrollState()).clickable { expanded = !expanded }.padding(12.dp))
+                .verticalScroll(rememberScrollState())
+                .combinedClickable(onClick = { expanded = !expanded }, onLongClick = { ErrorLog.showing = true }).padding(12.dp))
         IconButton(onClick = { dismissed = true }) { Icon(Icons.Default.Close, "Dismiss notice", tint = Muted, modifier = Modifier.size(18.dp)) }
     }
 }
