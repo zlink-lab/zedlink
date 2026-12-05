@@ -366,7 +366,7 @@ impl Gateway {
             });
             let outcome = match &plan {
                 Plan::Staged(pending) => {
-                    self.apply_update(&target, check, pending, &app, &directory)
+                    self.apply_update(&target, check, pending, &app, &directory, false)
                         .await
                 }
                 Plan::Restart { disk } => {
@@ -440,21 +440,97 @@ impl Gateway {
                 status.pending_tag = None;
                 status.last_result = Some(result);
             });
-            self.notify_all(&PushMessage {
-                title,
-                subtitle: Some(target.label.clone()),
-                body,
-                event: NotificationEvent::ZedUpdate,
-                target_id: target.id.clone(),
-                thread_id: String::new(),
-                instance_id: String::new(),
-                epoch: String::new(),
-                project_id: None,
-                host_id: None,
-                entry_index: None,
-            })
-            .await;
+            self.notify_zed_update(&target, title, body).await;
         }
+    }
+
+    pub(super) fn has_staged_update(&self) -> bool {
+        Self::usable_pending().is_some()
+    }
+
+    /// A release staged by the updater that may be installed (expected path, not failed before).
+    fn usable_pending() -> Option<(Pending, PathBuf, PathBuf)> {
+        let (directory, app) = (update_directory()?, app_directory()?);
+        let pending = read_pending(&directory)?;
+        (staged_path_is_expected(&pending, &app)
+            && !directory.join(format!("failed-{}", pending.tag)).exists())
+        .then_some((pending, app, directory))
+    }
+
+    /// `zed.restart` / `zed.start` while a release is staged: start the new Zed instead of
+    /// the old one, with the same swap and rollback as the update loop. `None` when nothing is
+    /// staged; the caller then restarts the installed Zed. The caller holds `zed_restarts`.
+    pub(super) async fn start_with_staged_update(
+        &self,
+        target: &ProbeTarget,
+        check: zed_control::BridgeCheck,
+    ) -> Option<Result<()>> {
+        let (pending, app, directory) = Self::usable_pending()?;
+        let tag = pending.tag.clone();
+        self.set_update_status(|status| {
+            status.pending_tag = Some(tag.clone());
+            status.applying = true;
+            status.waiting = None;
+        });
+        let outcome = self
+            .apply_update(target, check, &pending, &app, &directory, true)
+            .await;
+        let (result, error) = match outcome {
+            Ok(()) => (format!("installed {tag}"), None),
+            Err(Applied::NotStarted(error)) => {
+                self.set_update_status(|status| {
+                    status.applying = false;
+                    status.last_result = Some(format!("postponed {tag}"));
+                });
+                return Some(Err(error));
+            }
+            Err(Applied::RolledBack(error)) => (format!("failed {tag}"), Some(error)),
+        };
+        fs::remove_file(directory.join("pending.json")).ok();
+        self.set_update_status(|status| {
+            status.applying = false;
+            status.now = false;
+            status.pending_tag = None;
+            status.last_result = Some(result);
+        });
+        let (title, body) = match &error {
+            None => {
+                eprintln!(
+                    "zed control: started the staged {tag} for target {}",
+                    target.id
+                );
+                (
+                    "Zed обновлён".to_owned(),
+                    format!("Перезапуск поднял новый {tag}."),
+                )
+            }
+            Some(error) => {
+                eprintln!("zed control: staged {tag} failed: {error:#}");
+                (
+                    "Обновление Zed не удалось".to_owned(),
+                    format!("{tag} не запустился, оставлена прежняя версия."),
+                )
+            }
+        };
+        self.notify_zed_update(target, title, body).await;
+        Some(error.map_or(Ok(()), Err))
+    }
+
+    async fn notify_zed_update(&self, target: &ProbeTarget, title: String, body: String) {
+        self.notify_all(&PushMessage {
+            title,
+            subtitle: Some(target.label.clone()),
+            body,
+            event: NotificationEvent::ZedUpdate,
+            target_id: target.id.clone(),
+            thread_id: String::new(),
+            instance_id: String::new(),
+            epoch: String::new(),
+            project_id: None,
+            host_id: None,
+            entry_index: None,
+        })
+        .await;
     }
 
     /// Restart without a swap: the new Zed is already in place. There is no previous copy to
@@ -498,12 +574,13 @@ impl Gateway {
         pending: &Pending,
         app: &Path,
         directory: &Path,
+        start_anyway: bool,
     ) -> Result<(), Applied> {
         let unit = target
             .zed_unit
             .clone()
             .ok_or_else(|| Applied::NotStarted(anyhow::anyhow!("no Zed unit")))?;
-        let was_running = check.state != BridgeState::Down;
+        let was_running = start_anyway || check.state != BridgeState::Down;
         self.stop_zed(target, check)
             .await
             .map_err(Applied::NotStarted)?;

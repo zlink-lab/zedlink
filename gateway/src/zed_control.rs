@@ -38,6 +38,7 @@ impl BridgeState {
     }
 }
 
+#[derive(Clone)]
 pub(super) struct BridgeCheck {
     pub(super) state: BridgeState,
     pub(super) pid: Option<i32>,
@@ -305,8 +306,35 @@ impl Gateway {
         if self.restart_in_progress(&target.id) {
             return (StatusCode::CONFLICT, Err(error_value("BUSY")));
         }
-        if self.check_bridge(target).await.state != BridgeState::Down {
+        let check = self.check_bridge(target).await;
+        if check.state != BridgeState::Down {
             return (StatusCode::OK, Ok(json!({"already_running": true})));
+        }
+        if self.has_staged_update() {
+            // Swap in the staged release first; the phone and autopilot wait for the bridge.
+            {
+                let Ok(mut restarts) = self.0.zed_restarts.lock() else {
+                    return (StatusCode::CONFLICT, Err(error_value("BUSY")));
+                };
+                if !restarts.insert(target.id.clone()) {
+                    return (StatusCode::CONFLICT, Err(error_value("BUSY")));
+                }
+            }
+            let state = self.clone();
+            let target = target.clone();
+            tokio::spawn(async move {
+                let outcome = state.restart_zed(&target, &unit, check).await;
+                if let Err(error) = outcome {
+                    eprintln!("zed control: start {unit} failed: {error:#}");
+                }
+                if let Ok(mut restarts) = state.0.zed_restarts.lock() {
+                    restarts.remove(&target.id);
+                }
+            });
+            return (
+                StatusCode::OK,
+                Ok(json!({"started": true, "updating": true})),
+            );
         }
         match start_unit(&unit).await {
             Ok(()) => {
@@ -371,6 +399,11 @@ impl Gateway {
         unit: &str,
         check: BridgeCheck,
     ) -> Result<()> {
+        // A release waiting for an idle moment is installed by this restart: the user asked
+        // for a fresh Zed, so bringing the old build back would only postpone the update.
+        if let Some(outcome) = self.start_with_staged_update(target, check.clone()).await {
+            return outcome;
+        }
         self.stop_zed(target, check).await?;
         start_unit(unit).await?;
         self.wait_for_bridge(target, START_WAIT).await
