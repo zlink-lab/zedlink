@@ -14,6 +14,10 @@ const HUNG_AFTER: Duration = Duration::from_secs(60);
 const QUIT_WAIT: Duration = Duration::from_secs(15);
 const TERM_WAIT: Duration = Duration::from_secs(6);
 const START_WAIT: Duration = Duration::from_secs(60);
+/// `systemctl start` returns only after the previous stop job ends, and that job also stops
+/// agent commands left in the unit's scopes (up to their `TimeoutStopSec`, 45 s by default).
+const START_JOB_LIMIT: Duration = Duration::from_secs(3 * 60);
+const SYSTEMCTL_LIMIT: Duration = Duration::from_secs(30);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum BridgeState {
@@ -126,8 +130,12 @@ async fn wait_for_exit(pid: i32, limit: Duration) -> bool {
 }
 
 pub(super) async fn systemctl(verb: &str, unit: &str) -> Result<(bool, String)> {
+    systemctl_within(verb, unit, SYSTEMCTL_LIMIT).await
+}
+
+async fn systemctl_within(verb: &str, unit: &str, limit: Duration) -> Result<(bool, String)> {
     let output = tokio::time::timeout(
-        Duration::from_secs(30),
+        limit,
         Command::new("systemctl")
             .args(["--user", verb, "--", unit])
             .output(),
@@ -483,7 +491,9 @@ impl Gateway {
 pub(super) async fn start_unit(unit: &str) -> Result<()> {
     // A unit whose Zed was killed is "failed"; start would refuse it otherwise.
     systemctl("reset-failed", unit).await.ok();
-    let (started, _) = systemctl("start", unit).await?;
+    let (started, _) = systemctl_within("start", unit, START_JOB_LIMIT)
+        .await
+        .with_context(|| format!("systemctl --user start {unit} did not finish"))?;
     if !started {
         bail!("systemctl --user start {unit} failed");
     }
