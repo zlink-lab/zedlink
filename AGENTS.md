@@ -54,6 +54,10 @@ Follow IOS_APP.md for modern native controls, readable chat, simple onboarding, 
 
 Increment Android versionCode and versionName for each APK-affecting update, and update UI_REVISION when the interface changes, so the owner can identify each test build.
 
+## Merging and pushing main
+
+Before merging into `main` or pushing it, look for side branches whose work never reached `main`: `git branch -a --no-merged main` and `git cherry main <branch>` (a `+` line is a commit missing from `main`; `git worktree list` shows where each lives). Skip old `release/*` branches. List what you found to the owner with one line per branch (what it does, whether it merges cleanly via `git merge-tree --write-tree main <branch>`) and ask whether to merge it; do not drop or delete such branches on your own. Uncommitted changes in other worktrees belong to other sessions: report them, do not commit them.
+
 ## GitHub Actions budget
 
 This is the public `zlink-lab/zedlink` fork, so hosted Actions minutes (including macOS) are free. `ci.yml` runs on every push and pull request; `zed.yml`, `macos-smoke.yml` and `android-smoke.yml` run automatically only when their paths change. Simulator, emulator and other long-running jobs stay behind `workflow_dispatch` inputs. Actions are disabled on `zlink-lab/zed`; all CI lives here.
