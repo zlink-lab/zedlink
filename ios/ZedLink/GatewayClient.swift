@@ -178,6 +178,19 @@ struct GatewayClient {
             guard let token else { throw GatewayFailure.native("UNAUTHENTICATED") }
             request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         }
+        // A fresh trace per request (sentry-trace, baggage, X-ZLink-Trace); see wiki/Telemetry.md.
+        let telemetry = GatewayTelemetry.begin(&request, payload: payload, gatewayID: profile.gatewayID)
+        do {
+            let object = try await exchange(request, freshTransport: freshTransport, telemetry: telemetry)
+            telemetry?.finish(error: nil)
+            return object
+        } catch {
+            telemetry?.finish(error: error)
+            throw error
+        }
+    }
+
+    private func exchange(_ request: URLRequest, freshTransport: Bool, telemetry: GatewayCall?) async throws -> [String: Any] {
         let data: Data
         let response: URLResponse
         // Identity checks are small, unauthenticated reads. A fresh URLSession avoids
@@ -207,6 +220,7 @@ struct GatewayClient {
             }
         }
         guard let http = response as? HTTPURLResponse else { throw GatewayFailure.invalidResponse }
+        telemetry?.received(status: http.statusCode, data: data)
         if (300..<400).contains(http.statusCode) { throw GatewayFailure.redirected }
         guard data.count <= 4_194_304,
               let object = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
@@ -370,7 +384,11 @@ struct GatewayClient {
             URLQueryItem(name: "after_sequence", value: String(afterSequence)),
         ] + (targetID.map { [URLQueryItem(name: "target_id", value: $0)] } ?? [])
         guard let url = components.url else { throw GatewayFailure.invalidResponse }
-        let task = Self.session.webSocketTask(with: url, protocols: ["zedlink-v1", "zedlink-token-\(token)"])
+        // Same subprotocols as `webSocketTask(with:protocols:)`, plus the trace headers.
+        var request = URLRequest(url: url)
+        request.setValue("zedlink-v1, zedlink-token-\(token)", forHTTPHeaderField: "Sec-WebSocket-Protocol")
+        let telemetry = GatewayTelemetry.begin(&request, payload: nil, gatewayID: profile.gatewayID)
+        let task = Self.session.webSocketTask(with: request)
         task.maximumMessageSize = 4_194_304
         return AsyncThrowingStream { continuation in
             task.resume()
@@ -384,12 +402,14 @@ struct GatewayClient {
                         // dead gateway connection.
                         try? await Task.sleep(for: .seconds(12))
                         if Task.isCancelled { return }
+                        telemetry?.finish(error: GatewayFailure.native("Gateway event stream timed out."))
                         continuation.finish(throwing: GatewayFailure.native("Gateway event stream timed out."))
                         task.cancel(with: .goingAway, reason: nil)
                     }
                     task.sendPing { error in
                         timeout.cancel()
                         if let error {
+                            telemetry?.finish(error: error)
                             continuation.finish(throwing: error)
                             task.cancel(with: .goingAway, reason: nil)
                         }
@@ -397,9 +417,16 @@ struct GatewayClient {
                 }
             }
             let receiver = Task {
+                var opened = false
                 do {
                     while !Task.isCancelled {
                         let message = try await task.receive()
+                        if !opened, let telemetry {
+                            // The upgrade succeeded: the request is complete, the stream goes on.
+                            opened = true
+                            telemetry.received(status: (task.response as? HTTPURLResponse)?.statusCode ?? 101, data: nil)
+                            telemetry.finish(error: nil)
+                        }
                         let data: Data
                         switch message { case .data(let value): data = value; case .string(let value): data = Data(value.utf8); @unknown default: continue }
                         guard let envelope = try JSONSerialization.jsonObject(with: data) as? [String: Any] else { throw GatewayFailure.invalidResponse }
@@ -407,9 +434,14 @@ struct GatewayClient {
                         guard let result = envelope["result"] as? [String: Any] else { throw GatewayFailure.invalidResponse }
                         continuation.yield(result)
                     }
-                } catch { continuation.finish(throwing: error) }
+                } catch {
+                    // A stream closed by its consumer (onTermination cancels this task) is not a failure.
+                    if !Task.isCancelled, !GatewayTelemetry.isCancellation(error) { telemetry?.finish(error: error) }
+                    continuation.finish(throwing: error)
+                }
             }
             continuation.onTermination = { _ in
+                telemetry?.close()
                 receiver.cancel(); heartbeat.cancel(); task.cancel(with: .goingAway, reason: nil)
             }
         }

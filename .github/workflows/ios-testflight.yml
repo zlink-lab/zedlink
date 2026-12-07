@@ -153,8 +153,10 @@ jobs:
           echo "identity=$NAME" >> "$GITHUB_OUTPUT"
           echo "profile=$UUID" >> "$GITHUB_OUTPUT"
 
-      # The scheme archives the app target alone (no packages, no resource bundles), so the signing
-      # settings can go on the command line. The build number is the run number, so every upload is a
+      # The signing settings go on the command line. The app links the Sentry Swift package, so the
+      # bundle id and profile are passed as ZLINK_APP_* (read by the app target in project.yml) rather
+      # than as PRODUCT_BUNDLE_IDENTIFIER / PROVISIONING_PROFILE_SPECIFIER, which would apply to the
+      # package targets too ("does not support provisioning profiles"). The build number is the run number, so every upload is a
       # new build; the version is MARKETING_VERSION in project.yml. Info.plist answers the encryption
       # question NO (only SHA-256, the Keychain and the system's TLS), so the build does not wait for it.
       - name: Archive
@@ -167,12 +169,11 @@ jobs:
         run: |
           set -o pipefail
           mkdir -p build
-          # With the extension, bundle ids and profiles are per target (project-share.yml reads
-          # ZLINK_*); a global PRODUCT_BUNDLE_IDENTIFIER would give the extension the app's id.
+          # Bundle ids and profiles are per target (project.yml and project-share.yml read ZLINK_*);
+          # a global PRODUCT_BUNDLE_IDENTIFIER would give the extension and the packages the app's id.
+          SIGNING=(ZLINK_APP_BUNDLE_ID="$IOS_BUNDLE_ID" ZLINK_APP_PROFILE="$PROFILE_UUID")
           if [ "$SHARE" = "true" ]; then
-            SIGNING=(ZLINK_APP_BUNDLE_ID="$IOS_BUNDLE_ID" ZLINK_APP_PROFILE="$PROFILE_UUID" ZLINK_SHARE_PROFILE="$SHARE_PROFILE_UUID")
-          else
-            SIGNING=(PRODUCT_BUNDLE_IDENTIFIER="$IOS_BUNDLE_ID" PROVISIONING_PROFILE_SPECIFIER="$PROFILE_UUID")
+            SIGNING+=(ZLINK_SHARE_PROFILE="$SHARE_PROFILE_UUID")
           fi
           xcodebuild -project ios/ZedLink.xcodeproj -scheme ZedLink -configuration Release \
             -sdk iphoneos -destination 'generic/platform=iOS' \

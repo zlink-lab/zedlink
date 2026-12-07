@@ -54,7 +54,7 @@ impl Settings {
                 Some(value) => match value.parse::<f64>() {
                     Ok(number) if number.is_finite() && number >= 0.0 => number,
                     _ => {
-                        eprintln!("idle projects: ignoring {name}={value:?}, using {default}");
+                        crate::report!("idle projects: ignoring {name}={value:?}, using {default}");
                         default
                     }
                 },
@@ -153,10 +153,10 @@ impl Gateway {
     pub(super) async fn idle_projects_loop(&self) {
         let settings = Settings::from_environment();
         if settings.idle_seconds.is_none() && settings.memory_limit_bytes.is_none() {
-            eprintln!("idle projects: off");
+            crate::report!("idle projects: off");
             return;
         }
-        eprintln!(
+        crate::report!(
             "idle projects: unload after {}, restart Zed above {} at night",
             settings
                 .idle_seconds
@@ -185,7 +185,7 @@ impl Gateway {
                 if let Some(min_idle_seconds) = settings.idle_seconds
                     && let Err(error) = self.unload_idle_projects(&target, min_idle_seconds).await
                 {
-                    eprintln!("idle projects: {}: {error:#}", target.id);
+                    crate::report!("idle projects: {}: {error:#}", target.id);
                 }
                 if let Some(limit) = settings.memory_limit_bytes {
                     let state = night.entry(target.id.clone()).or_default();
@@ -241,14 +241,14 @@ impl Gateway {
             let result = &response["result"];
             let label = format!("{} ({})", candidate.name, candidate.host);
             if result["closed"] == true {
-                eprintln!(
+                crate::report!(
                     "idle projects: unloaded {label}, idle {:.1} h",
                     candidate.idle_seconds as f64 / 3600.0
                 );
             } else if let Some(code) = response["error"]["code"].as_str() {
-                eprintln!("idle projects: {label} not unloaded: {code}");
+                crate::report!("idle projects: {label} not unloaded: {code}");
             } else if result["reason"] != "recently_used" {
-                eprintln!("idle projects: {label} kept: {}", result["reason"]);
+                crate::report!("idle projects: {label} kept: {}", result["reason"]);
             }
         }
         Ok(())
@@ -275,7 +275,7 @@ impl Gateway {
         }
         if let Some(blocker) = self.update_blocker(target).await {
             if state.idle_since.take().is_some() {
-                eprintln!(
+                crate::report!(
                     "idle projects: Zed holds {:.1} GiB, restart waits: {blocker}",
                     gib(memory)
                 );
@@ -295,7 +295,7 @@ impl Gateway {
         }
         state.idle_since = None;
         state.done_on = Some(now.date_naive());
-        eprintln!(
+        crate::report!(
             "idle projects: restarting {unit}: Zed holds {:.1} GiB, over {:.1} GiB",
             gib(memory),
             gib(limit)
@@ -306,7 +306,7 @@ impl Gateway {
         }
         let (title, body) = match &outcome {
             Ok(()) => {
-                eprintln!("idle projects: restarted {unit}");
+                crate::report!("idle projects: restarted {unit}");
                 (
                     "Zed перезапущен ночью".to_owned(),
                     format!(
@@ -316,7 +316,7 @@ impl Gateway {
                 )
             }
             Err(error) => {
-                eprintln!("idle projects: restart of {unit} failed: {error:#}");
+                crate::report!("idle projects: restart of {unit} failed: {error:#}");
                 (
                     "Zed не перезапустился".to_owned(),
                     format!(

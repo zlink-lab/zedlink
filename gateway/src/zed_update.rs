@@ -297,7 +297,7 @@ impl Gateway {
                     if !staged_path_is_expected(&pending, &app)
                         || directory.join(format!("failed-{}", pending.tag)).exists() =>
                 {
-                    eprintln!(
+                    crate::report!(
                         "zed update: ignoring pending.json (unexpected path or failed release)"
                     );
                     fs::remove_file(directory.join("pending.json")).ok();
@@ -379,7 +379,7 @@ impl Gateway {
             }
             if let Err(Applied::NotStarted(error)) = &outcome {
                 // Zed could not be stopped and nothing changed: try again on a later poll.
-                eprintln!("zed update: {tag} postponed: {error:#}");
+                crate::report!("zed update: {tag} postponed: {error:#}");
                 if matches!(plan, Plan::Restart { .. }) {
                     restarted_for = None;
                 }
@@ -394,7 +394,7 @@ impl Gateway {
             }
             let (title, body, result) = match (&outcome, &plan) {
                 (Ok(()), Plan::Staged(_)) => {
-                    eprintln!("zed update: installed {tag} for target {}", target.id);
+                    crate::report!("zed update: installed {tag} for target {}", target.id);
                     (
                         "Zed обновлён".to_owned(),
                         format!(
@@ -404,7 +404,7 @@ impl Gateway {
                     )
                 }
                 (Ok(()), Plan::Restart { .. }) => {
-                    eprintln!("zed update: restarted into the Zed on disk ({tag})");
+                    crate::report!("zed update: restarted into the Zed on disk ({tag})");
                     (
                         "Zed перезапущен на новой версии".to_owned(),
                         format!(
@@ -414,7 +414,7 @@ impl Gateway {
                     )
                 }
                 (Err(Applied::NotStarted(error) | Applied::RolledBack(error)), Plan::Staged(_)) => {
-                    eprintln!("zed update: {tag} failed: {error:#}");
+                    crate::report!("zed update: {tag} failed: {error:#}");
                     (
                         "Обновление Zed не удалось".to_owned(),
                         format!("{tag} не запустился, оставлена прежняя версия."),
@@ -425,7 +425,7 @@ impl Gateway {
                     Err(Applied::NotStarted(error) | Applied::RolledBack(error)),
                     Plan::Restart { .. },
                 ) => {
-                    eprintln!("zed update: restart into the Zed on disk failed: {error:#}");
+                    crate::report!("zed update: restart into the Zed on disk failed: {error:#}");
                     (
                         "Zed не запустился".to_owned(),
                         "Zed на диске не поднялся после перезапуска. Нужна проверка на компьютере."

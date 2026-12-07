@@ -12,9 +12,9 @@ android {
         applicationId = "cx.m42.zlink"
         minSdk = 26
         targetSdk = 35
-        versionCode = 23
-        versionName = "0.5.2"
-        buildConfigField("String", "UI_REVISION", "\"2026.12.07.1\"")
+        versionCode = 24
+        versionName = "0.5.3"
+        buildConfigField("String", "UI_REVISION", "\"2026.12.07.2\"")
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
     // Release key: the same one for every release, or Android refuses to update in place (self-update).
@@ -58,6 +58,8 @@ dependencies {
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
     implementation("com.journeyapps:zxing-android-embedded:4.3.0")
+    // Crashes, request logs and traces to our GlitchTip (wiki/Telemetry.md). No NDK, no Gradle plugin.
+    implementation("io.sentry:sentry-android-core:8.67.0")
     testImplementation("junit:junit:4.13.2")
     // android.jar's org.json is a stub in JVM unit tests; use the real library there.
     testImplementation("org.json:json:20240303")

@@ -10,6 +10,7 @@
     <uses-feature android:name="android.hardware.microphone" android:required="false" />
     <queries><intent><action android:name="android.speech.RecognitionService" /></intent></queries>
     <application
+        android:name=".ZLinkApplication"
         android:icon="@mipmap/ic_launcher"
         android:roundIcon="@mipmap/ic_launcher"
         android:allowBackup="false"
@@ -18,6 +19,8 @@
         android:theme="@style/Theme.ZedLink"
         android:usesCleartextTraffic="false"
         android:networkSecurityConfig="@xml/network_security_config">
+        <!-- Telemetry.kt starts Sentry itself (DSN, release, user switch). -->
+        <meta-data android:name="io.sentry.auto-init" android:value="false" />
         <activity
             android:name=".PairingCaptureActivity"
             android:exported="false"

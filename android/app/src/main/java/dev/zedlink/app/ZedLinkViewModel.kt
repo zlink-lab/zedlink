@@ -108,8 +108,15 @@ internal fun terminalDraftKey(state: AppState) = "draft.${state.profile?.gateway
 
 class ZedLinkViewModel(application: Application) : AndroidViewModel(application) {
     private val terminalPreferences = application.getSharedPreferences("zedlink-terminal", 0)
-    var state by mutableStateOf(AppState())
-        private set
+    private val stateHolder = mutableStateOf(AppState())
+    /** Every change passes here, so errors shown to the user are reported in one place (Telemetry.kt). */
+    var state: AppState
+        get() = stateHolder.value
+        private set(value) {
+            val previous = stateHolder.value
+            stateHolder.value = value
+            reportStateChange(previous, value)
+        }
     var notificationRevision by mutableStateOf(0)
         private set
     var notificationMessage by mutableStateOf("")
@@ -127,6 +134,7 @@ class ZedLinkViewModel(application: Application) : AndroidViewModel(application)
     fun reportPairingScanIssue(message: String) {
         pairingScanInFlight = false
         pairingScanIssue = message
+        reportNotice("pairingScanIssue", message)
         state = state.clearProjectAccess().copy(selectedThreadId = null)
         pairingImportPending = true
         pairingImportRevision++
@@ -1944,6 +1952,23 @@ class ZedLinkViewModel(application: Application) : AndroidViewModel(application)
         return profiles.firstOrNull { it.id == preferences.getString("active_profile", null) }
             ?: profiles.firstOrNull { it.gatewayId == active } ?: profiles.firstOrNull()
     }
+
+    /** Telemetry for state changes: the connected gateway's tags, status breadcrumbs, and new error texts. */
+    private fun reportStateChange(previous: AppState, next: AppState) {
+        if (previous.profile?.gatewayId != next.profile?.gatewayId) Telemetry.selectGateway(next.profile?.gatewayId)
+        if (previous.status != next.status) Telemetry.breadcrumb("ui.status", next.status)
+        if (previous.selectedThreadId != next.selectedThreadId) Telemetry.breadcrumb("navigation", "thread ${next.selectedThreadId ?: "closed"}")
+        listOf<Pair<String, (AppState) -> String>>(
+            "issue" to { it.issue }, "connectionIssue" to { it.connectionIssue }, "projectFilesError" to { it.projectFilesError },
+            "projectFolderError" to { it.projectFolderError }, "previewError" to { it.previewError },
+        ).forEach { (field, text) ->
+            val value = text(next)
+            if (value.isNotBlank() && value != text(previous)) reportNotice(field, value, next)
+        }
+    }
+
+    private fun reportNotice(field: String, text: String, at: AppState = state) =
+        Telemetry.notice(field, text, at.profile?.gatewayId, at.targetId, at.selectedThreadId)
 }
 
 private fun JSONArray?.objects(): List<JSONObject> = if (this == null) emptyList() else (0 until length()).mapNotNull { optJSONObject(it) }

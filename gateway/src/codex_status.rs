@@ -306,7 +306,7 @@ impl Gateway {
                 let problem = outcome.err().unwrap_or_default();
                 if problem != runtime.last_problem {
                     if !problem.is_empty() {
-                        eprintln!("codex limits via /status: {problem}");
+                        crate::report!("codex limits via /status: {problem}");
                     }
                     runtime.last_problem = problem;
                 }

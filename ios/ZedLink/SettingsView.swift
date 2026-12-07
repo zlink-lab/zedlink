@@ -9,6 +9,7 @@ struct SettingsView: View {
     @ObservedObject private var notifications = ApprovalNotifications.shared
     @AppStorage("zedlink.appearance") private var appearance = "dark"
     @AppStorage(DictationLanguage.storageKey) private var dictationLanguage = "system"
+    @AppStorage(Telemetry.enabledKey) private var diagnostics = true
 
     var body: some View {
         NavigationStack {
@@ -27,6 +28,15 @@ struct SettingsView: View {
                     NavigationLink { NotificationSettingsView() } label: {
                         SettingsSummary(title: "Notifications", value: notifications.status)
                     }
+                    Toggle(isOn: $diagnostics) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Диагностика")
+                            Text("Ошибки, сбои и журнал запросов уходят разработчику, без токенов и кодов.")
+                                .font(.caption).foregroundStyle(.secondary)
+                        }
+                    }
+                    .accessibilityIdentifier("settings-diagnostics")
+                    .onChange(of: diagnostics) { _, enabled in Telemetry.setEnabled(enabled) }
                 }
                 Section("Connection & access") {
                     Button { showingConnections = true } label: {

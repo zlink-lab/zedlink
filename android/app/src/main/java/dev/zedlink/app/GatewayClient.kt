@@ -118,7 +118,9 @@ class GatewayClient(val profile: ConnectionProfile, private val token: String?, 
         if (!result.optString("gateway_id").equals(profile.gatewayId, ignoreCase = true)) throw GatewayException("Pairing identity did not match.")
         val nextToken = result.optString("token")
         if (!nextToken.matches(Regex("[0-9a-f]{64}"))) throw GatewayException("Gateway returned an invalid credential.")
-        return result.getString("device_id") to nextToken
+        val deviceId = result.getString("device_id")
+        Telemetry.rememberDevice(profile.gatewayId, deviceId)
+        return deviceId to nextToken
     }
 
     /** Opens a one-time pairing window for another phone (gateway-v13+); returns id, 10-digit code, seconds. */
@@ -154,7 +156,7 @@ class GatewayClient(val profile: ConnectionProfile, private val token: String?, 
             .put("method", method)
             .put("params", params)
         if (method != "instance.list" && targetId != null) body.put("target_id", targetId)
-        val envelope = request(endpoint, "/v1/rpc", body, authorized = true)
+        val envelope = request(endpoint, "/v1/rpc", body, authorized = true, rpcMethod = method, requestId = requestId)
         if (envelope.optInt("version") != 1 || envelope.optString("request_id") != requestId) {
             throw GatewayException("Gateway response did not match this request.")
         }
@@ -168,24 +170,74 @@ class GatewayClient(val profile: ConnectionProfile, private val token: String?, 
         val base = URI(activeEndpoint)
         val target = targetId?.let { "&target_id=${java.net.URLEncoder.encode(it, "UTF-8")}" }.orEmpty()
         val url = "wss://${base.rawAuthority}/v1/events?thread_id=${java.net.URLEncoder.encode(threadId, "UTF-8")}&after_sequence=$afterSequence$target"
-        val request = Request.Builder().url(url).header("Sec-WebSocket-Protocol", "zedlink-v1, zedlink-token-$credential").build()
+        // The trace covers the upgrade; the token header never reaches telemetry (only the URL does).
+        val telemetry = Telemetry.call("GET", url, "/v1/events", null, null, null, profile.gatewayId, targetId, threadId)
+        val request = Request.Builder().url(url).header("Sec-WebSocket-Protocol", "zedlink-v1, zedlink-token-$credential")
+            .apply { telemetry.headers.forEach { (name, value) -> header(name, value) } }.build()
         val completed = java.util.concurrent.atomic.AtomicBoolean(false)
         fun failed(error: Throwable) { if (completed.compareAndSet(false, true)) onFailure(error) }
-        return socketClient.newWebSocket(request, object : WebSocketListener() {
+        // Set when the app itself ends the stream (thread closed, reconnect): that is not a failure.
+        val endedByApp = java.util.concurrent.atomic.AtomicBoolean(false)
+        val socket = socketClient.newWebSocket(request, object : WebSocketListener() {
+            override fun onOpen(webSocket: WebSocket, response: Response) {
+                telemetry.status = response.code
+                telemetry.finish(null, "events")
+            }
             override fun onMessage(webSocket: WebSocket, text: String) {
                 runCatching {
                     val envelope = JSONObject(text)
                     envelope.optJSONObject("error")?.let { throw GatewayException(apiMessage(it.optString("code")), it.optString("code")) }
                     envelope.optJSONObject("result") ?: throw GatewayException("Gateway returned an invalid live update.")
-                }.onSuccess(onEvent).onFailure(::failed)
+                }.onSuccess(onEvent).onFailure { error ->
+                    telemetry.log("message rejected: ${TelemetryFormat.errorCode(error)}", warning = true)
+                    telemetry.report(error)
+                    failed(error)
+                }
             }
             override fun onClosing(webSocket: WebSocket, code: Int, reason: String) { webSocket.close(code, null) }
-            override fun onClosed(webSocket: WebSocket, code: Int, reason: String) { failed(GatewayException("Live connection closed. Reconnecting.")) }
-            override fun onFailure(webSocket: WebSocket, throwable: Throwable, response: Response?) = failed(throwable)
+            override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+                // 1000/1001 are ordinary ends (resync, gateway restart); the app reconnects.
+                val ordinary = code in setOf(1000, 1001) || endedByApp.get()
+                telemetry.log("closed $code", warning = !ordinary)
+                if (!ordinary) telemetry.report(GatewayException("Live connection closed ($code).", "WS $code"))
+                failed(GatewayException("Live connection closed. Reconnecting."))
+            }
+            override fun onFailure(webSocket: WebSocket, throwable: Throwable, response: Response?) {
+                response?.code?.let { telemetry.status = it }
+                val cancelled = endedByApp.get()
+                if (!telemetry.isFinished) telemetry.finish(throwable, "events", endedByApp = cancelled)
+                else { telemetry.log("failed ${TelemetryFormat.errorCode(throwable)}", warning = !cancelled); if (!cancelled) telemetry.report(throwable) }
+                failed(throwable)
+            }
         })
+        return object : WebSocket by socket {
+            override fun cancel() { endedByApp.set(true); socket.cancel() }
+            override fun close(code: Int, reason: String?): Boolean { endedByApp.set(true); return socket.close(code, reason) }
+        }
     }
 
-    private suspend fun request(origin: String, path: String, body: JSONObject? = null, authorized: Boolean = false): JSONObject = withContext(Dispatchers.IO) {
+    /**
+     * One gateway request with its telemetry (wiki/Telemetry.md): trace headers, an `http.client`
+     * transaction, a request log, a breadcrumb and, on failure, an issue. [rpcMethod]/[requestId]
+     * name `/v1/rpc` calls.
+     */
+    private suspend fun request(origin: String, path: String, body: JSONObject? = null, authorized: Boolean = false,
+                                rpcMethod: String? = null, requestId: String? = null): JSONObject = withContext(Dispatchers.IO) {
+        val threadId = body?.optJSONObject("params")?.optString("thread_id")?.takeIf(String::isNotBlank)
+        val telemetry = Telemetry.call(if (body == null) "GET" else "POST", origin + path, path, body, rpcMethod, requestId,
+            profile.gatewayId, body?.optString("target_id")?.takeIf(String::isNotBlank) ?: targetId, threadId)
+        try {
+            send(origin, path, body, authorized, telemetry).also { result ->
+                if (path == "/v1/gateway") Telemetry.gatewayInfo(result.optString("gateway_id"), result.optString("build"))
+                telemetry.finish(null)
+            }
+        } catch (error: Throwable) {
+            telemetry.finish(error)
+            throw error
+        }
+    }
+
+    private fun send(origin: String, path: String, body: JSONObject?, authorized: Boolean, telemetry: TelemetryCall): JSONObject {
         ConnectionLinks.endpoint(origin)
         val url = URL(origin + path)
         if (url.protocol != "https") throw GatewayException("ZLink requires a trusted HTTPS address.")
@@ -195,6 +247,7 @@ class GatewayClient(val profile: ConnectionProfile, private val token: String?, 
             readTimeout = 20_000
             requestMethod = if (body == null) "GET" else "POST"
             setRequestProperty("Accept", "application/json")
+            telemetry.headers.forEach { (name, value) -> setRequestProperty(name, value) }
             if (body != null) setRequestProperty("Content-Type", "application/json")
             if (authorized) {
                 val credential = token ?: throw GatewayException("Pair this device first.")
@@ -216,6 +269,7 @@ class GatewayClient(val profile: ConnectionProfile, private val token: String?, 
             }
             phase = "response"
             val status = connection.responseCode
+            telemetry.status = status
             if (status in 300..399) throw GatewayException("Gateway redirects are not allowed.")
             val stream = if (status in 200..299) connection.inputStream else connection.errorStream
             val bytes = stream?.use { input ->
@@ -231,13 +285,14 @@ class GatewayClient(val profile: ConnectionProfile, private val token: String?, 
             if (bytes.size > MaxResponseBytes) throw GatewayException("Gateway response was too large.")
             val objectValue = runCatching { JSONObject(bytes.toString(Charsets.UTF_8)) }
                 .getOrElse { throw GatewayException("Gateway returned an invalid response.") }
+            telemetry.response = objectValue
             if (status !in 200..299) {
                 // Gateway-level methods (zed.*) send `{"error":{"code":…}}`; older paths send a string.
                 objectValue.optJSONObject("error")?.let { throwError(it) }
                 val code = objectValue.optString("error").takeIf(String::isNotBlank) ?: "HTTP $status"
                 throw GatewayException(apiMessage(code), code)
             }
-            objectValue
+            return objectValue
         } catch (error: java.net.SocketTimeoutException) {
             val operation = when (path) { "/v1/gateway" -> "discovery"; "/v1/pair" -> "pairing"; else -> "request" }
             throw GatewayTimeoutException(operation, phase, submissionStarted).apply { initCause(error) }

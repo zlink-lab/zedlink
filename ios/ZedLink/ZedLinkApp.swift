@@ -2,7 +2,11 @@ import SwiftUI
 
 @main @MainActor struct ZedLinkApp: App {
     @UIApplicationDelegateAdaptor(ZedLinkAPNsDelegate.self) private var pushDelegate
-    init() { ApprovalNotifications.shared.configure() }
+    init() {
+        // First, so a crash during launch is reported (Settings › «Диагностика» turns it off).
+        Telemetry.start()
+        ApprovalNotifications.shared.configure()
+    }
     @StateObject private var library = SessionLibrary()
     @StateObject private var profiles = ProfileStore()
     @StateObject private var session = SessionManager()
@@ -62,6 +66,8 @@ import SwiftUI
             .toolbarBackground(ZLTheme.background, for: .navigationBar)
             .toolbarBackground(.visible, for: .navigationBar)
             .onChange(of: selectedTab, initial: true) { _, tab in
+                let tabs = ["Sessions", "Сводка", "Settings", "Автопилот"]
+                Telemetry.screen(tabs.indices.contains(tab) ? tabs[tab] : "tab \(tab)")
                 dismissZedLinkKeyboard()
                 session.visibleStack = tab == 1 ? .summary : .sessions
             }

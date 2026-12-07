@@ -107,9 +107,23 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
         state.profile?.let { profile -> TextButton(onClick = { removing = profile }) { Text("Remove local access", color = MaterialTheme.colorScheme.error) } }
         UpdateSettings(model.updates)
         SettingsSection("Support")
+        DiagnosticsSwitch()
         TextButton(onClick = { help = true }) { Text("Help & about") }
         Spacer(Modifier.height(16.dp))
     }
+}
+
+/** Settings › «Диагностика»: crash and request telemetry to our GlitchTip (Telemetry.kt), on by default. */
+@Composable private fun DiagnosticsSwitch() {
+    val context = LocalContext.current
+    var enabled by remember { mutableStateOf(Telemetry.enabled) }
+    Row(Modifier.fillMaxWidth().padding(vertical = 4.dp).clip(RoundedCornerShape(14.dp)).background(Surface)
+        .padding(horizontal = 14.dp, vertical = 8.dp), verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
+        Text("Диагностика", fontWeight = FontWeight.Medium, modifier = Modifier.weight(1f))
+        Switch(checked = enabled, onCheckedChange = { value -> Telemetry.setEnabled(context, value); enabled = value })
+    }
+    Text("Отправляет сбои, ошибки и журнал запросов к gateway (без токенов и паролей) на наш сервер GlitchTip, чтобы находить и чинить проблемы.",
+        color = Muted, fontSize = 12.sp, modifier = Modifier.padding(bottom = 4.dp))
 }
 
 @Composable internal fun SettingsSection(title: String) {

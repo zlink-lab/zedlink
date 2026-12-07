@@ -3,7 +3,9 @@ import Combine
 import Network
 
 @MainActor final class SessionManager: ObservableObject {
-    @Published private(set) var profile: ConnectionProfile?
+    @Published private(set) var profile: ConnectionProfile? {
+        didSet { if profile?.gatewayID != oldValue?.gatewayID { Telemetry.setActiveGateway(profile?.gatewayID) } }
+    }
     @Published private(set) var targets: [ZedTarget] = []
     @Published private(set) var targetID: String?
     @Published private(set) var state: LinkState = .offline
@@ -179,8 +181,13 @@ import Network
     /// the file browser offers "Открыть в Zed".
     @Published private(set) var projectNotOpen = false
     @Published private(set) var delivery = ""
-    @Published private(set) var issue = ""
-    @Published private(set) var controlsIssue = ""
+    // Errors shown to the user are reported in one place (wiki/Telemetry.md, `["notice", template]`).
+    @Published private(set) var issue = "" {
+        didSet { if issue != oldValue { Telemetry.notice(issue, source: "session") } }
+    }
+    @Published private(set) var controlsIssue = "" {
+        didSet { if controlsIssue != oldValue { Telemetry.notice(controlsIssue, source: "controls") } }
+    }
     @Published private(set) var notificationNeedsWorkspace = false
     @Published private(set) var pending: PendingSend?
     /// The gateway's answer to an intercepted `/auto …` command (`result.intercepted == "autopilot"`).
@@ -199,7 +206,9 @@ import Network
 
     private var client: GatewayClient?
     /// Zed control (`zed.*`) for the current gateway + target; see the "Zed control" extension.
-    @Published private var zedState = ZedControlState(scope: "")
+    @Published private var zedState = ZedControlState(scope: "") {
+        didSet { if zedState.issue != oldValue.issue { Telemetry.notice(zedState.issue, source: "zed") } }
+    }
     /// The restart confirmation shown at the app root (also after `TURNS_RUNNING`).
     @Published var zedRestartPrompt: ZedRestartPrompt?
     /// A `zed_hung` alert was tapped: show the Zed status and restart control.

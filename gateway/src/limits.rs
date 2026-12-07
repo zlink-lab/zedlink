@@ -411,7 +411,7 @@ impl Gateway {
                     .await
                     && removed > 0
                 {
-                    eprintln!("history database: removed {removed} rows past retention");
+                    crate::report!("history database: removed {removed} rows past retention");
                 }
             }
         }

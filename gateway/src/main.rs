@@ -51,6 +51,7 @@ mod limits;
 mod metrics;
 mod model_usage;
 mod self_update;
+mod telemetry;
 mod unread;
 mod zed_control;
 mod zed_update;
@@ -712,8 +713,259 @@ fn application(state: Gateway) -> Router {
             get(apns_status).post(apns_register).delete(apns_unregister),
         )
         .route("/v1/notifications/apns/test", post(apns_test))
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            telemetry_layer,
+        ))
         .layer(DefaultBodyLimit::max(MAX_RPC))
         .with_state(state)
+}
+
+/// Request fields worth a tag, read from an RPC body.
+#[derive(Default)]
+struct RequestFacts {
+    method: String,
+    request_id: String,
+    target_id: String,
+    thread_id: String,
+}
+
+impl RequestFacts {
+    fn read(body: &Value, query: Option<&str>) -> Self {
+        let text = |value: &Value| value.as_str().unwrap_or_default().to_owned();
+        let mut facts = Self {
+            method: text(&body["method"]),
+            request_id: text(&body["request_id"]),
+            target_id: text(&body["target_id"]),
+            thread_id: text(&body["params"]["thread_id"]),
+        };
+        for (key, value) in url::form_urlencoded::parse(query.unwrap_or_default().as_bytes()) {
+            match key.as_ref() {
+                "thread_id" if facts.thread_id.is_empty() => facts.thread_id = value.into_owned(),
+                "target_id" if facts.target_id.is_empty() => facts.target_id = value.into_owned(),
+                _ => {}
+            }
+        }
+        facts
+    }
+}
+
+/// Error code of an answer: `{"error":{"code":…}}`, `{"error":"…"}` or the HTTP status.
+fn answer_code(status: StatusCode, body: &Value) -> Option<String> {
+    body["error"]["code"]
+        .as_str()
+        .or_else(|| body["error"].as_str())
+        .map(str::to_owned)
+        .or_else(|| (status.as_u16() >= 400).then(|| format!("HTTP {}", status.as_u16())))
+}
+
+/// Every `/v1/*` request: continues the phone's trace, logs request and answer (redacted),
+/// reports failures to GlitchTip and echoes `X-ZLink-Trace`. See wiki/Telemetry.md.
+async fn telemetry_layer(
+    State(state): State<Gateway>,
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    use sentry::SentryFutureExt as _;
+    let path = request.uri().path().to_owned();
+    if !path.starts_with("/v1/") || !telemetry::enabled() {
+        return next.run(request).await;
+    }
+    let started = Instant::now();
+    let http_method = request.method().as_str().to_owned();
+    let query = request.uri().query().map(str::to_owned);
+    let pairing = path.starts_with("/v1/pair");
+    let (parts, body) = request.into_parts();
+    let Ok(request_bytes) = axum::body::to_bytes(body, MAX_RPC).await else {
+        return (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            Json(json!({"error":"PAYLOAD_TOO_LARGE"})),
+        )
+            .into_response();
+    };
+    let request_json: Value = serde_json::from_slice(&request_bytes).unwrap_or(Value::Null);
+    let facts = RequestFacts::read(&request_json, query.as_deref());
+    let device_id = state
+        .authorize(&parts.headers)
+        .await
+        .map(|id| id.to_string())
+        .unwrap_or_default();
+    let name = if path == "/v1/rpc" && !facts.method.is_empty() {
+        format!("rpc {}", facts.method)
+    } else {
+        format!("{http_method} {path}")
+    };
+    let header = |name: &str| {
+        parts
+            .headers
+            .get(name)
+            .and_then(|value| value.to_str().ok())
+    };
+    let context = match (header("sentry-trace"), header(telemetry::TRACE_HEADER)) {
+        (Some(trace), baggage) => sentry::TransactionContext::continue_from_headers(
+            &name,
+            "http.server",
+            [("sentry-trace", trace)]
+                .into_iter()
+                .chain(header("baggage").map(|value| ("baggage", value)))
+                .chain(baggage.map(|value| (telemetry::TRACE_HEADER, value))),
+        ),
+        (None, Some(trace)) if telemetry::valid_trace_id(trace) => {
+            sentry::TransactionContext::new_with_trace_id(
+                &name,
+                "http.server",
+                trace.parse().unwrap_or_default(),
+            )
+        }
+        _ => sentry::TransactionContext::new(&name, "http.server"),
+    };
+    let transaction = sentry::start_transaction(context);
+    let trace_id = transaction.get_trace_context().trace_id.to_string();
+    let tags: Vec<(&'static str, String)> = vec![
+        ("trace_id", trace_id.clone()),
+        ("http.path", path.clone()),
+        ("rpc.method", facts.method.clone()),
+        ("rpc.request_id", facts.request_id.clone()),
+        ("target.id", facts.target_id.clone()),
+        ("thread.id", facts.thread_id.clone()),
+        ("device.id", device_id.clone()),
+    ];
+    for (key, value) in &tags {
+        if !value.is_empty() {
+            transaction.set_tag(key, value);
+        }
+    }
+    let hub = Arc::new(sentry::Hub::new_from_top(sentry::Hub::main()));
+    hub.configure_scope(|scope| {
+        scope.set_span(Some(transaction.clone().into()));
+        for (key, value) in &tags {
+            if !value.is_empty() {
+                scope.set_tag(key, value);
+            }
+        }
+    });
+    let request = axum::extract::Request::from_parts(parts, Body::from(request_bytes.clone()));
+    let response = next.run(request).bind_hub(hub.clone()).await;
+    let (mut parts, body) = response.into_parts();
+    let upgraded = parts.status == StatusCode::SWITCHING_PROTOCOLS;
+    let (response_bytes, upgraded_body) = if upgraded {
+        (Bytes::new(), Some(body))
+    } else {
+        (
+            axum::body::to_bytes(body, usize::MAX)
+                .await
+                .unwrap_or_default(),
+            None,
+        )
+    };
+    let status = parts.status;
+    let response_json: Value = serde_json::from_slice(&response_bytes).unwrap_or(Value::Null);
+    let code = answer_code(status, &response_json);
+    let elapsed = started.elapsed().as_millis() as u64;
+    let request_text = telemetry::body_text(&request_bytes, pairing, telemetry::MAX_LOG_BODY);
+    let response_text = telemetry::body_text(&response_bytes, pairing, telemetry::MAX_LOG_BODY);
+    let outcome = code.clone().unwrap_or_else(|| status.as_u16().to_string());
+    let rpc_part = if facts.method.is_empty() {
+        String::new()
+    } else {
+        format!(" rpc={}", facts.method)
+    };
+    let body_line =
+        format!("{http_method} {path}{rpc_part} -> {outcome} in {elapsed} ms trace={trace_id}");
+    let attributes = || -> telemetry::Attributes {
+        let mut attributes: telemetry::Attributes = tags
+            .iter()
+            .filter(|(_, value)| !value.is_empty())
+            .map(|(key, value)| (*key, value.clone().into()))
+            .collect();
+        attributes.extend([
+            ("http.method", http_method.clone().into()),
+            ("http.status", (status.as_u16() as u64).into()),
+            ("duration_ms", elapsed.into()),
+            ("rpc.code", code.clone().unwrap_or_default().into()),
+            ("gateway.build", GATEWAY_BUILD.into()),
+        ]);
+        attributes
+    };
+    let mut log_attributes = attributes();
+    log_attributes.push(("request.body", request_text.clone().into()));
+    log_attributes.push(("response.body", response_text.clone().into()));
+    let level = match (&code, status.as_u16()) {
+        (None, _) => sentry::protocol::LogLevel::Info,
+        (Some(_), 500..) => sentry::protocol::LogLevel::Error,
+        _ => sentry::protocol::LogLevel::Warn,
+    };
+    sentry::Hub::run(hub.clone(), || {
+        telemetry::log(level, body_line.clone(), log_attributes)
+    });
+    let mut crumb_data = attributes();
+    crumb_data.push((
+        "request.body",
+        telemetry::body_text(&request_bytes, pairing, telemetry::MAX_CRUMB_BODY).into(),
+    ));
+    crumb_data.push((
+        "response.body",
+        telemetry::body_text(&response_bytes, pairing, telemetry::MAX_CRUMB_BODY).into(),
+    ));
+    telemetry::breadcrumb(
+        "http",
+        body_line.clone(),
+        if code.is_some() {
+            sentry::Level::Warning
+        } else {
+            sentry::Level::Info
+        },
+        crumb_data,
+    );
+    transaction.set_data("request.body", request_text.clone().into());
+    transaction.set_data("response.body", response_text.clone().into());
+    transaction.set_data("http.status", (status.as_u16() as u64).into());
+    transaction.set_status(match status.as_u16() {
+        _ if code.is_none() => sentry::protocol::SpanStatus::Ok,
+        401 | 403 => sentry::protocol::SpanStatus::PermissionDenied,
+        404 => sentry::protocol::SpanStatus::NotFound,
+        400..=499 => sentry::protocol::SpanStatus::InvalidArgument,
+        503 => sentry::protocol::SpanStatus::Unavailable,
+        500.. => sentry::protocol::SpanStatus::InternalError,
+        _ => sentry::protocol::SpanStatus::Aborted,
+    });
+    if let Some(code) = &code {
+        let label = if facts.method.is_empty() {
+            path.clone()
+        } else {
+            facts.method.clone()
+        };
+        let mut event_tags = tags.clone();
+        event_tags.push(("rpc.code", code.clone()));
+        event_tags.push(("http.status", status.as_u16().to_string()));
+        sentry::Hub::run(hub.clone(), || {
+            telemetry::capture(
+                if status.as_u16() >= 500 {
+                    sentry::Level::Error
+                } else {
+                    sentry::Level::Warning
+                },
+                &format!("{label} -> {code}"),
+                vec!["rpc".into(), label.clone(), code.clone()],
+                event_tags,
+                vec![
+                    ("request.body", request_text.into()),
+                    ("response.body", response_text.into()),
+                    ("duration_ms", elapsed.into()),
+                ],
+            )
+        });
+    }
+    transaction.finish();
+    if let Ok(value) = HeaderValue::from_str(&trace_id) {
+        parts
+            .headers
+            .insert(HeaderName::from_static(telemetry::TRACE_HEADER), value);
+    }
+    match upgraded_body {
+        Some(body) => Response::from_parts(parts, body),
+        None => Response::from_parts(parts, Body::from(response_bytes)),
+    }
 }
 
 fn validate_listener(listener: &TlsListenerConfig) -> Result<()> {
@@ -762,6 +1014,30 @@ async fn run_gateway(
     targets: Vec<ProbeTarget>,
     directory: PathBuf,
 ) -> Result<()> {
+    let telemetry = telemetry::init(GATEWAY_BUILD);
+    let result = serve_gateway(listeners, targets, directory).await;
+    if let Err(error) = &result {
+        telemetry::capture(
+            sentry::Level::Fatal,
+            &format!("gateway stopped: {error:#}"),
+            vec![
+                "gateway-stopped".into(),
+                telemetry::template(&format!("{error:#}")),
+            ],
+            vec![],
+            vec![],
+        );
+    }
+    telemetry::flush();
+    drop(telemetry);
+    result
+}
+
+async fn serve_gateway(
+    listeners: Vec<TlsListenerConfig>,
+    targets: Vec<ProbeTarget>,
+    directory: PathBuf,
+) -> Result<()> {
     if listeners.is_empty() || listeners.len() > 16 {
         bail!("configure between 1 and 16 TLS listeners");
     }
@@ -802,10 +1078,11 @@ async fn run_gateway(
     }
     let targets = zed_control::apply_unit_from_environment(targets)?;
     let state = Gateway::load(directory, targets, route_origins, tls_identities)?;
+    telemetry::set_gateway_id(&state.0.persisted.lock().await.gateway_id.to_string());
     let admin = state.clone();
     tokio::spawn(async move {
         if let Err(error) = admin.admin_server().await {
-            eprintln!("admin socket stopped: {error:#}");
+            crate::report!("admin socket stopped: {error:#}");
         }
     });
     let notifications = state.clone();
@@ -828,9 +1105,10 @@ async fn run_gateway(
     let mut servers = JoinSet::new();
     for (listener, tls) in servers_to_start {
         let app = application(state.clone());
-        eprintln!(
+        crate::report!(
             "ZedLink route {} listening on https://{}",
-            listener.id, listener.bind
+            listener.id,
+            listener.bind
         );
         servers.spawn(async move {
             axum_server::bind_rustls(listener.bind, tls)
@@ -1351,7 +1629,7 @@ impl Gateway {
         if changed {
             match save(&self.0.directory, &next) {
                 Ok(()) => *persisted = next,
-                Err(error) => eprintln!("state save failed: {error:#}"),
+                Err(error) => crate::report!("state save failed: {error:#}"),
             }
         }
         result
@@ -1415,6 +1693,15 @@ impl Gateway {
     /// "Live but no data" phone can be diagnosed from the gateway journal.
     async fn probe(&self, target_id: Option<&str>, request: &Value) -> Result<Value> {
         let method = request["method"].as_str().unwrap_or("?");
+        // Calls made for a phone request are child spans of its trace and logged in full;
+        // background polling (no span) only reports failures.
+        let parent = sentry::configure_scope(|scope| scope.get_span());
+        let started = Instant::now();
+        let span = parent.as_ref().map(|parent| {
+            let span = parent.start_child("zed.probe", method);
+            span.set_data("target.id", target_id.unwrap_or("default").into());
+            span
+        });
         let result = self.probe_native(target_id, request).await;
         let failure = match &result {
             Ok(response) => response["error"]["code"]
@@ -1423,19 +1710,82 @@ impl Gateway {
                 .map(str::to_owned),
             Err(error) => Some(format!("{error:#}")),
         };
+        if let Some(span) = span {
+            let elapsed = started.elapsed().as_millis() as u64;
+            let trace_id = span.get_trace_context().trace_id.to_string();
+            let response_text = match &result {
+                Ok(response) => telemetry::value_text(response, telemetry::MAX_LOG_BODY),
+                Err(error) => format!("{error:#}"),
+            };
+            let request_text = telemetry::value_text(request, telemetry::MAX_LOG_BODY);
+            span.set_data(
+                "request.body",
+                telemetry::value_text(request, telemetry::MAX_CRUMB_BODY).into(),
+            );
+            span.set_data(
+                "response.body",
+                response_text
+                    .chars()
+                    .take(telemetry::MAX_CRUMB_BODY)
+                    .collect::<String>()
+                    .into(),
+            );
+            span.set_status(if failure.is_some() {
+                sentry::protocol::SpanStatus::InternalError
+            } else {
+                sentry::protocol::SpanStatus::Ok
+            });
+            let outcome = failure.clone().unwrap_or_else(|| "ok".into());
+            telemetry::log(
+                if failure.is_some() {
+                    sentry::protocol::LogLevel::Warn
+                } else {
+                    sentry::protocol::LogLevel::Info
+                },
+                format!(
+                    "zed {method} target={} -> {outcome} in {elapsed} ms trace={trace_id}",
+                    target_id.unwrap_or("default")
+                ),
+                vec![
+                    ("source", "zed.probe".into()),
+                    ("zed.method", method.to_owned().into()),
+                    (
+                        "target.id",
+                        target_id.unwrap_or("default").to_owned().into(),
+                    ),
+                    ("rpc.code", failure.clone().unwrap_or_default().into()),
+                    ("duration_ms", elapsed.into()),
+                    ("request.body", request_text.into()),
+                    ("response.body", response_text.into()),
+                ],
+            );
+            span.finish();
+        }
         if let Some(failure) = failure {
-            self.log_failure(&format!(
-                "probe {method} target={} failed: {failure}",
-                target_id.unwrap_or("default")
-            ));
+            // Inside a phone request its own issue and log already carry this failure.
+            self.log_failure(
+                &format!(
+                    "probe {method} target={} failed: {failure}",
+                    target_id.unwrap_or("default")
+                ),
+                parent.is_none(),
+            );
         }
         result
     }
 
-    fn log_failure(&self, line: &str) {
+    /// Journal line (deduplicated); with `report` also a GlitchTip log and issue.
+    fn log_failure(&self, line: &str, report: bool) {
+        let emit = |line: &str| {
+            if report {
+                telemetry::line(line.to_owned());
+            } else {
+                eprintln!("{line}");
+            }
+        };
         let now = Instant::now();
         let Ok(mut log) = self.0.failure_log.lock() else {
-            eprintln!("{line}");
+            emit(line);
             return;
         };
         if log.len() > 512 {
@@ -1449,7 +1799,7 @@ impl Gateway {
         }
         log.insert(line.to_owned(), now);
         drop(log);
-        eprintln!("{line}");
+        emit(line);
     }
 
     async fn probe_native(&self, target_id: Option<&str>, request: &Value) -> Result<Value> {
@@ -1531,7 +1881,7 @@ impl Gateway {
             let state = self.clone();
             tokio::spawn(async move {
                 if let Err(error) = state.admin_command(stream).await {
-                    eprintln!("admin command failed: {error:#}");
+                    crate::report!("admin command failed: {error:#}");
                 }
             });
         }
@@ -2276,7 +2626,7 @@ async fn pair_invite(State(state): State<Gateway>, headers: HeaderMap) -> impl I
         );
     }
     let response = state.start_pairing(PairingKind::Decimal).await;
-    eprintln!("pairing invite opened by device {device_id}");
+    crate::report!("pairing invite opened by device {device_id}");
     (StatusCode::OK, Json(response))
 }
 
@@ -2543,7 +2893,7 @@ async fn pairing_event_stream(
         }
     }
     if let Err(error) = socket.close().await {
-        eprintln!("pairing event stream close failed: {error}");
+        crate::report!("pairing event stream close failed: {error}");
     }
 }
 
@@ -3476,14 +3826,14 @@ async fn event_stream(
         }
     };
     let thread: String = query.thread_id.chars().take(8).collect();
-    eprintln!(
+    crate::report!(
         "event stream thread={thread} target={} after_sequence={sequence} closed: {reason}",
         query.target_id.as_deref().unwrap_or("default")
     );
     if let Err(error) = socket.close().await {
         // The phone usually drops the socket first; that is not a gateway failure.
         if !reason.starts_with("client") {
-            eprintln!("event stream close failed: {error}");
+            crate::report!("event stream close failed: {error}");
         }
     }
 }

@@ -470,7 +470,7 @@ impl Database {
         match open(&directory.join("zedlink.sqlite")) {
             Ok(connection) => Self(Some(Arc::new(std::sync::Mutex::new(connection)))),
             Err(error) => {
-                eprintln!("history database unavailable: {error:#}");
+                crate::report!("history database unavailable: {error:#}");
                 Self(None)
             }
         }
@@ -499,11 +499,11 @@ impl Database {
         match result {
             Ok(Ok(value)) => Some(value),
             Ok(Err(error)) => {
-                eprintln!("history database error: {error}");
+                crate::report!("history database error: {error}");
                 None
             }
             Err(error) => {
-                eprintln!("history database task failed: {error}");
+                crate::report!("history database task failed: {error}");
                 None
             }
         }

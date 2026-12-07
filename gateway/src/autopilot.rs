@@ -1696,7 +1696,7 @@ impl Gateway {
             }
             let now = now_seconds();
             if let Some(until) = woke_up_quiet_until(clocks, (now, Instant::now())) {
-                eprintln!(
+                crate::report!(
                     "autopilot: the machine slept; no sends until {}",
                     local_clock(until)
                 );
@@ -1753,7 +1753,7 @@ impl Gateway {
                 format!("{action} {detail}")
             }
         };
-        eprintln!(
+        crate::report!(
             "autopilot: {} {} thread {} in {}: {outcome_label}",
             job.kind,
             job.reason,
@@ -1941,7 +1941,7 @@ impl Gateway {
                 Err(_) => {}
             }
         }
-        eprintln!(
+        crate::report!(
             "autopilot: message not seen in thread {} in {}",
             job.thread_id.get(..8).unwrap_or(&job.thread_id),
             job_place(&last),

@@ -302,11 +302,11 @@ impl Gateway {
         }
         match start_unit(&unit).await {
             Ok(()) => {
-                eprintln!("zed control: started {unit} for target {}", target.id);
+                crate::report!("zed control: started {unit} for target {}", target.id);
                 (StatusCode::OK, Ok(json!({"started": true})))
             }
             Err(error) => {
-                eprintln!("zed control: start {unit} failed: {error:#}");
+                crate::report!("zed control: start {unit} failed: {error:#}");
                 (StatusCode::BAD_GATEWAY, Err(error_value("START_FAILED")))
             }
         }
@@ -346,8 +346,8 @@ impl Gateway {
         tokio::spawn(async move {
             let outcome = state.restart_zed(&target, &unit, check).await;
             match &outcome {
-                Ok(()) => eprintln!("zed control: restarted {unit} for target {}", target.id),
-                Err(error) => eprintln!("zed control: restart {unit} failed: {error:#}"),
+                Ok(()) => crate::report!("zed control: restarted {unit} for target {}", target.id),
+                Err(error) => crate::report!("zed control: restart {unit} failed: {error:#}"),
             }
             if let Ok(mut restarts) = state.0.zed_restarts.lock() {
                 restarts.remove(&target.id);
@@ -435,7 +435,7 @@ impl Gateway {
                 let check = self.check_bridge(&target).await;
                 if check.state != BridgeState::Hung {
                     if notified.remove(&target.id) {
-                        eprintln!(
+                        crate::report!(
                             "zed watchdog: target {} is {}",
                             target.id,
                             check.state.label()
@@ -450,7 +450,7 @@ impl Gateway {
                 if since.elapsed() < HUNG_AFTER || notified.contains(&target.id) {
                     continue;
                 }
-                eprintln!(
+                crate::report!(
                     "zed watchdog: target {} has not answered for {}s",
                     target.id,
                     since.elapsed().as_secs()

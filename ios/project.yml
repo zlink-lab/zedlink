@@ -12,19 +12,34 @@ settings:
     # validation requires both to match. CI sets CURRENT_PROJECT_VERSION to the run number.
     MARKETING_VERSION: "0.2.0"
     CURRENT_PROJECT_VERSION: "1"
+    # The app's bundle id and profile. ios-testflight.yml sets these two on the command line (not
+    # PRODUCT_BUNDLE_IDENTIFIER / PROVISIONING_PROFILE_SPECIFIER, which would also hit the Swift
+    # package targets); project-share.yml overrides the bundle id.
+    ZLINK_APP_BUNDLE_ID: dev.zedlink.app
+    ZLINK_APP_PROFILE: ""
+# Crash, error, trace and log reporting to our GlitchTip (wiki/Telemetry.md). The app only: the
+# share extension compiles GatewayClient.swift but no Sentry code (TelemetrySupport.swift is SDK-free).
+packages:
+  Sentry:
+    url: https://github.com/getsentry/sentry-cocoa
+    exactVersion: 8.58.4
 targets:
   ZedLink:
     type: application
     platform: iOS
     sources:
       - ZedLink
+    dependencies:
+      - package: Sentry
+        product: Sentry
     scheme:
       testTargets:
         - ZedLinkTests
         - ZedLinkUITests
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: dev.zedlink.app
+        PRODUCT_BUNDLE_IDENTIFIER: $(ZLINK_APP_BUNDLE_ID)
+        PROVISIONING_PROFILE_SPECIFIER: $(ZLINK_APP_PROFILE)
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         GENERATE_INFOPLIST_FILE: YES
         INFOPLIST_KEY_CFBundleDisplayName: ZedLink

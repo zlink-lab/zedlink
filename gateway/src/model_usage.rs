@@ -302,7 +302,7 @@ pub(super) fn scan(
         files.sort();
         for path in files {
             if let Err(error) = scan_file(connection, *agent, &path) {
-                eprintln!("model usage: a log could not be read: {error:#}");
+                crate::report!("model usage: a log could not be read: {error:#}");
             }
         }
     }
@@ -443,8 +443,8 @@ impl Gateway {
             .await;
             match result {
                 Ok(Ok(())) => {}
-                Ok(Err(error)) => eprintln!("model usage scan failed: {error:#}"),
-                Err(error) => eprintln!("model usage task failed: {error}"),
+                Ok(Err(error)) => crate::report!("model usage scan failed: {error:#}"),
+                Err(error) => crate::report!("model usage task failed: {error}"),
             }
         }
     }
@@ -456,11 +456,11 @@ impl Gateway {
         match result {
             Ok(Ok(value)) => Some(value),
             Ok(Err(error)) => {
-                eprintln!("model usage database error: {error}");
+                crate::report!("model usage database error: {error}");
                 None
             }
             Err(error) => {
-                eprintln!("model usage task failed: {error}");
+                crate::report!("model usage task failed: {error}");
                 None
             }
         }

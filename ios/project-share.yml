@@ -32,6 +32,8 @@ targets:
       # Networking, models, keychain/App Group and uploads shared with the app.
       - path: ZedLink/SharedSupport.swift
       - path: ZedLink/GatewayClient.swift
+      # Trace headers for GatewayClient; no Sentry SDK in the extension.
+      - path: ZedLink/TelemetrySupport.swift
       - path: ZedLink/Models.swift
       - path: ZedLink/ProjectUploader.swift
     settings:
