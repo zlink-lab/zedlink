@@ -3826,10 +3826,16 @@ async fn event_stream(
         }
     };
     let thread: String = query.thread_id.chars().take(8).collect();
-    crate::report!(
+    let text = format!(
         "event stream thread={thread} target={} after_sequence={sequence} closed: {reason}",
         query.target_id.as_deref().unwrap_or("default")
     );
+    // The phone sleeps, changes network or closes the screen: a reset socket is routine.
+    if reason.starts_with("client") {
+        crate::telemetry::note(text);
+    } else {
+        crate::telemetry::line(text);
+    }
     if let Err(error) = socket.close().await {
         // The phone usually drops the socket first; that is not a gateway failure.
         if !reason.starts_with("client") {

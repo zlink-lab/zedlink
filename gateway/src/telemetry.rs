@@ -244,18 +244,7 @@ pub fn line(text: String) {
     if !enabled() {
         return;
     }
-    let lower = text.to_ascii_lowercase();
-    let failure = [
-        "fail",
-        "error",
-        "unavailable",
-        "stopped",
-        "postponed",
-        "could not",
-        "invalid",
-    ]
-    .iter()
-    .any(|word| lower.contains(word));
+    let failure = is_failure(&text);
     let level = if failure {
         LogLevel::Warn
     } else {
@@ -272,6 +261,34 @@ pub fn line(text: String) {
             vec![("template", template.into())],
         );
     }
+}
+
+/// A status line about something expected (the phone dropped its socket): journal + info log,
+/// never an issue, even if the text quotes an error from the other side.
+pub fn note(text: String) {
+    eprintln!("{text}");
+    if enabled() {
+        log(
+            LogLevel::Info,
+            text,
+            vec![("source", "gateway.line".into())],
+        );
+    }
+}
+
+fn is_failure(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    [
+        "fail",
+        "error",
+        "unavailable",
+        "stopped",
+        "postponed",
+        "could not",
+        "invalid",
+    ]
+    .iter()
+    .any(|word| lower.contains(word))
 }
 
 /// `eprintln!` replacement: journal line + GlitchTip log (+ issue for failures).
