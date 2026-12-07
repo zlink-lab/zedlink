@@ -19,13 +19,25 @@ import java.time.Instant
  */
 class ConversationTalk {
     /** Some session controls (settings, queue, inputs…) did not load; the conversation is live. */
-    var controlsIssue by mutableStateOf("")
+    var controlsIssue: String
+        get() = controlsIssueState
+        set(value) {
+            if (value.isNotBlank() && value != controlsIssueState) ErrorLog.recordNotice("управление тредом", value)
+            controlsIssueState = value
+        }
+    private var controlsIssueState by mutableStateOf("")
     /** `thread.open` is loading this thread in Zed. */
     var recoveringThreadId by mutableStateOf<String?>(null)
     /** `PROJECT_NOT_OPEN`: a closed SSH project cannot be read until Zed opens it. */
     var projectNotOpen by mutableStateOf(false)
     var workspaceProgress by mutableStateOf<String?>(null)
-    var workspaceIssue by mutableStateOf("")
+    var workspaceIssue: String
+        get() = workspaceIssueState
+        set(value) {
+            if (value.isNotBlank() && value != workspaceIssueState) ErrorLog.recordNotice("проект", value)
+            workspaceIssueState = value
+        }
+    private var workspaceIssueState by mutableStateOf("")
     /** Saved copies for the current gateway + target. */
     var cachedConversations by mutableStateOf<List<CachedConversation>>(emptyList())
     var lastSnapshotAt by mutableStateOf<Instant?>(null)

@@ -107,6 +107,8 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
         state.profile?.let { profile -> TextButton(onClick = { removing = profile }) { Text("Remove local access", color = MaterialTheme.colorScheme.error) } }
         UpdateSettings(model.updates)
         SettingsSection("Support")
+        val errors = remember(ErrorLog.revision) { ErrorLog.count }
+        TextButton(onClick = { ErrorLog.showing = true }) { Text(if (errors > 0) "Ошибки ($errors)" else "Ошибки") }
         DiagnosticsSwitch()
         TextButton(onClick = { help = true }) { Text("Help & about") }
         Spacer(Modifier.height(16.dp))

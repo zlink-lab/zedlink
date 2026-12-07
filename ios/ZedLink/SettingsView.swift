@@ -7,6 +7,7 @@ struct SettingsView: View {
     /// Set by "Manage connections" anywhere in the app; opens Connections inside Settings.
     @Binding var showingConnections: Bool
     @ObservedObject private var notifications = ApprovalNotifications.shared
+    @ObservedObject private var errorLog = ErrorLog.shared
     @AppStorage("zedlink.appearance") private var appearance = "dark"
     @AppStorage(DictationLanguage.storageKey) private var dictationLanguage = "system"
     @AppStorage(Telemetry.enabledKey) private var diagnostics = true
@@ -52,6 +53,9 @@ struct SettingsView: View {
                 }
                 VersionsSection()
                 Section {
+                    NavigationLink { ErrorLogView(closable: false) } label: {
+                        LabeledContent("Ошибки", value: errorLog.entries.isEmpty ? "нет" : "\(errorLog.entries.count)")
+                    }.accessibilityIdentifier("settings-error-log")
                     NavigationLink("Help & about") { SettingsHelpView() }
                 }
             }.settingsList().navigationTitle("Settings").navigationBarTitleDisplayMode(.inline)

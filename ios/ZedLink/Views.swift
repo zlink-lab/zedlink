@@ -1049,6 +1049,10 @@ private struct SessionRow: View {
                         .multilineTextAlignment(.leading)
                 }
                 .accessibilityHint("Retries loading approvals, queue and agent settings; the conversation is live")
+                .contextMenu {
+                    Button { UIPasteboard.general.string = session.controlsIssue } label: { Label("Копировать", systemImage: "doc.on.doc") }
+                    Button { ErrorLog.shared.showing = true } label: { Label("Все ошибки", systemImage: "list.bullet.rectangle") }
+                }
             }
             if let snapshot = session.snapshot, snapshot.threadID == threadID, snapshot.isBusy {
                 agentProgress

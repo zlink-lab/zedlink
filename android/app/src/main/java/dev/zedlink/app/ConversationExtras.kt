@@ -35,6 +35,7 @@ import kotlinx.coroutines.withContext
     if (talk.controlsIssue.isNotBlank() && state.snapshot?.threadId == id) Row(Modifier.fillMaxWidth().padding(start = 12.dp, end = 4.dp),
         verticalAlignment = Alignment.CenterVertically) {
         Text("Часть управления тредом не загрузилась. Разговор работает.", color = Muted, fontSize = 12.sp, modifier = Modifier.weight(1f))
+        TextButton(onClick = { ErrorLog.showing = true }) { Text("Подробнее") }
         TextButton(onClick = { model.refreshSessionControls() }) { Text("Повторить") }
     }
     val cached = talk.cached(id)

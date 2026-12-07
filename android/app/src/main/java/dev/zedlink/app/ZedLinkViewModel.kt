@@ -109,13 +109,18 @@ internal fun terminalDraftKey(state: AppState) = "draft.${state.profile?.gateway
 class ZedLinkViewModel(application: Application) : AndroidViewModel(application) {
     private val terminalPreferences = application.getSharedPreferences("zedlink-terminal", 0)
     private val stateHolder = mutableStateOf(AppState())
-    /** Every change passes here, so errors shown to the user are reported in one place (Telemetry.kt). */
+    /**
+     * Every change passes here, so errors shown to the user are reported in one place (Telemetry.kt)
+     * and also go to the error journal (`ErrorLog`).
+     */
     var state: AppState
         get() = stateHolder.value
         private set(value) {
             val previous = stateHolder.value
             stateHolder.value = value
             reportStateChange(previous, value)
+            if (value.issue.isNotBlank() && value.issue != previous.issue) ErrorLog.recordNotice("экран", value.issue)
+            if (value.connectionIssue.isNotBlank() && value.connectionIssue != previous.connectionIssue) ErrorLog.recordNotice("подключение", value.connectionIssue)
         }
     var notificationRevision by mutableStateOf(0)
         private set
@@ -259,6 +264,7 @@ class ZedLinkViewModel(application: Application) : AndroidViewModel(application)
     }
 
     init {
+        ErrorLog.attach(application)
         // Remember which of a profile's two addresses worked, so the next launch starts there.
         EndpointSelection.onChange = { profileId, endpoint ->
             viewModelScope.launch(Dispatchers.Main) { rememberWorkingEndpoint(profileId, endpoint) }

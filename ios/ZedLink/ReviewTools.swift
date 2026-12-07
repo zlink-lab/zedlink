@@ -58,6 +58,10 @@ struct SessionIssueBanner: View {
             }.padding(.leading, 12).padding(.trailing, 4).padding(.vertical, 6)
                 .background(ZLTheme.surface)
                 .accessibilityIdentifier("session-error")
+                .contextMenu {
+                    Button { UIPasteboard.general.string = session.issue } label: { Label("Копировать", systemImage: "doc.on.doc") }
+                    Button { ErrorLog.shared.showing = true } label: { Label("Все ошибки", systemImage: "list.bullet.rectangle") }
+                }
         }
     }
 }
