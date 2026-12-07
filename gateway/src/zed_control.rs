@@ -14,6 +14,10 @@ const HUNG_AFTER: Duration = Duration::from_secs(60);
 const QUIT_WAIT: Duration = Duration::from_secs(15);
 const TERM_WAIT: Duration = Duration::from_secs(6);
 const START_WAIT: Duration = Duration::from_secs(60);
+/// `systemctl start` returns only after the previous stop job ends, and that job also stops
+/// agent commands left in the unit's scopes (up to their `TimeoutStopSec`, 45 s by default).
+const START_JOB_LIMIT: Duration = Duration::from_secs(3 * 60);
+const SYSTEMCTL_LIMIT: Duration = Duration::from_secs(30);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum BridgeState {
@@ -34,6 +38,7 @@ impl BridgeState {
     }
 }
 
+#[derive(Clone)]
 pub(super) struct BridgeCheck {
     pub(super) state: BridgeState,
     pub(super) pid: Option<i32>,
@@ -126,8 +131,12 @@ async fn wait_for_exit(pid: i32, limit: Duration) -> bool {
 }
 
 pub(super) async fn systemctl(verb: &str, unit: &str) -> Result<(bool, String)> {
+    systemctl_within(verb, unit, SYSTEMCTL_LIMIT).await
+}
+
+async fn systemctl_within(verb: &str, unit: &str, limit: Duration) -> Result<(bool, String)> {
     let output = tokio::time::timeout(
-        Duration::from_secs(30),
+        limit,
         Command::new("systemctl")
             .args(["--user", verb, "--", unit])
             .output(),
@@ -297,8 +306,35 @@ impl Gateway {
         if self.restart_in_progress(&target.id) {
             return (StatusCode::CONFLICT, Err(error_value("BUSY")));
         }
-        if self.check_bridge(target).await.state != BridgeState::Down {
+        let check = self.check_bridge(target).await;
+        if check.state != BridgeState::Down {
             return (StatusCode::OK, Ok(json!({"already_running": true})));
+        }
+        if self.has_staged_update() {
+            // Swap in the staged release first; the phone and autopilot wait for the bridge.
+            {
+                let Ok(mut restarts) = self.0.zed_restarts.lock() else {
+                    return (StatusCode::CONFLICT, Err(error_value("BUSY")));
+                };
+                if !restarts.insert(target.id.clone()) {
+                    return (StatusCode::CONFLICT, Err(error_value("BUSY")));
+                }
+            }
+            let state = self.clone();
+            let target = target.clone();
+            tokio::spawn(async move {
+                let outcome = state.restart_zed(&target, &unit, check).await;
+                if let Err(error) = outcome {
+                    eprintln!("zed control: start {unit} failed: {error:#}");
+                }
+                if let Ok(mut restarts) = state.0.zed_restarts.lock() {
+                    restarts.remove(&target.id);
+                }
+            });
+            return (
+                StatusCode::OK,
+                Ok(json!({"started": true, "updating": true})),
+            );
         }
         match start_unit(&unit).await {
             Ok(()) => {
@@ -363,6 +399,11 @@ impl Gateway {
         unit: &str,
         check: BridgeCheck,
     ) -> Result<()> {
+        // A release waiting for an idle moment is installed by this restart: the user asked
+        // for a fresh Zed, so bringing the old build back would only postpone the update.
+        if let Some(outcome) = self.start_with_staged_update(target, check.clone()).await {
+            return outcome;
+        }
         self.stop_zed(target, check).await?;
         start_unit(unit).await?;
         self.wait_for_bridge(target, START_WAIT).await
@@ -483,7 +524,9 @@ impl Gateway {
 pub(super) async fn start_unit(unit: &str) -> Result<()> {
     // A unit whose Zed was killed is "failed"; start would refuse it otherwise.
     systemctl("reset-failed", unit).await.ok();
-    let (started, _) = systemctl("start", unit).await?;
+    let (started, _) = systemctl_within("start", unit, START_JOB_LIMIT)
+        .await
+        .with_context(|| format!("systemctl --user start {unit} did not finish"))?;
     if !started {
         bail!("systemctl --user start {unit} failed");
     }
