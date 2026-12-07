@@ -82,3 +82,10 @@ curl -H "Authorization: Bearer $TOK" 'https://sen.m42.cx/api/0/organizations/m42
 ```
 
 Logs are searched by text, so every log line ends with `trace=<trace_id>`.
+
+## Triage skill for agents
+
+`.claude/skills/glitchtip-fix/` (Claude Code skill, `/glitchtip-fix`): reads open issues, events, traces and logs
+through the API (`scripts/gt.sh`), finds the cause, fixes it, commits to local `main` without pushing, then comments
+the commit on the issue and resolves it. Tokens come from `GLITCHTIP_TOKEN_RO`/`GLITCHTIP_TOKEN_RW` or
+`$GLITCHTIP_KEYS` (never from the repository).
