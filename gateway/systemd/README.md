@@ -93,6 +93,26 @@ A Zed unpacked by hand has no `~/.local/zed.app/.zlink-release`, so the first ru
 newest release even if it is the one already installed (one extra restart, once). Env:
 `ZEDLINK_ZED_APP` (default `~/.local/zed.app`), `ZEDLINK_ZED_UPDATE_DIR`.
 
+## Idle projects and an oversized Zed
+
+Zed keeps every project it opened loaded until it quits (file index, language and context
+servers, agent connections, threads), so projects opened from the phone or by the autopilot
+pile up. Every 5 minutes the gateway reads `workspace.list` and unloads (`workspace.close`,
+Zed `zlink.17` or newer, `allow_workspace_control`) each project idle for
+`ZEDLINK_IDLE_PROJECT_HOURS` (default 6). Idle means: not displayed in any window, no thread
+working, queued or waiting for an approval or input, no running terminal (a remote shell
+always counts), no unsaved file, and no autopilot job for one of its threads within 30 minutes.
+Idle time runs from the later of the last time a window displayed it, its opening and its
+threads' last update. The bridge checks all of it again before closing. The project stays in
+Zed's sidebar and on the phone (`open: false`); opening it there, `workspace.open` or
+`thread.open` loads it back. Its Claude/Codex sessions end and resume when a thread is opened.
+The journal shows each unload: `idle projects: unloaded <name> (<host>), idle 7.2 h`.
+
+Safety net: between 03:00 and 06:00 local time a Zed holding more than
+`ZEDLINK_ZED_MEMORY_LIMIT_GIB` (default 8; RAM + swap of the Zed process) is restarted through
+`ZEDLINK_ZED_UNIT` once per night, after 10 minutes in which nothing ran or waited (the same
+check as an update), with a push. `0` turns either feature off.
+
 ## Second address: Yggdrasil mesh
 
 The same gateway (same `gateway_id`, same pairing) can also listen on its Yggdrasil address

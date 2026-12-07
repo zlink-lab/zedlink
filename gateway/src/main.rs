@@ -46,6 +46,7 @@ mod autopilot;
 mod codex_status;
 mod db;
 mod feed;
+mod idle_projects;
 mod limits;
 mod metrics;
 mod model_usage;
@@ -813,6 +814,8 @@ async fn run_gateway(
     tokio::spawn(async move { watchdog.zed_watchdog().await });
     let updater = state.clone();
     tokio::spawn(async move { updater.zed_update_loop().await });
+    let unloader = state.clone();
+    tokio::spawn(async move { unloader.idle_projects_loop().await });
     let limits = state.clone();
     tokio::spawn(async move { limits.limits_poller().await });
     let autopilot = state.clone();

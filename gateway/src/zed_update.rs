@@ -175,7 +175,7 @@ impl Gateway {
     }
 
     /// What keeps the staged release from being installed right now, if anything.
-    async fn update_blocker(&self, target: &ProbeTarget) -> Option<&'static str> {
+    pub(super) async fn update_blocker(&self, target: &ProbeTarget) -> Option<&'static str> {
         let request = |method: &str, params: Value| json!({"version": 1, "request_id": Uuid::new_v4().to_string(), "method": method, "params": params});
         let Ok(list) = self
             .probe(Some(&target.id), &request("thread.list", json!({})))

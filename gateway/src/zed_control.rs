@@ -357,7 +357,7 @@ impl Gateway {
         (StatusCode::OK, Ok(json!({"accepted": true})))
     }
 
-    async fn restart_zed(
+    pub(super) async fn restart_zed(
         &self,
         target: &ProbeTarget,
         unit: &str,
