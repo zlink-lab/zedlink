@@ -1,12 +1,14 @@
 #!/usr/bin/env bash
 # Everything GlitchTip has for one trace id: issues (tag trace_id) and log lines (app + gateway + Zed calls).
 # Usage: tools/zlink-trace.sh <trace_id> [hours=72]
-# Token: $GLITCHTIP_TOKEN, or token=… from $GLITCHTIP_TOKEN_FILE (default: the m42 read-only token).
+# Token: $GLITCHTIP_TOKEN_RO, or GLITCHTIP_TOKEN_RO=… from .env in the repository root.
 set -euo pipefail
 trace=${1:?usage: zlink-trace.sh <trace_id> [hours]}
 trace=${trace//-/}
 base=${GLITCHTIP_URL:-https://sen.m42.cx}
-token=${GLITCHTIP_TOKEN:-$(sed -n 's/^token=//p' "${GLITCHTIP_TOKEN_FILE:-/prj/m42cx-network/keys/glitchtip-api-token-readonly}")}
+root=$(git -C "$(dirname "$0")" rev-parse --show-toplevel)
+token=${GLITCHTIP_TOKEN_RO:-$(sed -n 's/^GLITCHTIP_TOKEN_RO=//p' "$root/.env" 2>/dev/null)}
+: "${token:?GLITCHTIP_TOKEN_RO missing: add it to $root/.env (see .env.example)}"
 get() { curl -fsS -H "Authorization: Bearer $token" "$base/api/0/$1"; }
 
 echo "== issues with trace_id:$trace"

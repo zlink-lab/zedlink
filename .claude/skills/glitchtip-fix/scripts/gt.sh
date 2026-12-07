@@ -2,13 +2,20 @@
 # GlitchTip (Sentry-compatible API) helper for the glitchtip-fix skill.
 # Reads use the read-only token, writes the full one. Tokens are never printed.
 set -euo pipefail
+# Tokens and settings come from .env in the repository root (gitignored; see .env.example).
+# Variables already set in the environment win over .env.
+ROOT=$(git -C "$(dirname "$0")" rev-parse --show-toplevel)
+if [ -f "$ROOT/.env" ]; then
+  while IFS='=' read -r key value; do
+    case "$key" in GLITCHTIP_*) [ -n "${!key:-}" ] || export "$key=${value%$'\r'}" ;; esac
+  done < <(grep -E '^GLITCHTIP_[A-Z_]+=' "$ROOT/.env")
+fi
 BASE=${GLITCHTIP_URL:-https://sen.m42.cx}/api/0
 ORG=${GLITCHTIP_ORG:-m42}
 PROJECT=${GLITCHTIP_PROJECT:-zed}
 PROJECT_ID=${GLITCHTIP_PROJECT_ID:-2}
-KEYS=${GLITCHTIP_KEYS:-/prj/m42cx-network/keys}
-ro() { if [ -n "${GLITCHTIP_TOKEN_RO:-}" ]; then echo "$GLITCHTIP_TOKEN_RO"; else sed -n 's/^token=//p' "$KEYS/glitchtip-api-token-readonly"; fi; }
-rw() { if [ -n "${GLITCHTIP_TOKEN_RW:-}" ]; then echo "$GLITCHTIP_TOKEN_RW"; else sed -n 's/^token=//p' "$KEYS/glitchtip-api-token-full"; fi; }
+ro() { echo "${GLITCHTIP_TOKEN_RO:?GLITCHTIP_TOKEN_RO missing: add it to $ROOT/.env (see .env.example)}"; }
+rw() { echo "${GLITCHTIP_TOKEN_RW:?GLITCHTIP_TOKEN_RW missing: add it to $ROOT/.env (see .env.example)}"; }
 get() { curl -fsS -H "Authorization: Bearer $(ro)" "$BASE/$1"; }
 put() { curl -fsS -X PUT -H "Authorization: Bearer $(rw)" -H 'Content-Type: application/json' "$BASE/$1" -d "$2"; }
 post() { curl -fsS -X POST -H "Authorization: Bearer $(rw)" -H 'Content-Type: application/json' "$BASE/$1" -d "$2"; }

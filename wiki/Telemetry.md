@@ -75,7 +75,7 @@ Error issues are grouped by fingerprint `["rpc", <method>, <code>]` (requests) o
 ## Looking things up
 
 ```bash
-TOK=$(sed -n 's/^token=//p' /prj/m42cx-network/keys/glitchtip-api-token-readonly)
+TOK=$(sed -n 's/^GLITCHTIP_TOKEN_RO=//p' .env)
 tools/zlink-trace.sh <trace_id>        # issues + logs of one trace
 curl -H "Authorization: Bearer $TOK" 'https://sen.m42.cx/api/0/projects/m42/zed/issues/?query=rpc.method:thread.send'
 curl -H "Authorization: Bearer $TOK" 'https://sen.m42.cx/api/0/organizations/m42/logs/?project=2&query=<trace_id>'
@@ -87,5 +87,5 @@ Logs are searched by text, so every log line ends with `trace=<trace_id>`.
 
 `.claude/skills/glitchtip-fix/` (Claude Code skill, `/glitchtip-fix`): reads open issues, events, traces and logs
 through the API (`scripts/gt.sh`), finds the cause, fixes it, commits to local `main` without pushing, then comments
-the commit on the issue and resolves it. Tokens come from `GLITCHTIP_TOKEN_RO`/`GLITCHTIP_TOKEN_RW` or
-`$GLITCHTIP_KEYS` (never from the repository).
+the commit on the issue and resolves it. Tokens come from `.env` in the repository root
+(`GLITCHTIP_TOKEN_RO`, `GLITCHTIP_TOKEN_RW`; gitignored, template in `.env.example`).

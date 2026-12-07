@@ -12,8 +12,9 @@ Android- и iOS-приложение. Формат данных (теги, trace
 ## Инструмент
 
 Все запросы делай через `.claude/skills/glitchtip-fix/scripts/gt.sh` (из корня репозитория). Чтение идёт read-only токеном, запись полным.
-Токены лежат в `$GLITCHTIP_KEYS/glitchtip-api-token-{readonly,full}` (по умолчанию `/prj/m42cx-network/keys`, строка `token=…`)
-или передаются переменными `GLITCHTIP_TOKEN_RO` / `GLITCHTIP_TOKEN_RW`. В репозитории токенов нет и быть не должно.
+Токены и настройки скрипт берёт из `.env` в корне репозитория (`GLITCHTIP_TOKEN_RO`, `GLITCHTIP_TOKEN_RW`, образец — `.env.example`).
+`.env` в `.gitignore`, токены в git не попадают; переменные окружения с теми же именами важнее `.env`.
+Если `.env` нет, попроси пользователя создать его по `.env.example`.
 **Никогда не печатай токены** и не передавай их никуда, кроме `sen.m42.cx`.
 
 ```bash
@@ -34,7 +35,7 @@ $GT reopen <id> [id…]                      # вернуть в unresolved
 
 ### Сырой API (если скрипта не хватает)
 
-Заголовок `Authorization: Bearer <token>`, база `https://sen.m42.cx/api/0`. Всё ниже проверено 2026-12-07:
+Заголовок `Authorization: Bearer <token>` (токен из `.env`), база `https://sen.m42.cx/api/0`. Всё ниже проверено 2026-12-07:
 
 | Что | Запрос |
 |---|---|
