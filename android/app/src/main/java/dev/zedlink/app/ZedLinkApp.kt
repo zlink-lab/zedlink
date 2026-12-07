@@ -254,7 +254,8 @@ private fun ConversationScreen(state: AppState, model: ZedLinkViewModel) {
         }, { showCommands = false; pasteImage() }, { model.refresh(); showCommands = false },
             attachFile = { showCommands = false; filePicker.launch("*/*") },
             templates = composerScope?.let { { showCommands = false; showSnippets = true } }) { model.insertCommand(it); chosenSlashDraft = model.state.draft; showCommands = false }
-        if (state.delivery.isNotBlank() && (!state.live || state.sending || state.delivery.startsWith("Delivery unknown"))) Text(state.delivery, color = Warning, fontSize = 11.sp,
+        if (model.hasPendingDelivery && !state.sending) PendingDeliveryBar(state, model)
+        else if (state.delivery.isNotBlank() && (!state.live || state.sending || state.delivery.startsWith("Delivery unknown"))) Text(state.delivery, color = Warning, fontSize = 11.sp,
             modifier = Modifier.fillMaxWidth().background(Surface).padding(8.dp))
         SharedInboxBar(model)
         model.autopilotNote?.let { note -> AutopilotNoteRow(note, model::dismissAutopilotNote) }

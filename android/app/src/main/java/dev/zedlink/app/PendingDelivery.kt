@@ -42,7 +42,7 @@ data class PendingDelivery(
 
         /** The answer of `request.status` as the delivery line shows it. */
         fun statusText(result: JSONObject): String =
-            if (result.opt("known") == true) "Zed knows this request (${result.opt("outcome") as? String ?: "unknown"}); native acceptance remains provisional."
-            else "Request status is unknown. It was not resent."
+            if (result.opt("known") == true) "Zed получил прошлое сообщение (${result.opt("outcome") as? String ?: "unknown"})."
+            else "Прошлое сообщение не дошло до Zed. Его можно отправить снова."
     }
 }

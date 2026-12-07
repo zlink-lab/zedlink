@@ -402,7 +402,7 @@ class ZedLinkViewModel(application: Application) : AndroidViewModel(application)
                     // A send from before a relaunch: reconcile by id, never resend.
                     pendingId = saved.id; pendingText = null
                     pendingScope = listOf(saved.gatewayId, saved.targetId, saved.instanceId, saved.epoch, saved.threadId)
-                    state = state.copy(delivery = "Previous send has uncertain delivery. Check its status before another send.")
+                    state = state.copy(delivery = "Прошлая отправка не подтверждена, проверяю, дошла ли она до Zed…")
                 }
                 loadCachedConversations()
                 val remembered = state.selectedThreadId.also { keptSelection = it }
@@ -451,7 +451,7 @@ class ZedLinkViewModel(application: Application) : AndroidViewModel(application)
             // A send from before a relaunch: reconcile by id, never resend.
             pendingId = saved.id; pendingText = null
             pendingScope = listOf(saved.gatewayId, saved.targetId, saved.instanceId, saved.epoch, saved.threadId)
-            state = state.copy(delivery = "Previous send has uncertain delivery. Check its status before another send.")
+            state = state.copy(delivery = "Прошлая отправка не подтверждена, проверяю, дошла ли она до Zed…")
         }
         val params = JSONObject()
         remembered?.let { params.put("thread_id", it) }
@@ -924,12 +924,16 @@ class ZedLinkViewModel(application: Application) : AndroidViewModel(application)
         val activeClient = client ?: return
         lastReconcile = System.currentTimeMillis()
         if (scope.getOrNull(2) != state.instanceId || scope.getOrNull(3) != state.epoch) {
-            state = state.copy(delivery = "Zed restarted. Delivery remains unknown; inspect the desktop thread.")
+            state = state.copy(delivery = "Zed перезапускался: дошло ли прошлое сообщение, неизвестно. Проверьте тред и сбросьте.")
             return
         }
         try {
             val result = activeClient.rpc("request.status", JSONObject().put("instance_id", scope[2]).put("epoch", scope[3]).put("original_request_id", id))
             if (pendingId != id) return
+            // Same Zed instance and epoch: Zed remembers every send it received, so "known" means
+            // delivered and "not known" means it never arrived. Either way the send is settled and
+            // the button unlocks; the draft was kept for a resend.
+            settlePending()
             state = state.copy(delivery = PendingDelivery.statusText(result))
         } catch (error: Exception) {
             if (pendingId == id) state = state.copy(delivery = "Request status unavailable: ${error.message}")
@@ -939,7 +943,7 @@ class ZedLinkViewModel(application: Application) : AndroidViewModel(application)
     /** Forgets an uncertain send on this phone only; the user checked the desktop thread. */
     fun clearPending() {
         settlePending()
-        state = state.copy(sending = false, delivery = "Uncertain delivery cleared locally. Check desktop Zed before sending similar text.")
+        state = state.copy(sending = false, delivery = "")
     }
 
     // MARK: Composer support (ComposerActions.kt, SendMenu.kt, Outbox.kt)

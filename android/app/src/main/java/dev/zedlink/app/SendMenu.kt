@@ -20,6 +20,7 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.onLongClick
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 
 // One send button (Views.swift sendOrStopButton): a tap does the usual thing (Send, or Stop while
 // a turn runs and nothing is written); holding it opens every other way to send.
@@ -111,4 +112,29 @@ internal fun MenuAction(text: String, icon: androidx.compose.ui.graphics.vector.
                         enabled: Boolean = true, action: () -> Unit) {
     DropdownMenuItem(text = { Text(text, color = if (danger) DangerRed else Ink) }, enabled = enabled,
         leadingIcon = { Icon(icon, null, tint = if (danger) DangerRed else Ink) }, onClick = { close(); action() })
+}
+
+/**
+ * A send whose answer never came locks the send button (no duplicate turns). The app asks Zed by
+ * request id on its own; this bar says why the button is locked and lets the user drop the record
+ * when Zed restarted and can no longer tell.
+ */
+@Composable
+internal fun PendingDeliveryBar(state: AppState, model: ZedLinkViewModel) {
+    var confirm by remember { mutableStateOf(false) }
+    Row(Modifier.fillMaxWidth().background(Surface).padding(start = 12.dp, end = 4.dp).testTag("pending-delivery"),
+        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+        Text(state.delivery.ifBlank { "Прошлая отправка не подтверждена, отправка заблокирована." },
+            color = Warning, fontSize = 12.sp, modifier = Modifier.weight(1f).padding(vertical = 6.dp))
+        if (state.live) TextButton(onClick = { model.reconcilePending() }) { Text("Проверить") }
+        TextButton(onClick = { confirm = true }, modifier = Modifier.testTag("pending-delivery-clear")) { Text("Сбросить", color = DangerRed) }
+    }
+    if (confirm) AlertDialog(
+        onDismissRequest = { confirm = false },
+        title = { Text("Сбросить зависшую отправку?") },
+        text = { Text("Сначала посмотрите тред в Zed: если сообщение там есть, не отправляйте его снова. Сброс только разблокирует кнопку на телефоне.") },
+        confirmButton = { TextButton(onClick = { confirm = false; model.clearPending() }) { Text("Сбросить", color = DangerRed) } },
+        dismissButton = { TextButton(onClick = { confirm = false }) { Text("Отмена") } },
+        containerColor = Surface,
+    )
 }
