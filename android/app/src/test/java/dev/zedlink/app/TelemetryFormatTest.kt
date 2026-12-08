@@ -130,4 +130,11 @@ class TelemetryFormatTest {
         // Words made of hex letters only stay.
         assertEquals("deadbeefcafe", TelemetryFormat.noticeTemplate("deadbeefcafe"))
     }
+
+    @Test
+    fun unsupportedCapabilityIsNotAnIssue() {
+        assertTrue(TelemetryFormat.isExpectedCode("UNSUPPORTED_CAPABILITY"))
+        assertFalse(TelemetryFormat.isExpectedCode("TIMEOUT"))
+        assertFalse(TelemetryFormat.isExpectedCode("THREAD_NOT_LOADED"))
+    }
 }

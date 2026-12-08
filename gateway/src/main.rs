@@ -929,7 +929,9 @@ async fn telemetry_layer(
         500.. => sentry::protocol::SpanStatus::InternalError,
         _ => sentry::protocol::SpanStatus::Aborted,
     });
-    if let Some(code) = &code {
+    // UNSUPPORTED_CAPABILITY is an answer the apps expect and handle (an agent without edit review,
+    // an older Zed build); it stays in the trace and logs but is not an issue (ZED-A).
+    if let Some(code) = code.as_ref().filter(|code| code.as_str() != "UNSUPPORTED_CAPABILITY") {
         let label = if facts.method.is_empty() {
             path.clone()
         } else {

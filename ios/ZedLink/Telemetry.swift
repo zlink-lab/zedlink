@@ -242,7 +242,7 @@ enum Telemetry {
             transaction.finish(status: spanStatus(code: code, httpStatus: call.status))
         }
 
-        guard let code, !cancelled else { return }
+        guard let code, !cancelled, !GatewayTelemetry.isExpected(code: code) else { return }
         capture(call, code: code, error: error, transaction: transaction)
     }
 

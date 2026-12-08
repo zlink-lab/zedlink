@@ -1072,7 +1072,13 @@ class ZedLinkViewModel(application: Application) : AndroidViewModel(application)
                     if (eventRows.any { it.optString("kind") == "entry.removed" }) {
                         state = state.copy(snapshot = null)
                     }
-                    if (eventRows.isNotEmpty() || state.snapshot?.isBusy == true || (state.snapshot?.subagents?.isNotEmpty() == true && System.currentTimeMillis() - lastChildSnapshot > 3000)) loadSnapshot(selected)
+                    // Like iOS: settings, queue and elicitations follow new events at most every 2 s instead of
+                    // every busy poll; events skipped inside the window are caught up once it has passed.
+                    if (eventRows.isNotEmpty()) auxiliaryDue = true
+                    val auxiliary = state.snapshot?.threadId != selected || (auxiliaryDue && System.currentTimeMillis() - lastAuxiliaryRefresh >= 2000)
+                    if (auxiliary || eventRows.isNotEmpty() || state.snapshot?.isBusy == true || (state.snapshot?.subagents?.isNotEmpty() == true && System.currentTimeMillis() - lastChildSnapshot > 3000)) {
+                        loadSnapshot(selected, refreshAuxiliary = auxiliary)
+                    }
                 }
                 if (state.selectedThreadId != null && System.currentTimeMillis() - lastCommandsRefresh >= 5000) loadCommands(state.selectedThreadId!!)
                 if (pendingId != null && !state.sending && System.currentTimeMillis() - lastReconcile >= 15_000) reconcileDelivery()
@@ -1141,7 +1147,10 @@ class ZedLinkViewModel(application: Application) : AndroidViewModel(application)
         state = state.copy(pinnedThreads = pins)
     }
 
-    private suspend fun loadSnapshot(id: String) {
+    private var lastAuxiliaryRefresh = 0L
+    private var auxiliaryDue = false
+
+    private suspend fun loadSnapshot(id: String, refreshAuxiliary: Boolean = true) {
         val transport = client ?: return
         val scope = listOf(connectionGeneration, state.profile?.gatewayId, state.targetId, state.instanceId, state.epoch, id)
         fun current() = scope == listOf(connectionGeneration, state.profile?.gatewayId, state.targetId, state.instanceId, state.epoch, state.selectedThreadId)
@@ -1227,8 +1236,11 @@ class ZedLinkViewModel(application: Application) : AndroidViewModel(application)
         approvalNotifications.update(state)
         approvalNotifications.notifyCompaction(state, id, state.snapshot?.currentTurnId,
             result.optJSONObject("activity")?.optString("phase").orEmpty())
+        if (!refreshAuxiliary) return
         // Approvals, queue and settings failing must not take the conversation down with them.
         try {
+            auxiliaryDue = false
+            lastAuxiliaryRefresh = System.currentTimeMillis()
             loadAuxiliaryState(id)
             if (state.selectedThreadId == id) talk.controlsIssue = ""
         } catch (cancelled: kotlinx.coroutines.CancellationException) { throw cancelled }

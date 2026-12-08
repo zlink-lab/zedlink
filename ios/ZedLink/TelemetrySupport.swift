@@ -322,6 +322,10 @@ enum GatewayTelemetry {
     }
 
     /// Short, stable codes for `rpc.code` and fingerprints.
+    /// Answers the apps expect and handle (a method the agent or Zed build does not offer). They stay in
+    /// logs and breadcrumbs but do not become issues (ZED-A: one per controls load on Claude threads).
+    static func isExpected(code: String) -> Bool { code == "UNSUPPORTED_CAPABILITY" }
+
     static func code(for error: Error) -> String {
         if isCancellation(error) { return "CANCELLED" }
         if let failure = error as? GatewayFailure {

@@ -119,6 +119,12 @@ object TelemetryFormat {
         "$name $outcome ${durationMs} ms trace=$traceId"
 
     /** The code an error is grouped by: the gateway code, `TIMEOUT`, or the exception class. */
+    /**
+     * Answers the apps expect and handle: a method the agent or Zed build does not offer. They stay in
+     * logs and breadcrumbs but do not become issues (ZED-A: one per controls load on Claude threads).
+     */
+    fun isExpectedCode(code: String): Boolean = code == "UNSUPPORTED_CAPABILITY"
+
     fun errorCode(error: Throwable): String = when (error) {
         is GatewayTimeoutException -> "TIMEOUT"
         is GatewayException -> error.code?.takeIf(String::isNotBlank) ?: error.message.orEmpty().ifBlank { "GatewayException" }
@@ -406,7 +412,7 @@ class TelemetryCall internal constructor(
                 TelemetryFormat.body(response, TelemetryFormat.MaxBreadcrumbBody, extraSecrets)?.let { setData("response.body", it) }
             })
 
-            if (failed) capture(forked, code!!, error, fingerprintKind == "events")
+            if (failed && !TelemetryFormat.isExpectedCode(code!!)) capture(forked, code, error, fingerprintKind == "events")
             val httpStatus = status
             transaction?.let { span ->
                 httpStatus?.let { span.setData("http.response.status_code", it) }
