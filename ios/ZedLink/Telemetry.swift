@@ -296,7 +296,7 @@ private final class SentryGatewaySink: GatewayTelemetrySink {
     func begin(_ call: GatewayCall) {
         guard SentrySDK.isEnabled, Telemetry.isEnabled else { return }
         let context = TransactionContext(name: call.name, operation: "http.client",
-                                         traceId: SentryId(uuidString: call.trace.traceID),
+                                         trace: SentryId(uuidString: call.trace.traceID),
                                          spanId: SpanId(value: call.trace.spanID),
                                          parentSpanId: nil, parentSampled: .yes,
                                          parentSampleRate: 1, parentSampleRand: nil)
