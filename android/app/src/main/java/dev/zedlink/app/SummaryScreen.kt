@@ -95,13 +95,18 @@ import kotlinx.coroutines.launch
                         else -> "Тредов пока нет."
                     }, modifier = Modifier.padding(16.dp))
                 }
-                val rows = ThreadListItem.list(entries, grouping.value, { it.id }, { accordion.expanded(it, query.isNotBlank()) }, shown) { entry ->
-                    ProjectKey(entry.gatewayId + "/" + entry.targetId, entry.hostLabel, entry.workspaceLabel,
-                        entry.connectionName.takeIf { state.profiles.size > 1 })
-                }
+                fun projectOf(entry: SummaryEntry) = ProjectKey(entry.gatewayId + "/" + entry.targetId, entry.hostLabel, entry.workspaceLabel,
+                    entry.connectionName.takeIf { state.profiles.size > 1 })
+                val rows = ThreadListItem.list(entries, grouping.value, { it.id }, { accordion.expanded(it, query.isNotBlank()) }, shown, ::projectOf)
                 items(rows, key = { it.key }) { row ->
                     when (row) {
-                        is ThreadListItem.Header -> FoldHeader("${row.project.title} · ${row.count}", row.expanded) { accordion = accordion.toggle(row.project.id) }
+                        is ThreadListItem.Header -> {
+                            // Long press: a new chat in this project, next to its latest thread (iOS `newChat(in:rows:severalGateways:)`).
+                            val latest = entries.firstOrNull { projectOf(it).id == row.project.id }?.takeIf { !it.workspaceLabel.isNullOrEmpty() }
+                            ProjectHeader(row.project, row.count, row.expanded, latest?.let { entry ->
+                                { scope.launch { model.workspaces.createThreadNextTo(ThreadRef.of(entry), state.profiles) } }
+                            }) { accordion = accordion.toggle(row.project.id) }
+                        }
                         is ThreadListItem.Thread -> SummaryRow(model, row.row, state.profiles.size > 1, { open(row.row) }) { info = it }
                     }
                 }
@@ -129,8 +134,8 @@ import kotlinx.coroutines.launch
             verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
             Box(Modifier.size(8.dp).background(if (unread > 0) Blue else tint.copy(alpha = 0.6f), CircleShape))
             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                PlaceLabel(entry.hostLabel, entry.workspaceLabel, entry.connectionName.takeIf { showsConnection })
                 Text(entry.title, fontWeight = if (unread > 0) FontWeight.Bold else FontWeight.Medium, fontSize = 15.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
-                PlaceLabel(entry.hostLabel, listOfNotNull(entry.connectionName.takeIf { showsConnection }, entry.workspaceLabel).joinToString(" · ").ifEmpty { null })
                 Text(listOfNotNull(entry.status.label, entry.agent).joinToString(" · "), color = tint, fontSize = 11.sp)
             }
             Column(horizontalAlignment = Alignment.End, verticalArrangement = Arrangement.spacedBy(4.dp)) {

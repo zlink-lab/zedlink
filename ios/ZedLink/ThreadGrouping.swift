@@ -15,9 +15,12 @@ enum ThreadGrouping: String, CaseIterable, Identifiable {
 struct ProjectKey: Equatable {
     let id: String
     let title: String
+    /// The bare project name (its badge colour); "Без проекта" when there is none.
+    let name: String
 
     init(scope: String = "", host: String?, project: String?, connection: String? = nil) {
         id = [scope, host ?? "", project ?? ""].joined(separator: "\u{1F}")
+        name = project?.isEmpty == false ? project! : "Без проекта"
         let parts: [String] = [connection, host, project].compactMap { $0 }.filter { !$0.isEmpty }
         title = project?.isEmpty == false ? parts.joined(separator: " · ") : (parts + ["Без проекта"]).joined(separator: " · ")
     }
@@ -94,7 +97,7 @@ struct ProjectGroupHeader: View {
         Button(action: toggle) {
             HStack(spacing: 8) {
                 Image(systemName: expanded ? "chevron.down" : "chevron.right").font(.caption).frame(width: 14)
-                Image(systemName: "folder")
+                Circle().fill(ProjectTint.hue(project.name)).frame(width: 10, height: 10)
                 Text(project.title).font(.subheadline.weight(.semibold)).lineLimit(1)
                 Spacer(minLength: 8)
                 Text("\(count)").font(.caption.monospaced()).foregroundStyle(ZLTheme.muted)

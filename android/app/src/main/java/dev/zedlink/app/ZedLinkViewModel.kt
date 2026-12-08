@@ -1235,80 +1235,98 @@ class ZedLinkViewModel(application: Application) : AndroidViewModel(application)
         catch (error: Exception) { if (state.selectedThreadId == id) talk.controlsIssue = failureText(error) }
     }
 
+    /**
+     * Settings, commands, inputs, queue and edit review of the open thread. Each control loads on its
+     * own (iOS `loadAuxiliaryState`), settings first, so one failing method no longer hides the
+     * others; an agent without Zed edit review or Zed settings (`UNSUPPORTED_CAPABILITY`, e.g. Claude
+     * Code) is not a failure. Failures are joined into one exception after every part ran.
+     */
     private suspend fun loadAuxiliaryState(id: String) {
-        if (System.currentTimeMillis() - lastCommandsRefresh >= 5000) loadCommands(id)
         val activeClient = client ?: return
         val scope = listOf(connectionGeneration, state.profile?.gatewayId, state.targetId, state.instanceId, state.epoch, id)
         fun current() = scope == listOf(connectionGeneration, state.profile?.gatewayId, state.targetId, state.instanceId, state.epoch, state.selectedThreadId)
         if (!current()) return
         val base = JSONObject().put("instance_id", state.instanceId).put("epoch", state.epoch).put("thread_id", id)
-        var elicitations = emptyList<NativeElicitation>()
-        var queued = emptyList<NativeQueueEntry>()
-        var review: NativeEditReview? = null
-        var settings: NativeThreadSettings? = null
-        var supportsImages = state.supportsImages
-        if ("thread.elicitations" in state.capabilities) {
-            val result = activeClient.rpc("thread.elicitations", JSONObject(base.toString()))
-            if (!current()) return
-            elicitations = result.optJSONArray("elicitations").objects().mapNotNull { row ->
-                if (row.optString("status") != "pending") return@mapNotNull null
-                val request = row.optJSONObject("request") ?: return@mapNotNull null
-                val schema = request.optJSONObject("requestedSchema")
-                val required = schema?.optJSONArray("required").strings().toSet()
-                val properties = schema?.optJSONObject("properties")
-                val fields = properties?.keys()?.asSequence()?.mapNotNull { name ->
-                    val field = properties.optJSONObject(name) ?: return@mapNotNull null
-                    val items = field.optJSONObject("items")
-                    val choices = listOf(
-                        field.optJSONArray("enum").strings(),
-                        field.optJSONArray("oneOf").objects().mapNotNull { it.opt("const")?.toString() },
-                        (items?.optJSONArray("enum")).strings(),
-                        (items?.optJSONArray("oneOf")).objects().mapNotNull { it.opt("const")?.toString() },
-                    ).flatten()
-                    NativeElicitationField(name, field.optString("title", name), field.optString("type", "string"),
-                        name in required, choices,
-                        field.opt("default")?.takeIf { it != JSONObject.NULL && it !is JSONArray }?.toString(),
-                        field.optJSONArray("default")?.strings(),
-                        field.opt("minimum")?.let { (it as? Number)?.toDouble() }, field.opt("maximum")?.let { (it as? Number)?.toDouble() },
-                        field.opt("minLength")?.let { (it as? Number)?.toInt() }, field.opt("maxLength")?.let { (it as? Number)?.toInt() })
-                }?.sortedBy { it.id }?.toList().orEmpty()
-                NativeElicitation(row.optString("elicitation_id"), request.optString("message", "Agent needs more information"),
-                    request.optString("url").takeIf { it.isNotBlank() }, fields)
+        fun unsupported(error: Exception) = (error as? GatewayException)?.code == "UNSUPPORTED_CAPABILITY"
+        val failures = mutableListOf<String>()
+        suspend fun part(method: String, load: suspend () -> Unit) {
+            try { load() }
+            catch (cancelled: kotlinx.coroutines.CancellationException) { throw cancelled }
+            catch (error: Exception) { failures += "$method: ${error.message.orEmpty()}" }
+        }
+        part("thread.settings") {
+            if ("thread.settings" !in state.capabilities) { if (current()) state = state.copy(threadSettings = null); return@part }
+            val result = try { activeClient.rpc("thread.settings", JSONObject(base.toString())) }
+            catch (error: Exception) {
+                if (!unsupported(error)) throw error
+                if (current()) state = state.copy(threadSettings = ThreadSettingsDecoder.managedByAgent)
+                return@part
+            }
+            if (current()) state = state.copy(threadSettings = ThreadSettingsDecoder.decode(result),
+                supportsImages = ThreadSettingsDecoder.supportsImages(result))
+        }
+        if (!current()) return
+        part("thread.commands") { if (System.currentTimeMillis() - lastCommandsRefresh >= 5000) loadCommands(id) }
+        if (!current()) return
+        part("thread.elicitations") {
+            var elicitations = emptyList<NativeElicitation>()
+            if ("thread.elicitations" in state.capabilities) {
+                val result = activeClient.rpc("thread.elicitations", JSONObject(base.toString()))
+                if (!current()) return@part
+                elicitations = result.optJSONArray("elicitations").objects().mapNotNull { row ->
+                    if (row.optString("status") != "pending") return@mapNotNull null
+                    val request = row.optJSONObject("request") ?: return@mapNotNull null
+                    val schema = request.optJSONObject("requestedSchema")
+                    val required = schema?.optJSONArray("required").strings().toSet()
+                    val properties = schema?.optJSONObject("properties")
+                    val fields = properties?.keys()?.asSequence()?.mapNotNull { name ->
+                        val field = properties.optJSONObject(name) ?: return@mapNotNull null
+                        val items = field.optJSONObject("items")
+                        val choices = listOf(
+                            field.optJSONArray("enum").strings(),
+                            field.optJSONArray("oneOf").objects().mapNotNull { it.opt("const")?.toString() },
+                            (items?.optJSONArray("enum")).strings(),
+                            (items?.optJSONArray("oneOf")).objects().mapNotNull { it.opt("const")?.toString() },
+                        ).flatten()
+                        NativeElicitationField(name, field.optString("title", name), field.optString("type", "string"),
+                            name in required, choices,
+                            field.opt("default")?.takeIf { it != JSONObject.NULL && it !is JSONArray }?.toString(),
+                            field.optJSONArray("default")?.strings(),
+                            field.opt("minimum")?.let { (it as? Number)?.toDouble() }, field.opt("maximum")?.let { (it as? Number)?.toDouble() },
+                            field.opt("minLength")?.let { (it as? Number)?.toInt() }, field.opt("maxLength")?.let { (it as? Number)?.toInt() })
+                    }?.sortedBy { it.id }?.toList().orEmpty()
+                    NativeElicitation(row.optString("elicitation_id"), request.optString("message", "Agent needs more information"),
+                        request.optString("url").takeIf { it.isNotBlank() }, fields)
+                }
+            }
+            if (current()) {
+                state = state.copy(elicitations = elicitations)
+                approvalNotifications.notifyInputs(state, id, elicitations.map { it.id })
             }
         }
-        if ("thread.queue" in state.capabilities) {
+        if (!current()) return
+        part("thread.queue") {
+            if ("thread.queue" !in state.capabilities) { if (current()) state = state.copy(queuedMessages = emptyList()); return@part }
             val result = activeClient.rpc("thread.queue", JSONObject(base.toString()))
-            if (!current()) return
-            queued = result.optJSONArray("entries").objects().map { row ->
+            if (current()) state = state.copy(queuedMessages = result.optJSONArray("entries").objects().map { row ->
                 NativeQueueEntry(row.optInt("index"), row.optString("preview", "Attachment"), row.optBoolean("steer"),
                     ExtrasJson.int(row.opt("id")), row.opt("text") as? String)
+            })
+        }
+        if (!current()) return
+        part("thread.edit_review") {
+            if ("thread.edit_review" !in state.capabilities) { if (current()) state = state.copy(editReview = null); return@part }
+            val result = try { activeClient.rpc("thread.edit_review", JSONObject(base.toString())) }
+            catch (error: Exception) {
+                // External agents have no Zed edit review; that is not a failure.
+                if (!unsupported(error)) throw error
+                if (current()) state = state.copy(editReview = null)
+                return@part
             }
+            if (current()) state = state.copy(editReview = if (result.optBoolean("pending"))
+                NativeEditReview(result.optInt("changed_files"), result.optInt("lines_added"), result.optInt("lines_removed")) else null)
         }
-        if ("thread.edit_review" in state.capabilities) {
-            val result = activeClient.rpc("thread.edit_review", JSONObject(base.toString()))
-            if (!current()) return
-            if (result.optBoolean("pending")) review = NativeEditReview(result.optInt("changed_files"), result.optInt("lines_added"), result.optInt("lines_removed"))
-        }
-        if ("thread.settings" in state.capabilities) {
-            val result = activeClient.rpc("thread.settings", JSONObject(base.toString()))
-            if (!current()) return
-            val selected = result.optJSONObject("model")
-            val usage = result.optJSONObject("context_usage")
-            supportsImages = if (result.isNull("supports_images")) null else result.optBoolean("supports_images")
-            settings = NativeThreadSettings(selected?.optString("id"), selected?.optString("provider_id"),
-                result.optJSONArray("models").objects().mapNotNull { row ->
-                    val modelId = row.optString("id"); val providerId = row.optString("provider_id")
-                    if (modelId.isBlank() || providerId.isBlank()) null else NativeModelOption("$providerId\n$modelId", modelId, providerId, row.optString("name", modelId))
-                }, usage?.optInt("used_tokens"), usage?.optInt("max_tokens"),
-                result.optString("profile_id").takeIf { it.isNotBlank() && it != "null" }, result.optJSONArray("profiles").objects().mapNotNull { row ->
-                    val profileId = row.optString("id"); if (profileId.isBlank()) null else NativeAgentProfile(profileId, row.optString("name", profileId))
-                }, if (result.isNull("thinking_enabled")) null else result.optBoolean("thinking_enabled"), result.optBoolean("thinking_supported"), result.optBoolean("thinking_can_disable"))
-        }
-        if (current()) {
-            state = state.copy(elicitations = elicitations, queuedMessages = queued, editReview = review,
-                threadSettings = settings, supportsImages = supportsImages)
-            approvalNotifications.notifyInputs(state, id, elicitations.map { it.id })
-        }
+        if (failures.isNotEmpty() && current()) throw GatewayException(failures.joinToString("; "))
     }
 
     fun respondElicitation(item: NativeElicitation, action: String, content: JSONObject = JSONObject()) = viewModelScope.launch {

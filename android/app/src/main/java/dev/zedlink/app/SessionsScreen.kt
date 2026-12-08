@@ -59,6 +59,7 @@ import kotlinx.coroutines.launch
     val grouping = rememberThreadGrouping()
     var accordion by remember(state.profile?.gatewayId, state.targetId) { mutableStateOf(ProjectAccordion()) }
     val focusManager = LocalFocusManager.current
+    val scope = rememberCoroutineScope()
     LaunchedEffect(state.live, state.instanceId, state.epoch) { if (state.live && workspaces.supported) runCatching { workspaces.load() } }
 
     val place = workspaces.filter
@@ -108,13 +109,21 @@ import kotlinx.coroutines.launch
             }
             if (grouping.value == ThreadGrouping.PROJECT) {
                 val ordered = threads.sortedWith(ThreadOrder.comparator({ it.lastMessageAt }, { it.id }))
-                val rows = ThreadListItem.list(ordered, ThreadGrouping.PROJECT, { it.id }, { accordion.expanded(it, query.isNotBlank()) }, Int.MAX_VALUE) { thread ->
+                fun projectOf(thread: NativeThread): ProjectKey {
                     val (host, project) = workspaces.place(thread)
-                    ProjectKey(host = host, project = project)
+                    return ProjectKey(host = host, project = project)
                 }
+                val rows = ThreadListItem.list(ordered, ThreadGrouping.PROJECT, { it.id }, { accordion.expanded(it, query.isNotBlank()) }, Int.MAX_VALUE, ::projectOf)
                 items(rows, key = { it.key }) { row ->
                     when (row) {
-                        is ThreadListItem.Header -> FoldHeader("${row.project.title} · ${row.count}", row.expanded) { accordion = accordion.toggle(row.project.id) }
+                        is ThreadListItem.Header -> {
+                            // Long press: a new chat in this project, next to its latest thread (iOS `newChat(in:rows:)`).
+                            val ref = if ("thread.create" in state.capabilities)
+                                ordered.firstOrNull { projectOf(it).id == row.project.id }?.let { workspaces.threadRef(it.id) } else null
+                            ProjectHeader(row.project, row.count, row.expanded, ref?.let { r ->
+                                { focusManager.clearFocus(force = true); scope.launch { workspaces.createThreadNextTo(r, state.profiles) } }
+                            }) { accordion = accordion.toggle(row.project.id) }
+                        }
                         is ThreadListItem.Thread -> SessionRow(model, row.row, ::open) { info = it }
                     }
                 }

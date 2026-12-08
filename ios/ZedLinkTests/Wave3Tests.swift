@@ -188,4 +188,14 @@ final class Wave3Tests: XCTestCase {
         queue.enqueue(id: "thread:autopilot", data: data.merging(["created": "1000"]) { _, new in new }, action: "review")
         XCTAssertNotNil(queue.claim())
     }
+
+    /// The same slots as Android `ProjectTintTest`, so a project has one colour on both phones.
+    func testProjectTintMatchesAndroid() {
+        XCTAssertEqual(ProjectTint.slot("zedlink"), 6)
+        XCTAssertEqual(ProjectTint.slot("zed"), 0)
+        XCTAssertEqual(ProjectTint.slot("Без проекта"), 2)
+        XCTAssertEqual(ProjectTint.slot("m42cx-network"), 2)
+        XCTAssertEqual(ProjectTint.slot("  ZedLink "), ProjectTint.slot("zedlink"))
+        XCTAssertEqual(ProjectKey(host: "laptop", project: nil).name, "Без проекта")
+    }
 }

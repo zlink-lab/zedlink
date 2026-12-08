@@ -53,6 +53,7 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.delay
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -126,6 +127,12 @@ private fun ConversationScreen(state: AppState, model: ZedLinkViewModel) {
     var showActions by remember { mutableStateOf(false) }
     var showRename by remember { mutableStateOf(false) }
     var showUnexpose by remember { mutableStateOf(false) }
+    var showDelegateReplace by remember { mutableStateOf(false) }
+    /** «Перейти в воркспейс»: the Sessions list narrowed to this thread's workspace (iOS `showThreadWorkspace`). */
+    fun showThreadWorkspace(id: String) {
+        val ref = model.workspaces.threadRef(id) ?: return
+        model.viewModelScope.launch { model.workspaces.showWorkspace(ref, model.state.profiles) }
+    }
     var showContextPage by remember { mutableStateOf<String?>(null) }
     var showAgentHistory by remember { mutableStateOf(false) }
     var historyChildId by remember(state.selectedThreadId) { mutableStateOf<String?>(null) }
@@ -190,7 +197,23 @@ private fun ConversationScreen(state: AppState, model: ZedLinkViewModel) {
             Box {
                 IconButton(onClick = { showActions = true }) { Icon(Icons.Default.MoreVert, "Session actions", tint = Ink) }
                 DropdownMenu(expanded = showActions, onDismissRequest = { showActions = false }) {
-                    DropdownMenuItem(text = { Text("Параметры треда") }, onClick = { showActions = false; showInfo = true })
+                    val threadId = state.selectedThreadId
+                    val pinned = threadId != null && threadId in state.pinnedThreads
+                    // The same entries as the iOS conversation menu (Views.swift `headerActions`).
+                    DropdownMenuItem(text = { Text("Перейти в воркспейс") }, leadingIcon = { Icon(Icons.Default.Folder, null) },
+                        enabled = state.profile != null && threadId != null,
+                        onClick = { showActions = false; threadId?.let(::showThreadWorkspace) })
+                    DropdownMenuItem(text = { Text("Новый тред рядом") }, leadingIcon = { Icon(Icons.Default.AddComment, null) },
+                        enabled = state.live && "thread.create" in state.capabilities && !state.creatingThread &&
+                            model.workspaces.progress == null && state.threads.any { it.id == threadId },
+                        onClick = { showActions = false; threadId?.let { id -> model.viewModelScope.launch { model.createSiblingThread(id) } } })
+                    if (threadId != null) DropdownMenuItem(text = { Text(if (pinned) "Открепить" else "Закрепить") }, leadingIcon = { Icon(Icons.Default.PushPin, null) },
+                        onClick = { showActions = false; model.toggleSessionPin(threadId) })
+                    DropdownMenuItem(text = { Text("Параметры треда") }, leadingIcon = { Icon(Icons.Default.Info, null) }, onClick = { showActions = false; showInfo = true })
+                    DropdownMenuItem(text = { Text("Черновик задачи субагенту") }, leadingIcon = { Icon(Icons.Default.AccountTree, null) }, enabled = state.live,
+                        onClick = { showActions = false; if (state.draft.isBlank()) model.prepareSubagentTask() else showDelegateReplace = true })
+                    DropdownMenuItem(text = { Text("Переподключить и обновить") }, leadingIcon = { Icon(Icons.Default.Refresh, null) }, enabled = state.profile != null,
+                        onClick = { showActions = false; model.refresh() })
                     DropdownMenuItem(text = { Text("Agent history") }, onClick = { showActions = false; showAgentHistory = true })
                     DropdownMenuItem(text = { Text("Agent settings") }, onClick = { showActions = false; showAgentSettings = true })
                     if (model.hasPendingDelivery && state.live && !state.sending) {
@@ -208,7 +231,13 @@ private fun ConversationScreen(state: AppState, model: ZedLinkViewModel) {
             }
         }
         Text(lastKnownTitle, fontWeight = FontWeight.SemiBold, fontSize = 18.sp,
-            modifier = Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, bottom = 10.dp))
+            modifier = Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, bottom = 6.dp))
+        // Project and host of the thread; a tap goes to its workspace (iOS `conversation-place`).
+        state.threads.firstOrNull { it.id == state.selectedThreadId }?.let { thread ->
+            val (host, project) = model.workspaces.place(thread)
+            if (host != null || !project.isNullOrEmpty()) Box(Modifier.fillMaxWidth().clickable(onClickLabel = "Перейти в воркспейс") { showThreadWorkspace(thread.id) }
+                .padding(start = 16.dp, end = 16.dp, bottom = 8.dp)) { PlaceLabel(host, project) }
+        }
         Rule()
         if (state.issue.isNotBlank()) Notice(state.issue)
         ZedControlBanner(model.zed)
@@ -272,6 +301,14 @@ private fun ConversationScreen(state: AppState, model: ZedLinkViewModel) {
             model.renameSelectedThread(proposedTitle); showRename = false
         }) { Text("RENAME") } },
         dismissButton = { TextButton(onClick = { showRename = false }) { Text("CANCEL") } },
+        containerColor = Surface,
+    )
+    if (showDelegateReplace) AlertDialog(
+        onDismissRequest = { showDelegateReplace = false },
+        title = { Text("Заменить черновик?") },
+        text = { Text("Текущий текст в поле ввода заменится шаблоном задачи для субагента.") },
+        confirmButton = { TextButton(onClick = { model.prepareSubagentTask(); showDelegateReplace = false }) { Text("Заменить") } },
+        dismissButton = { TextButton(onClick = { showDelegateReplace = false }) { Text("Отмена") } },
         containerColor = Surface,
     )
     if (showUnexpose) AlertDialog(

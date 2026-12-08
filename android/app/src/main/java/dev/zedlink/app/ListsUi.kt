@@ -9,6 +9,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material3.*
@@ -59,17 +60,55 @@ internal val Danger: Color @Composable get() = MaterialTheme.colorScheme.error
     }
 }
 
-/** Where a thread lives: a host letter badge plus "host · workspace" (iOS `PlaceBadge`). */
-@Composable internal fun PlaceLabel(host: String?, workspace: String?) {
-    if (host == null && workspace == null) return
+/** Badge hues of projects (slot from `ProjectTint`); the same order as iOS `ProjectBadge.hues`. */
+private val projectHues = listOf(Color(0xFF2BB3A3), Color(0xFF8E6CF0), Color(0xFFF08A3C), Color(0xFFE05A9A),
+    Color(0xFF5DB85C), Color(0xFF3D8BF2), Color(0xFFD9A62E), Color(0xFFE0605A))
+
+internal fun projectHue(project: String): Color = projectHues[ProjectTint.slot(project, projectHues.size)]
+
+/** A project name as a coloured capsule, so a thread's project is found at a glance. */
+@Composable internal fun ProjectBadge(project: String, modifier: Modifier = Modifier) {
+    val hue = projectHue(project)
+    Row(modifier.clip(RoundedCornerShape(6.dp)).background(hue.copy(alpha = 0.22f)).padding(horizontal = 6.dp, vertical = 2.dp),
+        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+        Box(Modifier.size(7.dp).background(hue, CircleShape))
+        Text(project, color = Ink, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+    }
+}
+
+/**
+ * Where a thread lives: its project as a coloured badge, then the host letter and name (iOS
+ * `PlaceBadge`). `note` (a connection name) follows the host in muted text.
+ */
+@Composable internal fun PlaceLabel(host: String?, workspace: String?, note: String? = null) {
+    if (host == null && workspace.isNullOrEmpty() && note == null) return
     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+        if (!workspace.isNullOrEmpty()) ProjectBadge(workspace, Modifier.weight(1f, fill = false))
         if (host != null) {
             val letter = host.firstOrNull { it.isLetterOrDigit() }?.uppercase() ?: "?"
             Box(Modifier.size(16.dp).clip(RoundedCornerShape(4.dp)).background(Muted), contentAlignment = Alignment.Center) {
                 Text(letter, color = Black, fontSize = 10.sp, fontWeight = FontWeight.Bold, fontFamily = FontFamily.Monospace)
             }
         }
-        Text(listOfNotNull(host, workspace).joinToString(" · "), color = Muted, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        val rest = listOfNotNull(host, note).joinToString(" · ")
+        if (rest.isNotEmpty()) Text(rest, color = Muted, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+    }
+}
+
+/** A project header of the "По проектам" layout: fold arrow, coloured dot, title, count. */
+@Composable internal fun ProjectHeader(project: ProjectKey, count: Int, expanded: Boolean, newChat: (() -> Unit)? = null, toggle: () -> Unit) {
+    var menu by remember { mutableStateOf(false) }
+    Box {
+        Row(Modifier.fillMaxWidth().tapAndHold(onLongClick = newChat?.let { { menu = true } }, onClick = toggle)
+            .heightIn(min = 44.dp).padding(horizontal = 16.dp), verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Icon(if (expanded) Icons.Default.KeyboardArrowDown else Icons.AutoMirrored.Filled.KeyboardArrowRight, if (expanded) "свернуть" else "развернуть",
+                tint = Muted, modifier = Modifier.size(18.dp))
+            Box(Modifier.size(10.dp).background(projectHue(project.name), CircleShape))
+            Text(project.title, fontSize = 14.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+            Text(count.toString(), color = Muted, fontSize = 12.sp, fontFamily = FontFamily.Monospace)
+        }
+        if (newChat != null) HoldMenu(menu, { menu = false }, listOf(HoldAction("Новый чат", action = newChat)))
     }
 }
 

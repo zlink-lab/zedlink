@@ -35,6 +35,8 @@ object ThreadOrder {
 /** The project a row is listed under. */
 class ProjectKey(scope: String = "", host: String?, project: String?, connection: String? = null) {
     val id: String = listOf(scope, host.orEmpty(), project.orEmpty()).joinToString("\u001F")
+    /** The bare project name (its badge colour); "Без проекта" when there is none. */
+    val name: String = project?.takeIf { it.isNotEmpty() } ?: "Без проекта"
     val title: String = run {
         val parts = listOfNotNull(connection, host, project).filter { it.isNotEmpty() }
         if (!project.isNullOrEmpty()) parts.joinToString(" · ") else (parts + "Без проекта").joinToString(" · ")
@@ -87,4 +89,18 @@ sealed class ThreadListItem<out T> {
 data class ProjectAccordion(val open: String? = null) {
     fun expanded(id: String, searching: Boolean) = searching || open == id
     fun toggle(id: String) = ProjectAccordion(if (open == id) null else id)
+}
+
+/**
+ * A stable colour slot of a project name, so one project has the same badge colour in every list
+ * and on iOS (`ProjectTint.slot` there): djb2 over the lower-cased UTF-8 bytes, modulo `count`.
+ */
+object ProjectTint {
+    const val COUNT = 8
+
+    fun slot(project: String, count: Int = COUNT): Int {
+        var hash = 5381u
+        for (byte in project.trim().lowercase().toByteArray(Charsets.UTF_8)) hash = hash * 33u + byte.toUByte().toUInt()
+        return (hash % count.toUInt()).toInt()
+    }
 }

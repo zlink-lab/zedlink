@@ -93,19 +93,59 @@ struct SectionLabel: View {
     }
 }
 
-/// Where a thread lives: a host letter badge plus the workspace name ("H  zedlink").
+/// A stable colour slot of a project name, so a project has the same badge colour in every list and
+/// on Android (`ProjectTint.slot` there): djb2 over the lower-cased UTF-8 bytes, modulo `count`.
+enum ProjectTint {
+    static let hues: [Color] = [
+        Color(red: 0x2B / 255, green: 0xB3 / 255, blue: 0xA3 / 255), Color(red: 0x8E / 255, green: 0x6C / 255, blue: 0xF0 / 255),
+        Color(red: 0xF0 / 255, green: 0x8A / 255, blue: 0x3C / 255), Color(red: 0xE0 / 255, green: 0x5A / 255, blue: 0x9A / 255),
+        Color(red: 0x5D / 255, green: 0xB8 / 255, blue: 0x5C / 255), Color(red: 0x3D / 255, green: 0x8B / 255, blue: 0xF2 / 255),
+        Color(red: 0xD9 / 255, green: 0xA6 / 255, blue: 0x2E / 255), Color(red: 0xE0 / 255, green: 0x60 / 255, blue: 0x5A / 255),
+    ]
+
+    static func slot(_ project: String, count: Int = 8) -> Int {
+        var hash: UInt32 = 5381
+        for byte in project.trimmingCharacters(in: .whitespacesAndNewlines).lowercased().utf8 {
+            hash = hash &* 33 &+ UInt32(byte)
+        }
+        return Int(hash % UInt32(count))
+    }
+
+    static func hue(_ project: String) -> Color { hues[slot(project, count: hues.count)] }
+}
+
+/// A project name as a coloured capsule, so a thread's project is found at a glance.
+struct ProjectBadge: View {
+    let project: String
+
+    var body: some View {
+        HStack(spacing: 4) {
+            Circle().fill(ProjectTint.hue(project)).frame(width: 7, height: 7)
+            Text(project).font(.caption.weight(.semibold)).foregroundStyle(ZLTheme.ink).lineLimit(1)
+        }
+        .padding(.horizontal, 6).padding(.vertical, 2)
+        .background(ProjectTint.hue(project).opacity(0.22), in: RoundedRectangle(cornerRadius: 6))
+    }
+}
+
+/// Where a thread lives: its project as a coloured badge, then the host letter and name.
+/// `note` (a connection name) follows the host in muted text.
 struct PlaceBadge: View {
     let host: String?
     let workspace: String?
+    var note: String? = nil
 
     private var letter: String {
         guard let host, let first = host.first(where: { $0.isLetter || $0.isNumber }) else { return "?" }
         return String(first).uppercased()
     }
 
+    private var rest: String { [host, note].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · ") }
+
     var body: some View {
-        if host != nil || workspace != nil {
+        if host != nil || workspace?.isEmpty == false || note != nil {
             HStack(spacing: 5) {
+                if let workspace, !workspace.isEmpty { ProjectBadge(project: workspace).layoutPriority(1) }
                 if host != nil {
                     Text(letter)
                         .font(.caption2.weight(.bold).monospaced())
@@ -113,11 +153,12 @@ struct PlaceBadge: View {
                         .frame(width: 16, height: 16)
                         .background(ZLTheme.muted, in: RoundedRectangle(cornerRadius: 4))
                 }
-                Text([host, workspace].compactMap { $0 }.joined(separator: " · "))
-                    .font(.caption2).foregroundStyle(ZLTheme.muted).lineLimit(1)
+                if !rest.isEmpty {
+                    Text(rest).font(.caption2).foregroundStyle(ZLTheme.muted).lineLimit(1)
+                }
             }
             .accessibilityElement(children: .combine)
-            .accessibilityLabel([host, workspace].compactMap { $0 }.joined(separator: ", "))
+            .accessibilityLabel([workspace, host, note].compactMap { $0 }.joined(separator: ", "))
         }
     }
 }
