@@ -78,6 +78,13 @@ all threads have stopped (no swap, so no rollback; it first checks that `bin/zed
 runs, and restarts into a given binary only once). Only a Zed started from that app directory
 is considered.
 
+Zed's own auto-updater is kept off, since it would replace the patched build with stock Zed:
+when the gateway starts and before every start of the Zed unit it sets `"auto_update": false`
+in `~/.config/zed/settings.json` (comments in the file are kept; a running Zed picks it up at
+once) and writes `~/.config/systemd/user/<unit>.d/50-zlink-no-auto-update.conf` with
+`ZED_UPDATE_EXPLANATION` (then `systemctl --user daemon-reload`; applies from the next start).
+`ZEDLINK_ZED_SETTINGS` points it at another settings file.
+
 `zed.status` → `update: {installed_tag, pending_tag, waiting, applying, last_result}`;
 `zed.update {"now": true}` skips the 3-minute settle once.
 

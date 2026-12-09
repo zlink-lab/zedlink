@@ -53,6 +53,7 @@ mod model_usage;
 mod self_update;
 mod telemetry;
 mod unread;
+mod zed_auto_update;
 mod zed_control;
 mod zed_update;
 use web_push::{

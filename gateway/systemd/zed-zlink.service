@@ -9,6 +9,9 @@ After=graphical-session.target
 [Service]
 Type=simple
 ExecStart=%h/.local/zed.app/libexec/zed-editor
+# Releases come only through zed-zlink-update; Zed's own updater would put stock Zed in place.
+# The gateway also writes this as a drop-in for units installed before it was added here.
+Environment="ZED_UPDATE_EXPLANATION=Zed is updated by the ZLink gateway (zed-zlink-update)."
 # The gateway decides about restarts; a crash must not loop.
 Restart=no
 # Zed has no SIGTERM handler. The gateway quits it through the bridge (instance.quit) first;

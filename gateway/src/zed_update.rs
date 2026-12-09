@@ -277,6 +277,16 @@ impl Gateway {
         // A binary already on disk is restarted into once; if Zed still runs something else
         // afterwards (started outside the unit), it is not retried in a loop.
         let mut restarted_for: Option<(u64, u64)> = None;
+        // A Zed already running gets "auto_update": false now; the unit's drop-in applies from
+        // its next start.
+        if let Some(unit) = self
+            .0
+            .targets
+            .iter()
+            .find_map(|target| target.zed_unit.clone())
+        {
+            super::zed_auto_update::keep_zed_auto_update_off(&unit).await;
+        }
         let mut interval = tokio::time::interval(POLL);
         loop {
             interval.tick().await;

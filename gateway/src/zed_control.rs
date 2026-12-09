@@ -522,6 +522,8 @@ impl Gateway {
 }
 
 pub(super) async fn start_unit(unit: &str) -> Result<()> {
+    // Every start of the patched Zed runs without Zed's own updater (see zed_auto_update).
+    super::zed_auto_update::keep_zed_auto_update_off(unit).await;
     // A unit whose Zed was killed is "failed"; start would refuse it otherwise.
     systemctl("reset-failed", unit).await.ok();
     let (started, _) = systemctl_within("start", unit, START_JOB_LIMIT)
