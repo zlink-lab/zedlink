@@ -7,7 +7,7 @@ enum Telemetry {
     static let enabledKey = "zlink.telemetry.enabled"
     /// The iOS UI revision (`ui.revision` tag). Bump it when the interface changes, like Android's
     /// `BuildConfig.UI_REVISION`, so a report names the screens the user saw.
-    static let uiRevision = "ios-ui-2026-12-07"
+    static let uiRevision = "ios-ui-2026-12-09"
     /// Random per app launch (`session.id` tag).
     static let sessionID = UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
 

@@ -69,7 +69,8 @@ import kotlinx.coroutines.launch
                         }, newSession = {
                             scope.launch {
                                 val agent = workspaces.lastUsedAgent(host.id) ?: state.createAgents.firstOrNull()?.id ?: "zed-agent"
-                                workspaces.createThread("", agent, WorkspaceLocation(host, project))
+                                val location = WorkspaceLocation(host, project)
+                                workspaces.createThread("", agent, location, workspaces.settingsSource(agent, location))
                             }
                         })
                     }

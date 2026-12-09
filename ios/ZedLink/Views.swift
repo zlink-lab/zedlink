@@ -463,7 +463,7 @@ struct NewSessionView: View {
                 }
                 workspaceSection
                 Section {
-                    Text("The selected agent, model, tools, permissions, and project remain configured in desktop Zed.")
+                    Text("The model and mode are taken from the latest thread of this agent here; tools, permissions, and project remain configured in desktop Zed.")
                         .font(.footnote).foregroundStyle(ZLTheme.muted)
                 }
             }
@@ -512,7 +512,8 @@ struct NewSessionView: View {
     private func create() {
         creating = true
         Task {
-            let id: String? = await session.createThread(title: title, agentID: agentID, workspace: workspace, contextPaths: contextPaths)
+            let id: String? = await session.createThread(title: title, agentID: agentID, workspace: workspace, contextPaths: contextPaths,
+                                                               settingsFrom: session.settingsSource(agentID: agentID, workspace: workspace))
             creating = false
             guard let id else { return }
             onCreated?(id)
@@ -1121,7 +1122,7 @@ private struct SessionRow: View {
             }.disabled(session.profile == nil)
             Button("Agent history", systemImage: "person.2") { composerFocused = false; showingAgentHistory = true }
             Button("Agent settings", systemImage: "slider.horizontal.3") { composerFocused = false; showingModelControls = true }
-            Button("New session", systemImage: "plus.bubble") {
+            Button("Новый тред как этот", systemImage: "plus.bubble") {
                 composerFocused = false
                 Task { await session.createSiblingThread(of: threadID) }
             }.disabled(session.state != .live || !session.capabilities.contains("thread.create") || session.creatingThread || session.workspaceProgress != nil || !isExposed)

@@ -229,12 +229,12 @@ internal fun NewSessionDialog(state: AppState, model: ZedLinkViewModel, dismiss:
                     }
                 }
                 location?.let { Text("Проект: ${it.project.name} · ${it.host.label}", color = Muted, fontSize = 12.sp) }
-                Text("The agent, model, tools, permissions, and project remain configured in desktop Zed.", color = Muted, fontSize = 12.sp)
+                Text("The model and mode are taken from the latest thread of this agent here; tools, permissions, and project remain configured in desktop Zed.", color = Muted, fontSize = 12.sp)
             }
         },
         confirmButton = {
             TextButton(enabled = state.createAgents.isNotEmpty() && !state.creatingThread, onClick = {
-                if (location != null) scope.launch { model.workspaces.createThread(title, agentId, location) } else model.createThread(title, agentId)
+                if (location != null) scope.launch { model.workspaces.createThread(title, agentId, location, model.workspaces.settingsSource(agentId, location)) } else model.createThread(title, agentId)
                 dismiss()
             }) { Text("CREATE") }
         },

@@ -77,6 +77,7 @@ internal suspend fun ZedLinkViewModel.createSiblingThread(threadId: String): Str
             if (result.optString("outcome") == "ready" && id.isNotBlank()) {
                 reloadThreads()
                 mutate { it.copy(creatingThread = false) }
+                if (id != threadId) carrySettings(client, threadId, id)
                 selectThread(id).join()
                 return@around id
             }
@@ -87,6 +88,47 @@ internal suspend fun ZedLinkViewModel.createSiblingThread(threadId: String): Str
     } catch (cancelled: CancellationException) { throw cancelled }
     catch (error: Exception) { reportIssue(error.message.orEmpty()); null }
     finally { mutate { it.copy(creatingThread = false) } }
+}
+
+/**
+ * Gives `threadId` the model, profile, thinking, mode and agent options of `source`
+ * (`SessionManager.carrySettings`), one change at a time and only where the new thread offers the same choice.
+ */
+internal suspend fun ZedLinkViewModel.carrySettings(client: GatewayClient, source: String, threadId: String) {
+    if ("thread.settings" !in state.capabilities || "thread.settings.update" !in state.capabilities) return
+    val instance = state.instanceId ?: return
+    val epoch = state.epoch ?: return
+    fun base(id: String) = JSONObject().put("instance_id", instance).put("epoch", epoch).put("thread_id", id)
+    suspend fun settings(id: String): NativeThreadSettings? = try { ThreadSettingsDecoder.decode(client.rpc("thread.settings", base(id))) }
+        catch (cancelled: CancellationException) { throw cancelled } catch (_: Exception) { null }
+    val from = settings(source) ?: return
+    var to = settings(threadId) ?: return
+    var failed = false
+    suspend fun update(change: JSONObject.() -> Unit) {
+        try { to = ThreadSettingsDecoder.decode(client.rpc("thread.settings.update", base(threadId).apply(change))) }
+        catch (cancelled: CancellationException) { throw cancelled } catch (_: Exception) { failed = true }
+    }
+    val modelId = from.modelId
+    val providerId = from.providerId
+    if (modelId != null && providerId != null && (to.modelId != modelId || to.providerId != providerId) &&
+        to.models.any { it.providerId == providerId && it.modelId == modelId }) update { put("provider_id", providerId).put("model_id", modelId) }
+    from.profileId?.let { profile ->
+        if (profile != to.profileId && to.profiles.any { it.id == profile }) update { put("profile_id", profile) }
+    }
+    val thinking = from.thinkingEnabled
+    val now = to.thinkingEnabled
+    if (thinking != null && now != null && thinking != now && to.thinkingSupported && (thinking || to.thinkingCanDisable)) update { put("thinking_enabled", thinking) }
+    from.modes?.currentId?.let { mode ->
+        val modes = to.modes
+        if (modes != null && modes.currentId != mode && modes.available.any { it.id == mode }) update { put("mode_id", mode) }
+    }
+    for (option in from.configOptions) {
+        val value = option.currentValue ?: continue
+        val target = to.configOptions.firstOrNull { it.id == option.id } ?: continue
+        if (target.currentValue != value && target.options.any { it.value == value })
+            update { put("config_option", JSONObject().put("id", option.id).put("value", value)) }
+    }
+    if (failed) reportIssue("The new thread was created, but some settings of the original thread could not be applied.")
 }
 
 /** It travels as a file: Zed takes at most 3000 bytes of message text. */

@@ -305,11 +305,20 @@ class SessionWorkspaces(private val application: Application, private val model:
         hostId
     }
 
+    /** A loaded thread with `agentId` in `workspace` (or anywhere without one) whose settings a new thread there starts from. */
+    fun settingsSource(agentId: String, workspace: WorkspaceLocation?): String? =
+        state.threads.firstOrNull { thread ->
+            thread.agentId == agentId && thread.status != "Saved copy" &&
+                (workspace == null || location(thread)?.project?.id == workspace.project.id)
+        }?.id
+
     /**
      * Creates a native thread and opens it. With `workspace`, a closed workspace is opened first and
-     * its identity is sent as `host_id`/`project_id`/`workspace_paths`.
+     * its identity is sent as `host_id`/`project_id`/`workspace_paths`. `settingsFrom` names a thread
+     * whose model, profile, thinking, mode and agent options the new thread takes over.
      */
-    suspend fun createThread(title: String, agentId: String, workspace: WorkspaceLocation? = null): String? = ServerActivity.around("Создаю тред…") {
+    suspend fun createThread(title: String, agentId: String, workspace: WorkspaceLocation? = null,
+                             settingsFrom: String? = null): String? = ServerActivity.around("Создаю тред…") {
         if ("thread.create" !in state.capabilities || state.instanceId == null || creating) return@around null
         var location = workspace
         if (workspace != null && !workspace.project.open) {
@@ -333,6 +342,7 @@ class SessionWorkspaces(private val application: Application, private val model:
                 if (result.opt("outcome") == "ready" && id != null) {
                     rememberAgent(agentId, location?.host?.id)
                     model.reloadThreads()
+                    if (settingsFrom != null && settingsFrom != id) model.carrySettings(client, settingsFrom, id)
                     model.selectThread(id).join()
                     return@around id
                 }
@@ -366,14 +376,15 @@ class SessionWorkspaces(private val application: Application, private val model:
         state.threads.firstOrNull { it.id == ref.threadId }?.let { thread ->
             if (supported && hosts.isEmpty()) load()
             val agentId = thread.agentId ?: state.createAgents.firstOrNull { it.name == thread.agentName }?.id
-            return createThread("", agentId ?: state.createAgents.firstOrNull()?.id ?: "zed-agent", location(thread)) != null
+            return createThread("", agentId ?: state.createAgents.firstOrNull()?.id ?: "zed-agent", location(thread), settingsFrom = thread.id) != null
         }
         if (supported) load()
         val host = hosts.firstOrNull { host -> host.projects.any { p -> p.id == ref.projectId || p.threads.any { it.id == ref.threadId } } }
         val project = host?.projects?.firstOrNull { it.id == ref.projectId } ?: host?.projects?.firstOrNull { p -> p.threads.any { it.id == ref.threadId } }
         if (host == null || project == null) { model.reportIssue("The project of this thread is unknown to desktop Zed."); return false }
         val agentId = state.createAgents.firstOrNull { it.id == ref.agent || it.name == ref.agent }?.id ?: state.createAgents.firstOrNull()?.id ?: "zed-agent"
-        return createThread("", agentId, WorkspaceLocation(host, project)) != null
+        val location = WorkspaceLocation(host, project)
+        return createThread("", agentId, location, settingsSource(agentId, location)) != null
     }
 
     /**

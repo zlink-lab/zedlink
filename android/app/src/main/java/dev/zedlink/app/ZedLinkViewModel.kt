@@ -575,7 +575,11 @@ class ZedLinkViewModel(application: Application) : AndroidViewModel(application)
                     .put("title", title.trim().ifEmpty { JSONObject.NULL }).put("agent_id", agentId)
                 val result = activeClient.rpc("thread.create", params, requestId)
                 if (result.optString("outcome") == "ready" && result.optString("thread_id").isNotBlank()) {
-                    loadThreads(); selectThread(result.getString("thread_id")); return@launch
+                    val id = result.getString("thread_id")
+                    val source = workspaces.settingsSource(agentId, null)
+                    loadThreads()
+                    if (source != null && source != id) carrySettings(activeClient, source, id)
+                    selectThread(id); return@launch
                 }
                 if (result.optString("outcome") != "creating") throw GatewayException("Zed returned an invalid creation state.")
                 delay(250)
