@@ -45,6 +45,7 @@ use uuid::Uuid;
 mod autopilot;
 mod codex_status;
 mod db;
+mod desktop;
 mod feed;
 mod idle_projects;
 mod limits;
@@ -1896,10 +1897,10 @@ impl Gateway {
         let mut reader = BufReader::new(stream);
         let mut request = Vec::new();
         (&mut reader)
-            .take(1025)
+            .take(desktop::MAX_ADMIN_REQUEST as u64 + 1)
             .read_until(b'\n', &mut request)
             .await?;
-        if request.len() > 1024 || !request.ends_with(b"\n") {
+        if request.len() > desktop::MAX_ADMIN_REQUEST || !request.ends_with(b"\n") {
             bail!("invalid admin request");
         }
         let request: Value = serde_json::from_slice(&request)?;
@@ -1918,6 +1919,7 @@ impl Gateway {
                     })).collect::<Vec<_>>()})
             }
             Some("shutdown") => json!({"stopping":true}),
+            Some("rpc") => self.desktop_rpc(&request).await,
             Some("reload-tls") => {
                 let mut replacements = Vec::with_capacity(self.0.tls_identities.len());
                 for identity in &self.0.tls_identities {
