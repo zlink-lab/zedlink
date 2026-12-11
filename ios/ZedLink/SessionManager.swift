@@ -955,9 +955,11 @@ import Network
     /// Creates a native thread and selects it. With `workspace`, a closed workspace is opened first
     /// and its identity is sent as `host_id`/`project_id`/`workspace_paths` (older bridges ignore
     /// these and create the thread in the target's project). `contextPaths` and `forkedAnswer` are
-    /// attached to the draft.
+    /// attached to the draft. `settingsFrom` names a thread whose model, profile, thinking, mode and
+    /// agent options the new thread takes over.
     func createThread(title: String, agentID: String, workspace: WorkspaceLocation? = nil,
-                      contextPaths initialPaths: [String] = [], forkedAnswer: String? = nil) async -> String? {
+                      contextPaths initialPaths: [String] = [], forkedAnswer: String? = nil,
+                      settingsFrom source: String? = nil) async -> String? {
         let serverActivity = ServerActivity.shared.begin("Создаю тред…")
         defer { serverActivity.end() }
         guard capabilities.contains("thread.create"), client != nil, instanceID != nil, epoch != nil,
@@ -998,6 +1000,7 @@ import Network
                 if result["outcome"] as? String == "ready", let id = result["thread_id"] as? String {
                     rememberAgent(agentID, hostID: location?.host.id)
                     try await loadThreads()
+                    if let source, source != id { await carrySettings(from: source, to: id) }
                     await select(id)
                     if selectedThreadID == id {
                         for path in initialPaths.prefix(8) { contextPaths.insert(path) }
@@ -1015,6 +1018,64 @@ import Network
             issue = error.localizedDescription
             return nil
         }
+    }
+
+    /// A loaded thread with `agentID` in `workspace` (or anywhere without one) whose settings a new
+    /// thread there starts from.
+    func settingsSource(agentID: String, workspace: WorkspaceLocation?) -> String? {
+        threads.first { thread in
+            thread.agentID == agentID && thread.status != "Saved copy"
+                && (workspace == nil || workspaceLocation(for: thread)?.project.id == workspace?.project.id)
+        }?.id
+    }
+
+    /// Gives `threadID` the model, profile, thinking, mode and agent options of `source`, one change
+    /// at a time and only where the new thread offers the same choice.
+    private func carrySettings(from source: String, to threadID: String) async {
+        guard capabilities.contains("thread.settings"), capabilities.contains("thread.settings.update"),
+              let client, let instanceID, let epoch else { return }
+        let base: [String: Any] = ["instance_id": instanceID, "epoch": epoch, "thread_id": threadID]
+        func settings(_ id: String) async -> [String: Any]? {
+            var params: [String: Any] = base
+            params["thread_id"] = id
+            return try? await client.rpc("thread.settings", params: params)
+        }
+        guard let from = await settings(source), var to = await settings(threadID) else { return }
+        var failed = false
+        func update(_ change: [String: Any]) async {
+            do { to = try await client.rpc("thread.settings.update", params: base.merging(change) { $1 }) }
+            catch { failed = true }
+        }
+        if let model = from["model"] as? [String: Any],
+           let provider = model["provider_id"] as? String, let modelID = model["id"] as? String {
+            let current = to["model"] as? [String: Any]
+            let offered = (to["models"] as? [[String: Any]] ?? []).contains {
+                $0["provider_id"] as? String == provider && $0["id"] as? String == modelID
+            }
+            if offered && (current?["provider_id"] as? String != provider || current?["id"] as? String != modelID) {
+                await update(["provider_id": provider, "model_id": modelID])
+            }
+        }
+        if let profile = from["profile_id"] as? String, profile != to["profile_id"] as? String,
+           (to["profiles"] as? [[String: Any]] ?? []).contains(where: { $0["id"] as? String == profile }) {
+            await update(["profile_id": profile])
+        }
+        if let thinking = from["thinking_enabled"] as? Bool, let now = to["thinking_enabled"] as? Bool, thinking != now,
+           to["thinking_supported"] as? Bool == true, thinking || to["thinking_can_disable"] as? Bool == true {
+            await update(["thinking_enabled": thinking])
+        }
+        if let mode = NativeThreadSettings.decodeModes(from["modes"])?.currentID,
+           let modes = NativeThreadSettings.decodeModes(to["modes"]), modes.currentID != mode,
+           modes.available.contains(where: { $0.id == mode }) {
+            await update(["mode_id": mode])
+        }
+        for option in NativeThreadSettings.decodeConfigOptions(from["config_options"]) {
+            guard let value = option.currentValue,
+                  let target = NativeThreadSettings.decodeConfigOptions(to["config_options"]).first(where: { $0.id == option.id }),
+                  target.currentValue != value, target.options.contains(where: { $0.value == value }) else { continue }
+            await update(["config_option": ["id": option.id, "value": value]])
+        }
+        if failed { issue = "The new thread was created, but some settings of the original thread could not be applied." }
     }
 
     /// Opens a thread on the navigation stack of the tab in use (Sessions or Summary).
@@ -1064,7 +1125,7 @@ import Network
             agentID = createAgents.first(where: { $0.name == thread.agentName })?.id
         }
         let location: WorkspaceLocation? = workspaceLocation(for: thread)
-        guard let id = await createThread(title: "", agentID: agentID ?? createAgents.first?.id ?? "zed-agent", workspace: location, contextPaths: paths, forkedAnswer: forkedAnswer) else { return nil }
+        guard let id = await createThread(title: "", agentID: agentID ?? createAgents.first?.id ?? "zed-agent", workspace: location, contextPaths: paths, forkedAnswer: forkedAnswer, settingsFrom: threadID) else { return nil }
         navigate(toThread: id)
         return id
     }
@@ -1106,8 +1167,9 @@ import Network
         if createAgents.isEmpty { await loadCreateOptions() }
         let agentID: String = createAgents.first(where: { $0.id == ref.agent || $0.name == ref.agent })?.id
             ?? createAgents.first?.id ?? "zed-agent"
-        guard let id = await createThread(title: "", agentID: agentID,
-                                          workspace: WorkspaceLocation(host: host, project: project)) else { return false }
+        let location = WorkspaceLocation(host: host, project: project)
+        guard let id = await createThread(title: "", agentID: agentID, workspace: location,
+                                          settingsFrom: settingsSource(agentID: agentID, workspace: location)) else { return false }
         navigate(toThread: id)
         return true
     }

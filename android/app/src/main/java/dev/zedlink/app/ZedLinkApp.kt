@@ -203,7 +203,7 @@ private fun ConversationScreen(state: AppState, model: ZedLinkViewModel) {
                     DropdownMenuItem(text = { Text("Перейти в воркспейс") }, leadingIcon = { Icon(Icons.Default.Folder, null) },
                         enabled = state.profile != null && threadId != null,
                         onClick = { showActions = false; threadId?.let(::showThreadWorkspace) })
-                    DropdownMenuItem(text = { Text("Новый тред рядом") }, leadingIcon = { Icon(Icons.Default.AddComment, null) },
+                    DropdownMenuItem(text = { Text("Новый тред как этот") }, leadingIcon = { Icon(Icons.Default.AddComment, null) },
                         enabled = state.live && "thread.create" in state.capabilities && !state.creatingThread &&
                             model.workspaces.progress == null && state.threads.any { it.id == threadId },
                         onClick = { showActions = false; threadId?.let { id -> model.viewModelScope.launch { model.createSiblingThread(id) } } })

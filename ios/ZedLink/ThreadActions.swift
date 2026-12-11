@@ -52,7 +52,8 @@ extension SessionManager {
     }
 }
 
-/// Long press on a thread row: mark as read, pin, go to its workspace, see its parameters.
+/// Long press on a thread row: mark as read, pin, go to its workspace, start a new thread like it,
+/// see its parameters.
 struct ThreadActionsMenu: ViewModifier {
     @EnvironmentObject private var session: SessionManager
     @EnvironmentObject private var library: SessionLibrary
@@ -80,6 +81,15 @@ struct ThreadActionsMenu: ViewModifier {
                     Task { await session.showWorkspace(of: ref, profiles: profiles.profiles) }
                 }
                 .disabled(session.demoPreview)
+                Button("Новый тред как этот", systemImage: "plus.bubble") {
+                    dismissZedLinkKeyboard()
+                    Task {
+                        if await session.createThread(nextTo: ref, profiles: profiles.profiles),
+                           let profile = session.profile { profiles.markUsed(profile) }
+                    }
+                }
+                .disabled(session.demoPreview || session.creatingThread || session.workspaceProgress != nil)
+                .accessibilityIdentifier("thread-new-like-this")
                 Button("Параметры треда", systemImage: "info.circle") { info = ref }
             }
         }
