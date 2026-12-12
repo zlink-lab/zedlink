@@ -1205,6 +1205,10 @@ private struct SessionRow: View {
                         .background { if entryIndex == anchorIndex { anchorPosition } }
                         .id(entryIndex)
                     }
+                    // The agent is still working on the desktop (not waiting for the user): three dots at the end.
+                    if live && snapshot.isBusy && snapshot.pendingApprovals.isEmpty && session.elicitations.isEmpty {
+                        TypingDots().padding(.horizontal, 16).padding(.vertical, 10)
+                    }
                     AutopilotThreadNotes(threadID: snapshot.threadID,
                                          trigger: [snapshot.status, String(snapshot.currentTurnID ?? -1), String(snapshot.totalEntries)].joined(separator: "|"))
                     if !fallbackApprovals.isEmpty {

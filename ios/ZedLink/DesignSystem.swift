@@ -172,3 +172,25 @@ struct PlaceBadge: View {
         }
     }
 }
+
+/// Three dots fading in turn: the agent is working on the desktop. Still with Reduce Motion.
+struct TypingDots: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        TimelineView(.animation(minimumInterval: 1 / 30, paused: reduceMotion)) { context in
+            let phase: Double = reduceMotion ? 0 : context.date.timeIntervalSinceReferenceDate.truncatingRemainder(dividingBy: 1.2) / 0.4
+            HStack(spacing: 5) {
+                ForEach(0..<3, id: \.self) { dot in
+                    // Each dot is brightest when the phase passes it.
+                    let distance: Double = min(abs(phase - Double(dot)), 3 - abs(phase - Double(dot)))
+                    Circle().fill(ZLTheme.muted).frame(width: 7, height: 7)
+                        .opacity(reduceMotion ? 0.6 : 1 - 0.7 * min(distance, 1))
+                }
+            }
+        }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("Агент работает")
+        .accessibilityIdentifier("agent-working")
+    }
+}

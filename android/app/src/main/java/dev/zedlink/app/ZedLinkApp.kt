@@ -572,6 +572,10 @@ private fun Messages(snapshot: ThreadSnapshot, model: ZedLinkViewModel, modifier
         items(fallbackApprovals, key = { "approval:${it.subagentId}:${it.turnId}:${it.id}" }) { ApprovalCard(it, model::respondApproval) }
         items(fallbackQuestions, key = { "elicitation:${it.id}" }) { ElicitationCard(it, model) }
         model.state.editReview?.let { review -> item("edit-review") { EditReviewCard(review, model) } }
+        // The agent is still working on the desktop (not waiting for the user): three dots at the end.
+        if (snapshot.isBusy && model.state.live && snapshot.approvals.isEmpty() && model.state.elicitations.isEmpty()) {
+            item("agent-working") { TypingDots(Modifier.padding(horizontal = 16.dp, vertical = 8.dp)) }
+        }
         item("autopilot-notes") { AutopilotThreadNotes(model, snapshot) }
     }
     }

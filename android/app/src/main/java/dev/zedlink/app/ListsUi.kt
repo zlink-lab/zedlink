@@ -17,8 +17,12 @@ import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -137,16 +141,27 @@ internal fun projectHue(project: String): Color = projectHues[ProjectTint.slot(p
     }
 }
 
-/** One choice out of a few, as a segmented control (iOS `.pickerStyle(.segmented)`). */
+/**
+ * One choice out of a few, as a segmented control (iOS `.pickerStyle(.segmented)`). `icon` puts a
+ * symbol before a label; its `description` is what TalkBack reads for that option.
+ */
 @OptIn(ExperimentalMaterial3Api::class)
-@Composable internal fun <T> SegmentedChoice(options: List<Pair<T, String>>, selected: T, modifier: Modifier = Modifier, select: (T) -> Unit) {
+@Composable internal fun <T> SegmentedChoice(options: List<Pair<T, String>>, selected: T, modifier: Modifier = Modifier,
+                                             icon: (T) -> Pair<ImageVector, String>? = { null }, select: (T) -> Unit) {
     SingleChoiceSegmentedButtonRow(modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp)) {
         options.forEachIndexed { index, (value, label) ->
             SegmentedButton(selected = value == selected, onClick = { select(value) },
                 shape = SegmentedButtonDefaults.itemShape(index, options.size),
                 colors = SegmentedButtonDefaults.colors(activeContainerColor = Raised, activeContentColor = Ink, inactiveContainerColor = Black,
                     inactiveContentColor = Ink, activeBorderColor = Line, inactiveBorderColor = Line),
-                icon = {}) { Text(label, fontSize = 12.sp, maxLines = 1) }
+                icon = {}) {
+                val symbol = icon(value)
+                if (symbol == null) Text(label, fontSize = 12.sp, maxLines = 1)
+                else Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Icon(symbol.first, symbol.second, modifier = Modifier.size(16.dp))
+                    if (label.isNotEmpty()) Text(label, fontSize = 12.sp, maxLines = 1, fontWeight = FontWeight.Bold)
+                }
+            }
         }
     }
 }
@@ -185,5 +200,20 @@ internal data class HoldAction(val label: String, val enabled: Boolean = true, v
         horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         CircularProgressIndicator(Modifier.size(14.dp), strokeWidth = 1.5.dp, color = Ink)
         Text(text, color = Muted, fontSize = 13.sp)
+    }
+}
+
+/** Three dots fading in turn: the agent is working on the desktop. */
+@Composable internal fun TypingDots(modifier: Modifier = Modifier) {
+    val pulse = androidx.compose.animation.core.rememberInfiniteTransition(label = "typing")
+    val phase by pulse.animateFloat(0f, 3f, androidx.compose.animation.core.infiniteRepeatable(
+        androidx.compose.animation.core.tween(1200, easing = androidx.compose.animation.core.LinearEasing)), label = "phase")
+    Row(modifier.semantics(mergeDescendants = true) { contentDescription = "Агент работает" },
+        horizontalArrangement = Arrangement.spacedBy(5.dp), verticalAlignment = Alignment.CenterVertically) {
+        repeat(3) { dot ->
+            // Each dot is brightest when the phase passes it.
+            val distance = minOf(kotlin.math.abs(phase - dot), 3f - kotlin.math.abs(phase - dot))
+            Box(Modifier.size(7.dp).alpha(1f - 0.7f * distance.coerceAtMost(1f)).clip(CircleShape).background(Muted))
+        }
     }
 }

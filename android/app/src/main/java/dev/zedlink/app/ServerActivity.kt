@@ -18,11 +18,14 @@ import java.util.UUID
  * does not announce itself. All calls happen on the main thread.
  */
 object ServerActivity {
-    data class Operation(val label: String, val startedMillis: Long)
-    data class Banner(val label: String, val slow: Boolean)
+    data class Operation(val label: String, val startedMillis: Long, val cancellable: Boolean = false)
+    /** `cancellable`: the banner shows ✕, which abandons the cancellable operations. */
+    data class Banner(val label: String, val slow: Boolean, val cancellable: Boolean = false)
 
     /** Ends its operation; call `end()` in a `finally` block. */
     class Ticket internal constructor(private val id: String?) {
+        /** The user tapped ✕: the operation must not act on its result (open a screen and so on). */
+        val isCancelled: Boolean get() = id != null && id in cancelled
         fun end() { id?.let(::finish) }
     }
 
@@ -35,15 +38,16 @@ object ServerActivity {
     var banner by mutableStateOf<Banner?>(null)
         private set
     private val operations = mutableMapOf<String, Operation>()
+    private val cancelled = mutableSetOf<String>()
     private var shownSince: Long? = null
     private var timer: Job? = null
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
 
     /** A null label announces nothing (the same code path used by a background refresh). */
-    fun begin(label: String?): Ticket {
+    fun begin(label: String?, cancellable: Boolean = false): Ticket {
         if (label == null) return Ticket(null)
         val id = UUID.randomUUID().toString()
-        operations[id] = Operation(label, System.currentTimeMillis())
+        operations[id] = Operation(label, System.currentTimeMillis(), cancellable)
         update()
         return Ticket(id)
     }
@@ -54,8 +58,27 @@ object ServerActivity {
         try { return block() } finally { ticket.end() }
     }
 
+    /** Runs `block` with a banner label and ✕; `block` checks `isCancelled` before acting on its result. */
+    suspend fun <T> aroundCancellable(label: String, block: suspend (Ticket) -> T): T {
+        val ticket = begin(label, cancellable = true)
+        try { return block(ticket) } finally { ticket.end() }
+    }
+
+    /**
+     * ✕ on the banner: the cancellable operations stop announcing themselves and drop their result.
+     * Their requests are not torn down midway, so a half-made connection is never left behind.
+     */
+    fun cancel() {
+        val ids = operations.filterValues { it.cancellable }.keys.toList()
+        cancelled += ids
+        ids.forEach(operations::remove)
+        if (ids.isNotEmpty()) shownSince = 0L // hide at once, without the minimum display time
+        update()
+    }
+
     private fun finish(id: String) {
         operations.remove(id)
+        cancelled.remove(id)
         update()
     }
 
@@ -63,7 +86,7 @@ object ServerActivity {
     fun banner(operations: Collection<Operation>, now: Long): Banner? {
         val visible = operations.filter { now - it.startedMillis >= SHOW_AFTER_MILLIS }
         val newest = visible.maxByOrNull { it.startedMillis } ?: return null
-        return Banner(newest.label, visible.any { now - it.startedMillis >= SLOW_AFTER_MILLIS })
+        return Banner(newest.label, visible.any { now - it.startedMillis >= SLOW_AFTER_MILLIS }, visible.any { it.cancellable })
     }
 
     private fun update() {

@@ -17,6 +17,8 @@ import androidx.compose.material.icons.filled.BarChart
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.DoneAll
 import androidx.compose.material.icons.filled.Notifications
+import androidx.compose.material.icons.outlined.Email
+import androidx.compose.material.icons.outlined.Notifications
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -75,10 +77,19 @@ import kotlinx.coroutines.launch
             }
             IconButton(onClick = { nav.push(Route.Statistics) }) { Icon(Icons.Default.BarChart, "Статистика", tint = Ink) }
         }
+        // Unread threads are letters (an envelope and their count), notifications the bell.
+        fun count(n: Int) = when { n <= 0 -> ""; n > 99 -> "99+"; else -> n.toString() }
         SegmentedChoice(listOf(SummaryScope.ALL to "Все",
-            SummaryScope.UNREAD to (if (unreadThreads > 0) "Непрочитанные · $unreadThreads" else "Непрочитанные"),
-            SummaryScope.NOTIFICATIONS to (if (extras.unreadFeedCount > 0) "Уведомления · ${extras.unreadFeedCount}" else "Уведомления")),
-            nav.summaryScope) { nav.summaryScope = it }
+            SummaryScope.UNREAD to count(unreadThreads),
+            SummaryScope.NOTIFICATIONS to count(extras.unreadFeedCount)),
+            nav.summaryScope, icon = { scope ->
+                when (scope) {
+                    SummaryScope.UNREAD -> Icons.Outlined.Email to (if (unreadThreads > 0) "Непрочитанные: $unreadThreads" else "Непрочитанные")
+                    SummaryScope.NOTIFICATIONS -> Icons.Outlined.Notifications to
+                        (if (extras.unreadFeedCount > 0) "Уведомления: ${extras.unreadFeedCount}" else "Уведомления")
+                    else -> null
+                }
+            }) { nav.summaryScope = it }
         summary.disconnected.forEach { project -> key(project.id) { DisconnectedProjectRow(model, project) } }
         Refreshable({
             model.refreshSummary()

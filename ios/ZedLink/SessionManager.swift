@@ -202,6 +202,8 @@ import Network
         }
     }
     @Published private(set) var notificationNeedsWorkspace = false
+    /// The last `openThread` was dropped with ✕ on the activity banner: callers show no error.
+    private(set) var openCancelled = false
     @Published private(set) var pending: PendingSend?
     /// The gateway's answer to an intercepted `/auto …` command (`result.intercepted == "autopilot"`).
     @Published private(set) var autopilotNote: String?
@@ -2845,8 +2847,15 @@ import Network
     func openThread(gatewayID: String, targetID requestedTarget: String?, threadID: String,
                     hostID: String?, projectID: String?, profiles: [ConnectionProfile],
                     destination: ThreadDestination = .sessions, focus: ThreadFocus? = nil) async -> Bool {
-        let serverActivity = ServerActivity.shared.begin("Открываю тред…")
+        let serverActivity = ServerActivity.shared.begin("Открываю тред…", cancellable: true)
         defer { serverActivity.end() }
+        openCancelled = false
+        // ✕ on the banner: stay where the user is and report nothing.
+        func cancelled() -> Bool {
+            guard serverActivity.isCancelled else { return false }
+            openCancelled = true
+            return true
+        }
         let target: String? = requestedTarget.flatMap { $0.isEmpty ? nil : $0 }
         let sameGateway: Bool = profile?.gatewayID.caseInsensitiveCompare(gatewayID) == .orderedSame
         if !sameGateway || (target != nil && target != targetID) || state != .live {
@@ -2860,11 +2869,13 @@ import Network
             if sameGateway && (target == nil || target == targetID) { await refresh() }
             else { await connect(candidate, target: target) }
         }
+        if cancelled() { return false }
         guard state == .live else {
             if issue.isEmpty { issue = "Reconnect before opening this thread." }
             return false
         }
         if supportsWorkspaces && workspaceHosts.isEmpty { await loadWorkspaces() }
+        if cancelled() { return false }
         var hostRow: WorkspaceHost? = nil
         if let hostID { hostRow = workspaceHosts.first(where: { $0.id == hostID }) }
         if hostRow == nil, let projectID {
@@ -2879,8 +2890,11 @@ import Network
             setWorkspaceFilter(nil)
         }
         if !threads.contains(where: { $0.id == threadID }) {
-            guard await recoverThread(threadID) else { notificationNeedsWorkspace = true; return false }
+            let recovered: Bool = await recoverThread(threadID)
+            if cancelled() { return false }
+            guard recovered else { notificationNeedsWorkspace = true; return false }
         }
+        if cancelled() { return false }
         if notificationNeedsWorkspace { clearIssue() }
         threadFocus = focus
         switch destination {

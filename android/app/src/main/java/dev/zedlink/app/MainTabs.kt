@@ -3,10 +3,12 @@ package dev.zedlink.app
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ListAlt
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Forum
 import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.Settings
@@ -242,7 +244,7 @@ class AppNavigator {
     }
 }
 
-/** What the app waits on the server for; never takes touches. */
+/** What the app waits on the server for; only its ✕ (on an operation that can be dropped) takes touches. */
 @Composable private fun ServerActivityBanner(modifier: Modifier) {
     val banner = ServerActivity.banner ?: return
     Row(modifier.padding(horizontal = 24.dp, vertical = 4.dp).shadow(8.dp, CircleShape).clip(CircleShape).background(Raised)
@@ -250,6 +252,10 @@ class AppNavigator {
         verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         CircularProgressIndicator(Modifier.size(14.dp), strokeWidth = 1.5.dp, color = Ink)
         Text(if (banner.slow) banner.label + " Сервер отвечает дольше обычного" else banner.label,
-            color = Ink, fontSize = 12.sp, fontWeight = FontWeight.Medium, maxLines = 2)
+            color = Ink, fontSize = 12.sp, fontWeight = FontWeight.Medium, maxLines = 2, modifier = Modifier.weight(1f, fill = false))
+        if (banner.cancellable) {
+            Icon(Icons.Default.Close, "Прервать", tint = Muted,
+                modifier = Modifier.size(28.dp).clip(CircleShape).clickable(onClick = ServerActivity::cancel).padding(5.dp))
+        }
     }
 }

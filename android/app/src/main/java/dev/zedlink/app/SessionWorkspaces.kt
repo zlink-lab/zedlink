@@ -392,11 +392,13 @@ class SessionWorkspaces(private val application: Application, private val model:
      * the thread's workspace, loads the thread in Zed if needed and opens it on `destination`'s stack.
      */
     suspend fun openThread(gatewayId: String, targetId: String?, threadId: String, hostId: String?, projectId: String?,
-                           profiles: List<ConnectionProfile>, destination: MainTab = MainTab.SUMMARY): Boolean = ServerActivity.around("Открываю тред…") {
+                           profiles: List<ConnectionProfile>, destination: MainTab = MainTab.SUMMARY): Boolean = ServerActivity.aroundCancellable("Открываю тред…") { ticket ->
         val target = targetId?.takeIf(String::isNotEmpty)
-        if (!reach(gatewayId, target, profiles, "This thread belongs to a connection that is not saved on this phone.")) return@around false
-        if (!state.live) { if (state.issue.isEmpty()) model.reportIssue("Reconnect before opening this thread."); return@around false }
+        if (!reach(gatewayId, target, profiles, "This thread belongs to a connection that is not saved on this phone.")) return@aroundCancellable false
+        if (ticket.isCancelled) return@aroundCancellable false
+        if (!state.live) { if (state.issue.isEmpty()) model.reportIssue("Reconnect before opening this thread."); return@aroundCancellable false }
         if (supported && hosts.isEmpty()) load()
+        if (ticket.isCancelled) return@aroundCancellable false
         val host = hostId?.let { id -> hosts.firstOrNull { it.id == id } }
             ?: projectId?.let { id -> hosts.firstOrNull { h -> h.projects.any { it.id == id } } }
         if (host != null) {
@@ -407,7 +409,9 @@ class SessionWorkspaces(private val application: Application, private val model:
             val thread = state.threads.firstOrNull { it.id == threadId }
             if (current != null && thread != null && !current.matches(thread, hosts)) setFilter(null)
         }
-        if (state.threads.none { it.id == threadId } && !recoverThread(threadId)) return@around false
+        if (state.threads.none { it.id == threadId } && !recoverThread(threadId)) return@aroundCancellable false
+        // ✕ on the banner: stay where the user is.
+        if (ticket.isCancelled) return@aroundCancellable false
         model.navigator.showThread(threadId, destination)
         true
     }

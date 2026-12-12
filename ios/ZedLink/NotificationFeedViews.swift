@@ -56,7 +56,7 @@ struct FeedButton: View {
                     hostID: item.hostID, projectID: item.projectID, profiles: profiles.profiles, destination: .summary,
                     focus: ThreadFocus(threadID: threadID, entryIndex: item.entryIndex, event: item.event))
                 // The thread is gone or unreachable: the text is still readable.
-                if !opened { session.openedAlert = item }
+                if !opened && !session.openCancelled { session.openedAlert = item }
             }
         } label: { FeedRow(item: item, opening: opening, unread: unread) }
         .buttonStyle(.plain)

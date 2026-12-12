@@ -14,7 +14,7 @@ enum SummaryScope: String, CaseIterable, Identifiable {
     }
 }
 
-/// "Все · Непрочитанные · 🔔", always above the Summary list.
+/// "Все · ✉️ · 🔔", always above the Summary list: unread threads are letters, notifications the bell.
 struct SummaryScopeBar: View {
     @Binding var scope: SummaryScope
     let unreadThreads: Int
@@ -22,16 +22,16 @@ struct SummaryScopeBar: View {
 
     var body: some View {
         HStack(spacing: 8) {
-            button(.all, title: "Все", symbol: nil, count: 0)
-            button(.unread, title: "Непрочитанные", symbol: nil, count: unreadThreads)
-            button(.notifications, title: nil, symbol: "bell", count: newNotifications)
+            button(.all, title: "Все", symbol: nil, count: 0, name: "Все")
+            button(.unread, title: nil, symbol: "envelope", count: unreadThreads, name: "Непрочитанные")
+            button(.notifications, title: nil, symbol: "bell", count: newNotifications, name: "Уведомления")
         }
         .padding(.horizontal, 16).padding(.vertical, 6)
         .background(ZLTheme.background)
         .overlay(alignment: .bottom) { Hairline() }
     }
 
-    private func button(_ value: SummaryScope, title: String?, symbol: String?, count: Int) -> some View {
+    private func button(_ value: SummaryScope, title: String?, symbol: String?, count: Int, name: String) -> some View {
         let selected: Bool = scope == value
         return Button { scope = value } label: {
             HStack(spacing: 5) {
@@ -52,7 +52,7 @@ struct SummaryScopeBar: View {
             .contentShape(Capsule())
         }
         .buttonStyle(.plain)
-        .accessibilityLabel(title ?? "Уведомления")
+        .accessibilityLabel(name)
         .accessibilityValue(count > 0 ? "новых: \(count)" : "")
         .accessibilityAddTraits(selected ? .isSelected : [])
         .accessibilityIdentifier("summary-scope-" + value.rawValue)

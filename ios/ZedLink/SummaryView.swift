@@ -350,7 +350,7 @@ struct SummaryView: View {
                                                         projectID: entry.projectID, profiles: profiles.profiles,
                                                         destination: .summary)
             if opened, let profile = session.profile { profiles.markUsed(profile) }
-            else if !opened { openIssue = session.issue.isEmpty ? "Не удалось открыть тред." : session.issue }
+            else if !opened && !session.openCancelled { openIssue = session.issue.isEmpty ? "Не удалось открыть тред." : session.issue }
         }
     }
 }
