@@ -12,8 +12,8 @@ android {
         applicationId = "cx.m42.zlink"
         minSdk = 26
         targetSdk = 35
-        versionCode = 30
-        versionName = "0.5.9"
+        versionCode = 31
+        versionName = "0.5.10"
         buildConfigField("String", "UI_REVISION", "\"2026.12.13.1\"")
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
