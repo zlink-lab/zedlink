@@ -32,9 +32,17 @@ struct SummaryView: View {
     @AppStorage(ThreadGrouping.key) private var grouping = ThreadGrouping.time
     @State private var accordion = ProjectAccordion()
     @AppStorage("zedlink.summary.statisticsExpanded") private var statisticsExpanded = false
+    /// The project picked by tapping a row's project badge; the ✕ chip clears it.
+    @State private var projectFilter: ProjectKey?
 
+    /// Finished threads with unread events first (newest first among them), then the rest by last message.
     private var matching: [SummaryEntry] {
-        summary.entries.filter { search.isEmpty || $0.searchText.localizedCaseInsensitiveContains(search) }
+        let rows: [SummaryEntry] = summary.entries.filter {
+            (search.isEmpty || $0.searchText.localizedCaseInsensitiveContains(search))
+                && (projectFilter == nil || projectKey($0, severalGateways: false).id == projectFilter?.id)
+        }
+        let unseen: (SummaryEntry) -> Bool = { $0.status != .running && extras.unreadCount($0.id) > 0 }
+        return rows.filter(unseen) + rows.filter { !unseen($0) }
     }
 
     var body: some View {
@@ -46,10 +54,12 @@ struct SummaryView: View {
                         disconnectedSection
                         statusSection
                         statisticsSpoiler
+                        projectFilterRow
                         threadsSection
                     case .unread:
                         disconnectedSection
                         openIssueRow
+                        projectFilterRow
                         unreadSection
                     case .notifications:
                         disconnectedSection
@@ -197,6 +207,24 @@ struct SummaryView: View {
         }
     }
 
+    /// The project filter in force, with a ✕ that shows every project again.
+    @ViewBuilder private var projectFilterRow: some View {
+        if let projectFilter {
+            Button { withAnimation(.easeInOut(duration: 0.16)) { self.projectFilter = nil } } label: {
+                HStack(spacing: 6) {
+                    ProjectBadge(project: projectFilter.name)
+                    Image(systemName: "xmark.circle.fill").foregroundStyle(ZLTheme.muted)
+                }
+            }
+            .buttonStyle(.plain)
+            .listRowBackground(ZLTheme.background)
+            .listRowSeparator(.hidden)
+            .accessibilityLabel("Фильтр: \(projectFilter.name)")
+            .accessibilityHint("Показывает все проекты")
+            .accessibilityIdentifier("summary-project-filter")
+        }
+    }
+
     /// Every thread with unread events, also one the list no longer knows.
     private var unreadKeys: [String] { extras.unread.filter { $0.value > 0 }.keys.sorted() }
 
@@ -289,13 +317,26 @@ struct SummaryView: View {
 
     private func row(_ entry: SummaryEntry) -> some View {
         Button { open(entry) } label: {
-            SummaryRow(entry: entry, opening: opening == entry.id, unread: extras.unreadCount(entry.id))
+            SummaryRow(entry: entry, opening: opening == entry.id, unread: extras.unreadCount(entry.id),
+                       filterProject: filterProject(entry))
         }
             .buttonStyle(.plain)
             .disabled(opening != nil)
             .listRowBackground(ZLTheme.background)
             .accessibilityIdentifier("summary-thread-" + entry.threadID)
             .threadActions(ThreadRef(entry: entry), info: $infoThread)
+            .accessibilityAction(named: "Только этот проект") { filterProject(entry)?() }
+    }
+
+    /// Shows only the threads of this entry's project; nil when it has none.
+    private func filterProject(_ entry: SummaryEntry) -> (() -> Void)? {
+        guard entry.workspaceLabel?.isEmpty == false else { return nil }
+        return {
+            withAnimation(.easeInOut(duration: 0.16)) {
+                projectFilter = projectKey(entry, severalGateways: false)
+                threadLimit = 40
+            }
+        }
     }
 
     /// Opens the thread on this tab's stack (`summaryThreadID`), so back returns to Summary.
@@ -319,6 +360,8 @@ private struct SummaryRow: View {
     let opening: Bool
     /// Agent events since this device last read the thread (`summary.unread`); 0 hides it.
     var unread: Int = 0
+    /// Tapping the project badge filters the list by that project.
+    var filterProject: (() -> Void)? = nil
 
     private var tint: Color {
         switch entry.status {
@@ -333,10 +376,11 @@ private struct SummaryRow: View {
         HStack(spacing: 10) {
             Group {
                 if opening { ProgressView().controlSize(.small) }
+                else if entry.status == .running { BlinkingDot(color: tint) }
                 else { Image(systemName: entry.status.symbol).foregroundStyle(tint) }
             }.frame(width: 22)
             VStack(alignment: .leading, spacing: 4) {
-                PlaceBadge(host: entry.hostLabel, workspace: entry.workspaceLabel)
+                PlaceBadge(host: entry.hostLabel, workspace: entry.workspaceLabel, onProject: filterProject)
                 Text(entry.title).font(.body.weight(.medium)).foregroundStyle(ZLTheme.ink).lineLimit(2)
                 Text(meta).font(.caption).foregroundStyle(ZLTheme.muted).lineLimit(2)
             }
@@ -362,6 +406,23 @@ private struct SummaryRow: View {
         if let agent = entry.agent, !agent.isEmpty { parts.append(agent) }
         parts.append(ExtrasFormat.ago(entry.activityAt))
         return parts.joined(separator: " · ")
+    }
+}
+
+/// A running thread: a dot that fades in and out (still when Reduce Motion is on).
+private struct BlinkingDot: View {
+    let color: Color
+    @State private var dim = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        Circle().fill(color).frame(width: 10, height: 10)
+            .opacity(dim ? 0.2 : 1)
+            .onAppear {
+                guard !reduceMotion else { return }
+                withAnimation(.easeInOut(duration: 0.7).repeatForever(autoreverses: true)) { dim = true }
+            }
+            .accessibilityLabel("Выполняется")
     }
 }
 

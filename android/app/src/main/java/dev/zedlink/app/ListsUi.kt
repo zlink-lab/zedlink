@@ -80,10 +80,12 @@ internal fun projectHue(project: String): Color = projectHues[ProjectTint.slot(p
  * Where a thread lives: its project as a coloured badge, then the host letter and name (iOS
  * `PlaceBadge`). `note` (a connection name) follows the host in muted text.
  */
-@Composable internal fun PlaceLabel(host: String?, workspace: String?, note: String? = null) {
+@Composable internal fun PlaceLabel(host: String?, workspace: String?, note: String? = null, onProject: (() -> Unit)? = null) {
     if (host == null && workspace.isNullOrEmpty() && note == null) return
     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
-        if (!workspace.isNullOrEmpty()) ProjectBadge(workspace, Modifier.weight(1f, fill = false))
+        // With `onProject`, the badge takes the tap (the Summary list filters by it); the rest of the row opens.
+        if (!workspace.isNullOrEmpty()) ProjectBadge(workspace, Modifier.weight(1f, fill = false)
+            .then(if (onProject != null) Modifier.clip(RoundedCornerShape(6.dp)).clickable(onClick = onProject) else Modifier))
         if (host != null) {
             val letter = host.firstOrNull { it.isLetterOrDigit() }?.uppercase() ?: "?"
             Box(Modifier.size(16.dp).clip(RoundedCornerShape(4.dp)).background(Muted), contentAlignment = Alignment.Center) {

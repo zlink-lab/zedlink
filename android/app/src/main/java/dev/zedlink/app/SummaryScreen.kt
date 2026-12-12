@@ -1,13 +1,20 @@
 package dev.zedlink.app
 
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.BarChart
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.DoneAll
 import androidx.compose.material.icons.filled.Notifications
 import androidx.compose.material3.*
@@ -15,6 +22,8 @@ import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -36,16 +45,23 @@ import kotlinx.coroutines.launch
     val grouping = rememberThreadGrouping()
     var accordion by remember { mutableStateOf(ProjectAccordion()) }
     var shown by remember { mutableStateOf(40) }
+    // The project picked by tapping a row's project badge; the ✕ chip clears it.
+    var projectFilter by remember { mutableStateOf<ProjectKey?>(null) }
     LaunchedEffect(state.profiles.size) { if (summary.lastRefresh == null) runCatching { model.refreshSummary() } }
 
     fun open(entry: SummaryEntry) = scope.launch {
         model.workspaces.openThread(entry.gatewayId, entry.targetId, entry.threadId, entry.hostId, entry.projectId, state.profiles, MainTab.SUMMARY)
     }
 
+    fun projectOf(entry: SummaryEntry) = ProjectKey(entry.gatewayId + "/" + entry.targetId, entry.hostLabel, entry.workspaceLabel,
+        entry.connectionName.takeIf { state.profiles.size > 1 })
+    // Finished threads with unread events first (newest first among them), then the rest by last message.
     val entries = summary.entries
         .filter { query.isBlank() || it.searchText.contains(query, true) }
         .filter { nav.summaryScope != SummaryScope.UNREAD || extras.unreadCount(it.id) > 0 }
-        .sortedWith(ThreadOrder.comparator({ it.activityAt }, { it.id }))
+        .filter { entry -> projectFilter.let { it == null || projectOf(entry).id == it.id } }
+        .sortedWith(compareBy<SummaryEntry> { if (it.status != SummaryStatus.RUNNING && extras.unreadCount(it.id) > 0) 0 else 1 }
+            .then(ThreadOrder.comparator({ it.activityAt }, { it.id })))
     val unreadThreads = summary.entries.count { extras.unreadCount(it.id) > 0 }
 
     Column(Modifier.fillMaxSize()) {
@@ -84,6 +100,14 @@ import kotlinx.coroutines.launch
                     OutlinedTextField(query, { query = it }, placeholder = { Text("Поиск по тредам") }, singleLine = true,
                         modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp))
                     ThreadGroupingChoice(grouping)
+                    projectFilter?.let { project ->
+                        Row(Modifier.padding(horizontal = 16.dp, vertical = 4.dp).clip(RoundedCornerShape(6.dp))
+                            .clickable { projectFilter = null }.padding(2.dp),
+                            verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            ProjectBadge(project.name)
+                            Icon(Icons.Default.Close, "Показать все проекты", tint = Muted, modifier = Modifier.size(18.dp))
+                        }
+                    }
                     summary.issues.forEach { (connection, issue) -> MutedNote("$connection: $issue", Warning, Modifier.padding(horizontal = 16.dp)) }
                     if (summary.refreshing && summary.entries.isEmpty()) LoadingRow("Загружаю треды всех подключений…")
                 }
@@ -95,8 +119,6 @@ import kotlinx.coroutines.launch
                         else -> "Тредов пока нет."
                     }, modifier = Modifier.padding(16.dp))
                 }
-                fun projectOf(entry: SummaryEntry) = ProjectKey(entry.gatewayId + "/" + entry.targetId, entry.hostLabel, entry.workspaceLabel,
-                    entry.connectionName.takeIf { state.profiles.size > 1 })
                 val rows = ThreadListItem.list(entries, grouping.value, { it.id }, { accordion.expanded(it, query.isNotBlank()) }, shown, ::projectOf)
                 items(rows, key = { it.key }) { row ->
                     when (row) {
@@ -107,7 +129,8 @@ import kotlinx.coroutines.launch
                                 { scope.launch { model.workspaces.createThreadNextTo(ThreadRef.of(entry), state.profiles) } }
                             }) { accordion = accordion.toggle(row.project.id) }
                         }
-                        is ThreadListItem.Thread -> SummaryRow(model, row.row, state.profiles.size > 1, { open(row.row) }) { info = it }
+                        is ThreadListItem.Thread -> SummaryRow(model, row.row, state.profiles.size > 1, { open(row.row) },
+                            row.row.takeIf { !it.workspaceLabel.isNullOrEmpty() }?.let { entry -> { projectFilter = projectOf(entry); shown = 40 } }) { info = it }
                     }
                 }
                 if (grouping.value == ThreadGrouping.TIME && entries.size > shown) item("more") {
@@ -120,7 +143,8 @@ import kotlinx.coroutines.launch
     info?.let { ref -> ThreadInfoSheet(model, ref) { info = null } }
 }
 
-@Composable private fun SummaryRow(model: ZedLinkViewModel, entry: SummaryEntry, showsConnection: Boolean, open: () -> Unit, showInfo: (ThreadRef) -> Unit) {
+@Composable private fun SummaryRow(model: ZedLinkViewModel, entry: SummaryEntry, showsConnection: Boolean, open: () -> Unit,
+                                   filterProject: (() -> Unit)?, showInfo: (ThreadRef) -> Unit) {
     var menu by remember { mutableStateOf(false) }
     val unread = model.extras.unreadCount(entry.id)
     val tint = when (entry.status) {
@@ -132,9 +156,10 @@ import kotlinx.coroutines.launch
     Box {
         Row(Modifier.fillMaxWidth().tapAndHold(onLongClick = { menu = true }, onClick = open).padding(horizontal = 16.dp, vertical = 10.dp),
             verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-            Box(Modifier.size(8.dp).background(if (unread > 0) Blue else tint.copy(alpha = 0.6f), CircleShape))
+            if (entry.status == SummaryStatus.RUNNING) BlinkingDot(tint)
+            else Box(Modifier.size(8.dp).background(if (unread > 0) Blue else tint.copy(alpha = 0.6f), CircleShape))
             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                PlaceLabel(entry.hostLabel, entry.workspaceLabel, entry.connectionName.takeIf { showsConnection })
+                PlaceLabel(entry.hostLabel, entry.workspaceLabel, entry.connectionName.takeIf { showsConnection }, filterProject)
                 Text(entry.title, fontWeight = if (unread > 0) FontWeight.Bold else FontWeight.Medium, fontSize = 15.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
                 Text(listOfNotNull(entry.status.label, entry.agent).joinToString(" · "), color = tint, fontSize = 11.sp)
             }
@@ -146,6 +171,13 @@ import kotlinx.coroutines.launch
         HoldMenu(menu, { menu = false }, threadHoldActions(model, ThreadRef.of(entry), showInfo))
     }
     HorizontalDivider(color = Line, modifier = Modifier.padding(start = 34.dp))
+}
+
+/** A running thread: a dot that fades in and out. */
+@Composable private fun BlinkingDot(color: androidx.compose.ui.graphics.Color) {
+    val alpha by rememberInfiniteTransition(label = "running").animateFloat(1f, 0.2f,
+        infiniteRepeatable(tween(700), RepeatMode.Reverse), label = "running-alpha")
+    Box(Modifier.size(8.dp).alpha(alpha).background(color, CircleShape))
 }
 
 /** The notification feed of every saved gateway (`notifications.list`), newest first. */

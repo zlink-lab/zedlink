@@ -134,6 +134,8 @@ struct PlaceBadge: View {
     let host: String?
     let workspace: String?
     var note: String? = nil
+    /// Tapping the project badge (the Summary list filters by it); nil leaves it inert.
+    var onProject: (() -> Void)? = nil
 
     private var letter: String {
         guard let host, let first = host.first(where: { $0.isLetter || $0.isNumber }) else { return "?" }
@@ -145,7 +147,15 @@ struct PlaceBadge: View {
     var body: some View {
         if host != nil || workspace?.isEmpty == false || note != nil {
             HStack(spacing: 5) {
-                if let workspace, !workspace.isEmpty { ProjectBadge(project: workspace).layoutPriority(1) }
+                if let workspace, !workspace.isEmpty {
+                    if let onProject {
+                        // Wins over the row's own tap: the badge filters, the rest of the row opens.
+                        ProjectBadge(project: workspace).layoutPriority(1)
+                            .highPriorityGesture(TapGesture().onEnded { onProject() })
+                    } else {
+                        ProjectBadge(project: workspace).layoutPriority(1)
+                    }
+                }
                 if host != nil {
                     Text(letter)
                         .font(.caption2.weight(.bold).monospaced())
