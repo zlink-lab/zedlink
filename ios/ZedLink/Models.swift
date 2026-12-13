@@ -222,6 +222,9 @@ struct NativeElicitationField: Identifiable, Equatable {
     var maximum: Double? = nil
     var minLength: Int? = nil
     var maxLength: Int? = nil
+    /// The question itself: an agent's multi-question form carries the header in `title`
+    /// and the question text here.
+    var description: String? = nil
 }
 
 struct NativeElicitation: Identifiable, Equatable {

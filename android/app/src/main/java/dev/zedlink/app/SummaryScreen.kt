@@ -185,10 +185,10 @@ import kotlinx.coroutines.launch
 }
 
 /** A running thread: a dot that fades in and out. */
-@Composable private fun BlinkingDot(color: androidx.compose.ui.graphics.Color) {
+@Composable internal fun BlinkingDot(color: androidx.compose.ui.graphics.Color, size: androidx.compose.ui.unit.Dp = 8.dp) {
     val alpha by rememberInfiniteTransition(label = "running").animateFloat(1f, 0.2f,
         infiniteRepeatable(tween(700), RepeatMode.Reverse), label = "running-alpha")
-    Box(Modifier.size(8.dp).alpha(alpha).background(color, CircleShape))
+    Box(Modifier.size(size).alpha(alpha).background(color, CircleShape))
 }
 
 /** The notification feed of every saved gateway (`notifications.list`), newest first. */

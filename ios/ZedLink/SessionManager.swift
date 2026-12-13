@@ -1755,7 +1755,7 @@ import Network
             let oneOfRows = value["oneOf"] as? [[String: Any]] ?? []
             let oneOf = oneOfRows.compactMap { $0["const"].map(String.init(describing:)) }
             let items = value["items"] as? [String: Any]
-            let itemRows = items?["oneOf"] as? [[String: Any]] ?? []
+            let itemRows = (items?["oneOf"] as? [[String: Any]] ?? []) + (items?["anyOf"] as? [[String: Any]] ?? [])
             let itemOneOf = itemRows.compactMap { $0["const"].map(String.init(describing:)) }
             let directChoices = (value["enum"] as? [Any] ?? []).map(String.init(describing:))
             let itemChoices = (items?["enum"] as? [Any] ?? []).map(String.init(describing:))
@@ -1765,7 +1765,8 @@ import Network
                                                   choices: directChoices + oneOf + itemChoices + itemOneOf,
                                                   defaultValue: Self.formDefault(value["default"], type: value["type"] as? String),
                                                   minimum: value["minimum"] as? Double, maximum: value["maximum"] as? Double,
-                                                  minLength: value["minLength"] as? Int, maxLength: value["maxLength"] as? Int))
+                                                  minLength: value["minLength"] as? Int, maxLength: value["maxLength"] as? Int,
+                                                  description: (value["description"] as? String).flatMap { $0.isEmpty ? nil : $0 }))
         }
         fields.sort { $0.id < $1.id }
         return NativeElicitation(id: elicitationID,

@@ -183,9 +183,8 @@ internal fun ThreadRow(thread: NativeThread, live: Boolean, pinned: Boolean, upd
                 else -> ""
             }
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                Box(Modifier.size(7.dp).background(tint, CircleShape))
+                if (live && activity.running) BlinkingDot(tint, 7.dp) else Box(Modifier.size(7.dp).background(tint, CircleShape))
                 Text(thread.agentName.uppercase(), style = monoLabel(), maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
-                if (live && activity.running) CircularProgressIndicator(color = tint, strokeWidth = 1.5.dp, modifier = Modifier.size(12.dp))
                 Text("${if (live) "" else "Last known · "}${activity.label}$count", color = tint, fontSize = 11.sp, modifier = Modifier.widthIn(max = 150.dp))
             }
             Text(thread.title, fontWeight = if (updated) FontWeight.Bold else FontWeight.SemiBold, fontSize = 16.sp)

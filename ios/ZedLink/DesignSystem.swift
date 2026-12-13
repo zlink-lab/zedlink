@@ -194,3 +194,21 @@ struct TypingDots: View {
         .accessibilityIdentifier("agent-working")
     }
 }
+
+/// A running thread: a dot that fades in and out (still when Reduce Motion is on).
+struct BlinkingDot: View {
+    let color: Color
+    var size: CGFloat = 10
+    @State private var dim = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        Circle().fill(color).frame(width: size, height: size)
+            .opacity(dim ? 0.2 : 1)
+            .onAppear {
+                guard !reduceMotion else { return }
+                withAnimation(.easeInOut(duration: 0.7).repeatForever(autoreverses: true)) { dim = true }
+            }
+            .accessibilityLabel("Выполняется")
+    }
+}

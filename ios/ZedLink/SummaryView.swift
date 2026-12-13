@@ -409,23 +409,6 @@ private struct SummaryRow: View {
     }
 }
 
-/// A running thread: a dot that fades in and out (still when Reduce Motion is on).
-private struct BlinkingDot: View {
-    let color: Color
-    @State private var dim = false
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-
-    var body: some View {
-        Circle().fill(color).frame(width: 10, height: 10)
-            .opacity(dim ? 0.2 : 1)
-            .onAppear {
-                guard !reduceMotion else { return }
-                withAnimation(.easeInOut(duration: 0.7).repeatForever(autoreverses: true)) { dim = true }
-            }
-            .accessibilityLabel("Выполняется")
-    }
-}
-
 private struct DisconnectedProjectRow: View {
     @EnvironmentObject private var summary: SummaryStore
     let project: DisconnectedProject

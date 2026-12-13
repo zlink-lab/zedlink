@@ -174,6 +174,8 @@ data class NativeElicitationField(
     val defaultValue: String? = null, val defaultArray: List<String>? = null,
     val minimum: Double? = null, val maximum: Double? = null,
     val minLength: Int? = null, val maxLength: Int? = null,
+    /** The question itself: a multi-question form carries the header in [title] and the question here. */
+    val description: String? = null,
 )
 data class NativeElicitation(
     val id: String, val message: String, val url: String?, val fields: List<NativeElicitationField>,

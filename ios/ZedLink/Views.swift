@@ -529,7 +529,6 @@ private struct SessionRow: View {
     var host: String? = nil
     var workspace: String? = nil
     var lastMessageAt: Date? = nil
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     private var activity: SessionActivity { SessionActivity(thread) }
     private var tint: Color { activity.attention ? ZLTheme.warning : activity.running ? ZLTheme.focus : ZLTheme.muted }
     private var projectLabel: some View {
@@ -540,9 +539,14 @@ private struct SessionRow: View {
     }
     var body: some View {
         HStack(spacing: 10) {
-            Image(systemName: activity.attention ? "exclamationmark.circle" : thread.activity.isCompacting ? "arrow.triangle.2.circlepath" : activity.running ? "waveform" : "bubble.left")
-                .symbolEffect(.variableColor, isActive: live && activity.running && !reduceMotion)
-                .foregroundStyle(tint).frame(width: 20)
+            Group {
+                if !activity.attention, !thread.activity.isCompacting, activity.running {
+                    if live { BlinkingDot(color: tint) } else { Circle().fill(tint).frame(width: 10, height: 10) }
+                } else {
+                    Image(systemName: activity.attention ? "exclamationmark.circle" : thread.activity.isCompacting ? "arrow.triangle.2.circlepath" : "bubble.left")
+                        .foregroundStyle(tint)
+                }
+            }.frame(width: 20)
             VStack(alignment: .leading, spacing: 5) {
                 projectLabel
                 Text(thread.title).font(.body.weight(.medium)).foregroundStyle(ZLTheme.ink).lineLimit(2)
@@ -1885,8 +1889,12 @@ private struct SessionRow: View {
 
     private var agentProgress: some View {
         HStack(spacing: 5) {
-            Image(systemName: session.state != .live ? "pause.circle" : session.liveActivity.isCompacting ? "arrow.triangle.2.circlepath" : "waveform")
-                .foregroundStyle(session.state == .live ? ZLTheme.focus : ZLTheme.warning)
+            if session.state == .live, !session.liveActivity.isCompacting {
+                BlinkingDot(color: ZLTheme.focus, size: 7)
+            } else {
+                Image(systemName: session.state != .live ? "pause.circle" : "arrow.triangle.2.circlepath")
+                    .foregroundStyle(session.state == .live ? ZLTheme.focus : ZLTheme.warning)
+            }
             Text(session.state == .live ? session.liveActivity.displayText : "Last known: " + session.liveActivity.displayText)
                 .foregroundStyle(ZLTheme.muted).lineLimit(1)
         }
@@ -2257,8 +2265,8 @@ private struct ActivityPanel: View {
         VStack(alignment: .leading, spacing: 0) {
             Button { withAnimation(.easeInOut(duration: 0.16)) { expanded.toggle() } } label: {
                 HStack(spacing: 8) {
-                    Image(systemName: snapshot.isBusy ? "waveform" : "clock.arrow.circlepath")
-                        .foregroundStyle(snapshot.isBusy ? ZLTheme.focus : ZLTheme.muted)
+                    if snapshot.isBusy { BlinkingDot(color: ZLTheme.focus, size: 8) }
+                    else { Image(systemName: "clock.arrow.circlepath").foregroundStyle(ZLTheme.muted) }
                     Text(snapshot.isBusy ? session.liveActivity.displayText : "Recent activity").font(.subheadline.weight(.semibold))
                     Spacer()
                     Text(snapshot.isBusy ? "LIVE" : "DONE").font(.caption2.monospaced())
@@ -2646,7 +2654,7 @@ private struct NativeElicitationView: View {
                 if field.type == "boolean" {
                     Toggle(title, isOn: Binding(get: { ElicitationForm.value(field, values: values) == "true" }, set: { values[field.id] = $0 ? "true" : "false" }))
                 } else if field.type == "array", !field.choices.isEmpty {
-                    Text(title).font(.caption)
+                    question(field, title: title)
                     ForEach(field.choices, id: \.self) { choice in
                         Toggle(choice, isOn: Binding(get: { (selections[field.id] ?? ElicitationForm.arrayDefault(field)).contains(choice) }, set: { enabled in
                             var selected = selections[field.id] ?? ElicitationForm.arrayDefault(field)
@@ -2654,12 +2662,18 @@ private struct NativeElicitationView: View {
                         }))
                     }
                 } else if !field.choices.isEmpty {
+                    question(field, title: title)
+                    // A menu picker shows no label of its own, so the question is written above it.
                     Picker(title, selection: Binding(get: { ElicitationForm.value(field, values: values) }, set: { values[field.id] = $0 })) {
-                        if !field.required { Text("No value").tag("") }
+                        if !field.required { Text("Not chosen").tag("") }
                         ForEach(field.choices, id: \.self) { Text($0).tag($0) }
                     }
+                    .pickerStyle(.menu).labelsHidden()
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 4).overlay(Rectangle().stroke(ZLTheme.line))
                 } else {
-                    TextField(title, text: Binding(get: { ElicitationForm.value(field, values: values) }, set: { values[field.id] = $0 }))
+                    if field.description != nil { Text(title).font(.caption.weight(.semibold)).foregroundStyle(ZLTheme.muted) }
+                    TextField(field.description ?? title, text: Binding(get: { ElicitationForm.value(field, values: values) }, set: { values[field.id] = $0 }), axis: .vertical)
                         .textInputAutocapitalization(.never).autocorrectionDisabled()
                         .padding(8).overlay(Rectangle().stroke(ZLTheme.line))
                     if field.type == "array" { Text("Separate values with commas.").font(.caption) }
@@ -2684,6 +2698,20 @@ private struct NativeElicitationView: View {
             }.disabled(session.state != .live || submitting || !session.capabilities.contains("elicitation.respond"))
         }.padding(14).frame(maxWidth: .infinity, alignment: .leading)
             .background(ZLTheme.surface).overlay(Rectangle().stroke(ZLTheme.warning.opacity(0.5)))
+    }
+
+    /// The header and the question text of a choice field, shown above its answers.
+    @ViewBuilder private func question(_ field: NativeElicitationField, title: String) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            if field.description == nil || field.title != field.id {
+                Text(title).font(field.description == nil ? .subheadline.weight(.semibold) : .caption.weight(.semibold))
+                    .foregroundStyle(field.description == nil ? ZLTheme.ink : ZLTheme.muted)
+            }
+            if let description = field.description {
+                Text(description).font(.subheadline.weight(.semibold)).foregroundStyle(ZLTheme.ink)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }.padding(.top, 6)
     }
 }
 

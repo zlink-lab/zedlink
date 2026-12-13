@@ -1303,13 +1303,15 @@ class ZedLinkViewModel(application: Application) : AndroidViewModel(application)
                             field.optJSONArray("oneOf").objects().mapNotNull { it.opt("const")?.toString() },
                             (items?.optJSONArray("enum")).strings(),
                             (items?.optJSONArray("oneOf")).objects().mapNotNull { it.opt("const")?.toString() },
+                            (items?.optJSONArray("anyOf")).objects().mapNotNull { it.opt("const")?.toString() },
                         ).flatten()
                         NativeElicitationField(name, field.optString("title", name), field.optString("type", "string"),
                             name in required, choices,
                             field.opt("default")?.takeIf { it != JSONObject.NULL && it !is JSONArray }?.toString(),
                             field.optJSONArray("default")?.strings(),
                             field.opt("minimum")?.let { (it as? Number)?.toDouble() }, field.opt("maximum")?.let { (it as? Number)?.toDouble() },
-                            field.opt("minLength")?.let { (it as? Number)?.toInt() }, field.opt("maxLength")?.let { (it as? Number)?.toInt() })
+                            field.opt("minLength")?.let { (it as? Number)?.toInt() }, field.opt("maxLength")?.let { (it as? Number)?.toInt() },
+                            field.optString("description").takeIf { it.isNotBlank() })
                     }?.sortedBy { it.id }?.toList().orEmpty()
                     NativeElicitation(row.optString("elicitation_id"), request.optString("message", "Agent needs more information"),
                         request.optString("url").takeIf { it.isNotBlank() }, fields)

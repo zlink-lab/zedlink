@@ -19,7 +19,7 @@ struct SummaryEntry: Codable, Identifiable, Equatable {
 
         var symbol: String {
             switch self {
-            case .running: "waveform"
+            case .running: "circle.fill"
             case .waiting: "hand.raised"
             case .done: "checkmark.circle"
             case .error: "exclamationmark.triangle"

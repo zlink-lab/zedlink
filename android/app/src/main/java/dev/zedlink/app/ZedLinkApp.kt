@@ -644,7 +644,7 @@ private fun ElicitationCard(item: NativeElicitation, model: ZedLinkViewModel) {
                     Text(title)
                 }
                 field.type == "array" && field.choices.isNotEmpty() -> {
-                    Text(title)
+                    ElicitationQuestion(field, title)
                     field.choices.forEach { choice ->
                         val selected = selections[field.id] ?: field.defaultArray.orEmpty().toSet()
                         Row(verticalAlignment = Alignment.CenterVertically) {
@@ -655,15 +655,17 @@ private fun ElicitationCard(item: NativeElicitation, model: ZedLinkViewModel) {
                 }
                 field.choices.isNotEmpty() -> {
                     var expanded by remember(item.id, field.id) { mutableStateOf(false) }
+                    ElicitationQuestion(field, title)
                     Box {
-                        TextButton(onClick = { expanded = true }, enabled = enabled) { Text("$title: ${ElicitationForm.value(field, values).ifEmpty { "No value" }}") }
+                        TextButton(onClick = { expanded = true }, enabled = enabled) { Text(ElicitationForm.value(field, values).ifEmpty { "Not chosen" }) }
                         DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
-                            if (!field.required) DropdownMenuItem(text = { Text("No value") }, onClick = { values[field.id] = ""; expanded = false })
+                            if (!field.required) DropdownMenuItem(text = { Text("Not chosen") }, onClick = { values[field.id] = ""; expanded = false })
                             field.choices.forEach { choice -> DropdownMenuItem(text = { Text(choice) }, onClick = { values[field.id] = choice; expanded = false }) }
                         }
                     }
                 }
-                else -> OutlinedTextField(ElicitationForm.value(field, values), { values[field.id] = it }, label = { Text(title) }, enabled = enabled, modifier = Modifier.fillMaxWidth())
+                else -> OutlinedTextField(ElicitationForm.value(field, values), { values[field.id] = it }, label = { Text(title) },
+                    placeholder = field.description?.let { { Text(it) } }, enabled = enabled, modifier = Modifier.fillMaxWidth())
             }
         }
         if (validation.isNotEmpty()) Text(validation, color = Warning)
@@ -675,6 +677,17 @@ private fun ElicitationCard(item: NativeElicitation, model: ZedLinkViewModel) {
                 catch (error: IllegalArgumentException) { validation = error.message.orEmpty() }
             }, enabled = enabled, shape = androidx.compose.ui.graphics.RectangleShape) { Text("SUBMIT") }
         }
+    }
+}
+
+/** The header and the question text of a choice field, shown above its answers. */
+@Composable
+private fun ElicitationQuestion(field: NativeElicitationField, title: String) {
+    Column(Modifier.padding(top = 8.dp)) {
+        if (field.description == null || field.title != field.id)
+            Text(title, color = if (field.description == null) Color.Unspecified else Muted,
+                fontWeight = FontWeight.SemiBold, fontSize = if (field.description == null) 14.sp else 11.sp)
+        field.description?.let { Text(it, fontWeight = FontWeight.SemiBold, fontSize = 14.sp) }
     }
 }
 
