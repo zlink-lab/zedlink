@@ -2,7 +2,7 @@ import SwiftUI
 
 /// What the Summary tab shows.
 enum SummaryScope: String, CaseIterable, Identifiable {
-    case all, unread, notifications
+    case all, unread, notifications, archive
 
     var id: String { rawValue }
 
@@ -14,7 +14,8 @@ enum SummaryScope: String, CaseIterable, Identifiable {
     }
 }
 
-/// "Все · ✉️ · 🔔", always above the Summary list: unread threads are letters, notifications the bell.
+/// "Все · ✉️ · 🔔 · 🗄", always above the Summary list: unread threads are letters, notifications the
+/// bell, archived threads the box.
 struct SummaryScopeBar: View {
     @Binding var scope: SummaryScope
     let unreadThreads: Int
@@ -25,6 +26,7 @@ struct SummaryScopeBar: View {
             button(.all, title: "Все", symbol: nil, count: 0, name: "Все")
             button(.unread, title: nil, symbol: "envelope", count: unreadThreads, name: "Непрочитанные")
             button(.notifications, title: nil, symbol: "bell", count: newNotifications, name: "Уведомления")
+            button(.archive, title: nil, symbol: "archivebox", count: 0, name: "Архив")
         }
         .padding(.horizontal, 16).padding(.vertical, 6)
         .background(ZLTheme.background)

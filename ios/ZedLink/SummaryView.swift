@@ -36,9 +36,12 @@ struct SummaryView: View {
     @State private var projectFilter: ProjectKey?
 
     /// Finished threads with unread events first (newest first among them), then the rest by last message.
+    /// Archived threads show only under "Архив", the rest everywhere else.
     private var matching: [SummaryEntry] {
+        let archive: Bool = scope == .archive
         let rows: [SummaryEntry] = summary.entries.filter {
-            (search.isEmpty || $0.searchText.localizedCaseInsensitiveContains(search))
+            library.archived.contains(ThreadRef(entry: $0).pinKey) == archive
+                && (search.isEmpty || $0.searchText.localizedCaseInsensitiveContains(search))
                 && (projectFilter == nil || projectKey($0, severalGateways: false).id == projectFilter?.id)
         }
         let unseen: (SummaryEntry) -> Bool = { $0.status != .running && extras.unreadCount($0.id) > 0 }
@@ -65,6 +68,11 @@ struct SummaryView: View {
                         disconnectedSection
                         openIssueRow
                         NotificationInbox(filter: $feedFilter, search: search)
+                    case .archive:
+                        disconnectedSection
+                        openIssueRow
+                        projectFilterRow
+                        archiveSection
                     }
                 }
                 // The projects above an expanded one collapse; keep the expanded header in view.
@@ -256,6 +264,17 @@ struct SummaryView: View {
                 .listRowBackground(ZLTheme.background)
                 .accessibilityIdentifier("summary-mark-all-read")
             } header: { SectionLabel("Непрочитанные · \(unreadKeys.count)") }
+        }
+    }
+
+    /// Threads archived on this phone; "Вернуть из архива" in the long-press menu brings one back.
+    @ViewBuilder private var archiveSection: some View {
+        if matching.isEmpty {
+            Text(search.isEmpty ? "Архив пуст. Удерживайте тред и выберите «Архивировать»." : "В архиве ничего не найдено.")
+                .font(.subheadline).foregroundStyle(ZLTheme.muted)
+                .listRowBackground(ZLTheme.background)
+        } else {
+            threadsSection
         }
     }
 

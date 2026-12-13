@@ -27,11 +27,12 @@ import java.util.Locale
     return SessionPins.isPinned(context.getSharedPreferences("zedlink-profile", 0), ref.gatewayId, ref.targetId, ref.threadId)
 }
 
-/** Long press on a thread row (iOS `ThreadActionsMenu`): mark read, pin, go to its workspace, a new thread like it, parameters. */
+/** Long press on a thread row (iOS `ThreadActionsMenu`): mark read, pin, go to its workspace, a new thread like it, parameters, archive. */
 @Composable internal fun threadHoldActions(model: ZedLinkViewModel, ref: ThreadRef?, showInfo: (ThreadRef) -> Unit): List<HoldAction> {
     ref ?: return emptyList()
     val scope = rememberCoroutineScope()
     val pinned = isPinned(model, ref)
+    val archived = model.isArchived(ref.gatewayId, ref.targetId, ref.threadId)
     val unread = model.extras.unreadCount(ref.id) > 0
     return listOfNotNull(
         if (unread) HoldAction("Отметить прочитанным") {
@@ -42,6 +43,8 @@ import java.util.Locale
         if (!model.state.creatingThread && model.workspaces.progress == null)
             HoldAction("Новый тред как этот") { scope.launch { model.workspaces.createThreadNextTo(ref, model.state.profiles) } } else null,
         HoldAction("Параметры треда") { showInfo(ref) },
+        if (archived) HoldAction("Вернуть из архива") { model.setArchived(ref.gatewayId, ref.targetId, ref.threadId, false) }
+        else HoldAction("Архивировать") { model.setArchived(ref.gatewayId, ref.targetId, ref.threadId, true) },
     )
 }
 

@@ -89,7 +89,7 @@ data class SummaryEntry(
 
 /** What the Сводка tab shows. */
 enum class SummaryScope {
-    ALL, UNREAD, NOTIFICATIONS;
+    ALL, UNREAD, NOTIFICATIONS, ARCHIVE;
 
     /** A tap on the already selected tab: to what is new, and from there back to everything. */
     fun afterRetap(unreadThreads: Int, newNotifications: Int): SummaryScope {
@@ -129,6 +129,30 @@ object SessionPins {
     }
 
     fun bump() { revision++ }
+}
+
+/**
+ * Threads moved to the archive on this phone (`sessionArchive.<gateway>\n<target>` → thread ids in
+ * the `zedlink-profile` preferences): hidden from the lists, shown by the archive filter. The
+ * thread stays in Zed as it is.
+ */
+object SessionArchive {
+    /** Bumped on every change, so composables reading the archive recompose. */
+    var revision by mutableIntStateOf(0); private set
+
+    private fun key(gatewayId: String, targetId: String) = "sessionArchive.${gatewayId.lowercase()}\n$targetId"
+
+    fun archived(preferences: SharedPreferences, gatewayId: String, targetId: String): Set<String> =
+        preferences.getStringSet(key(gatewayId, targetId), null) ?: emptySet()
+
+    fun isArchived(preferences: SharedPreferences, gatewayId: String, targetId: String, threadId: String) =
+        threadId in archived(preferences, gatewayId, targetId)
+
+    fun set(preferences: SharedPreferences, gatewayId: String, targetId: String, threadId: String, archived: Boolean) {
+        val current = archived(preferences, gatewayId, targetId)
+        preferences.edit().putStringSet(key(gatewayId, targetId), if (archived) current + threadId else current - threadId).apply()
+        revision++
+    }
 }
 
 /** Threads across every saved connection, Zed target, host and workspace, newest first. */
@@ -274,7 +298,9 @@ class SummaryStore(
         if (next != entries) { entries = normalize(next, Instant.now()) { isPinned(it) }; save() }
     }
 
-    private fun isPinned(entry: SummaryEntry) = SessionPins.isPinned(pinPreferences, entry.gatewayId, entry.targetId, entry.threadId)
+    /** Pinned and archived rows are both kept. */
+    private fun isPinned(entry: SummaryEntry) = SessionPins.isPinned(pinPreferences, entry.gatewayId, entry.targetId, entry.threadId) ||
+        SessionArchive.isArchived(pinPreferences, entry.gatewayId, entry.targetId, entry.threadId)
 
     private fun save() {
         val file = storage ?: return

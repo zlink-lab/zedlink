@@ -67,7 +67,9 @@ import kotlinx.coroutines.launch
         val activity = SessionActivity.from(it)
         (query.isBlank() || "${it.title} ${it.agentName} ${it.id} ${it.searchText}".contains(query, true)) &&
             workspaces.matchesFilter(it) &&
-            (filter == "All" || filter == "Needs attention" && activity.attention || filter == "Running" && activity.running || filter == "Pinned" && it.id in state.pinnedThreads)
+            // Archived threads show only under "Archive", the rest under every other filter.
+            (state.profile?.let { p -> state.targetId?.let { t -> model.isArchived(p.gatewayId, t, it.id) } } == true) == (filter == "Archive") &&
+            (filter == "All" || filter == "Archive" || filter == "Needs attention" && activity.attention || filter == "Running" && activity.running || filter == "Pinned" && it.id in state.pinnedThreads)
     }
     fun open(thread: NativeThread) { focusManager.clearFocus(force = true); nav.showThread(thread.id, MainTab.SESSIONS) }
 
@@ -94,7 +96,7 @@ import kotlinx.coroutines.launch
                     singleLine = true, shape = RoundedCornerShape(16.dp))
                 Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 16.dp),
                     horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    listOf("All", "Needs attention", "Running", "Pinned").forEach { label ->
+                    listOf("All", "Needs attention", "Running", "Pinned", "Archive").forEach { label ->
                         FilterChip(selected = filter == label, onClick = { filter = label; focusManager.clearFocus() },
                             label = { Text(label) }, shape = RoundedCornerShape(12.dp))
                     }

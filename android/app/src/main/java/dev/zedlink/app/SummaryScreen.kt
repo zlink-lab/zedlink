@@ -17,6 +17,7 @@ import androidx.compose.material.icons.filled.BarChart
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.DoneAll
 import androidx.compose.material.icons.filled.Notifications
+import androidx.compose.material.icons.outlined.Archive
 import androidx.compose.material.icons.outlined.Email
 import androidx.compose.material.icons.outlined.Notifications
 import androidx.compose.material3.*
@@ -58,7 +59,10 @@ import kotlinx.coroutines.launch
     fun projectOf(entry: SummaryEntry) = ProjectKey(entry.gatewayId + "/" + entry.targetId, entry.hostLabel, entry.workspaceLabel,
         entry.connectionName.takeIf { state.profiles.size > 1 })
     // Finished threads with unread events first (newest first among them), then the rest by last message.
+    // Archived threads show only under the archive filter, the rest everywhere else.
+    val archive = nav.summaryScope == SummaryScope.ARCHIVE
     val entries = summary.entries
+        .filter { model.isArchived(it.gatewayId, it.targetId, it.threadId) == archive }
         .filter { query.isBlank() || it.searchText.contains(query, true) }
         .filter { nav.summaryScope != SummaryScope.UNREAD || extras.unreadCount(it.id) > 0 }
         .filter { entry -> projectFilter.let { it == null || projectOf(entry).id == it.id } }
@@ -81,12 +85,14 @@ import kotlinx.coroutines.launch
         fun count(n: Int) = when { n <= 0 -> ""; n > 99 -> "99+"; else -> n.toString() }
         SegmentedChoice(listOf(SummaryScope.ALL to "Все",
             SummaryScope.UNREAD to count(unreadThreads),
-            SummaryScope.NOTIFICATIONS to count(extras.unreadFeedCount)),
+            SummaryScope.NOTIFICATIONS to count(extras.unreadFeedCount),
+            SummaryScope.ARCHIVE to ""),
             nav.summaryScope, icon = { scope ->
                 when (scope) {
                     SummaryScope.UNREAD -> Icons.Outlined.Email to (if (unreadThreads > 0) "Непрочитанные: $unreadThreads" else "Непрочитанные")
                     SummaryScope.NOTIFICATIONS -> Icons.Outlined.Notifications to
                         (if (extras.unreadFeedCount > 0) "Уведомления: ${extras.unreadFeedCount}" else "Уведомления")
+                    SummaryScope.ARCHIVE -> Icons.Outlined.Archive to "Архив"
                     else -> null
                 }
             }) { nav.summaryScope = it }
@@ -127,6 +133,7 @@ import kotlinx.coroutines.launch
                         state.profiles.isEmpty() -> "Добавьте подключение в Settings › Connections."
                         nav.summaryScope == SummaryScope.UNREAD -> "Всё прочитано."
                         query.isNotBlank() -> "Ничего не найдено."
+                        archive -> "Архив пуст. Удерживайте тред и выберите «Архивировать»."
                         else -> "Тредов пока нет."
                     }, modifier = Modifier.padding(16.dp))
                 }

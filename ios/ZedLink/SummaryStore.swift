@@ -301,10 +301,11 @@ struct DisconnectedProject: Identifiable, Equatable {
         }
     }
 
-    /// Reads the pins `SessionLibrary` stores.
+    /// Reads the pins and the archive `SessionLibrary` stores: both keep their rows.
     private static func isPinned(_ entry: SummaryEntry) -> Bool {
         let key: String = SessionLibrary.key(profile: entry.gatewayID, target: entry.targetID, thread: entry.threadID)
         return (UserDefaults.standard.stringArray(forKey: "zedlink.sessionPins") ?? []).contains(key)
+            || (UserDefaults.standard.stringArray(forKey: "zedlink.sessionArchive") ?? []).contains(key)
     }
 
     private func save() {

@@ -29,6 +29,8 @@ enum ThreadOrder {
 
 @MainActor final class SessionLibrary: ObservableObject {
     @Published private(set) var pins: Set<String>
+    /// Threads moved to the archive on this phone: hidden from the lists, shown by the "Архив" filter.
+    @Published private(set) var archived: Set<String>
     @Published private(set) var updated: Set<String> = []
     @Published private(set) var recent: [String]
     private var signatures: [String: NativeThread] = [:]
@@ -36,6 +38,7 @@ enum ThreadOrder {
     init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
         pins = Set(defaults.stringArray(forKey: "zedlink.sessionPins") ?? [])
+        archived = Set(defaults.stringArray(forKey: "zedlink.sessionArchive") ?? [])
         recent = defaults.stringArray(forKey: "zedlink.sessionRecent") ?? []
     }
     nonisolated static func key(profile: String, target: String, thread: String) -> String {
@@ -45,6 +48,17 @@ enum ThreadOrder {
     func toggle(_ key: String) {
         if pins.contains(key) { pins.remove(key) } else { pins.insert(key) }
         defaults.set(Array(pins).sorted(), forKey: "zedlink.sessionPins")
+    }
+    /// Archives a thread (and unpins it) or brings it back. Only the phone's lists change; the
+    /// thread stays in Zed as it is.
+    func toggleArchive(_ key: String) {
+        if archived.contains(key) {
+            archived.remove(key)
+        } else {
+            archived.insert(key)
+            if pins.remove(key) != nil { defaults.set(Array(pins).sorted(), forKey: "zedlink.sessionPins") }
+        }
+        defaults.set(Array(archived).sorted(), forKey: "zedlink.sessionArchive")
     }
     func observe(_ threads: [NativeThread], profile: String, target: String, selected: String?) {
         for thread in threads {

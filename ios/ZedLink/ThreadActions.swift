@@ -53,7 +53,7 @@ extension SessionManager {
 }
 
 /// Long press on a thread row: mark as read, pin, go to its workspace, start a new thread like it,
-/// see its parameters.
+/// see its parameters, archive it.
 struct ThreadActionsMenu: ViewModifier {
     @EnvironmentObject private var session: SessionManager
     @EnvironmentObject private var library: SessionLibrary
@@ -91,6 +91,12 @@ struct ThreadActionsMenu: ViewModifier {
                 .disabled(session.demoPreview || session.creatingThread || session.workspaceProgress != nil)
                 .accessibilityIdentifier("thread-new-like-this")
                 Button("Параметры треда", systemImage: "info.circle") { info = ref }
+                let archived: Bool = library.archived.contains(ref.pinKey)
+                Button(archived ? "Вернуть из архива" : "Архивировать",
+                       systemImage: archived ? "tray.and.arrow.up" : "archivebox") {
+                    withAnimation(.easeInOut(duration: 0.16)) { library.toggleArchive(ref.pinKey) }
+                }
+                .accessibilityIdentifier("thread-archive")
             }
         }
     }

@@ -139,7 +139,7 @@ struct SessionsView: View {
         }
     }
 
-    private var filterLabels: [String] { ["All", "Needs attention", "Running", "Pinned"] }
+    private var filterLabels: [String] { ["All", "Needs attention", "Running", "Pinned", "Archive"] }
 
     // MARK: Thread list
 
@@ -168,7 +168,10 @@ struct SessionsView: View {
             .sorted { ThreadOrder.precedes($0.date, $0.id, $1.date, $1.id) }
     }
 
+    /// Archived threads show only under "Archive", the rest under every other tab.
     private func matchesTab(_ row: SessionRowItem) -> Bool {
+        let archived: Bool = library.archived.contains(key(row.id))
+        if filter == "Archive" || archived { return filter == "Archive" && archived }
         if filter == "All" { return true }
         guard let thread = row.thread else { return false }
         if filter == "Pinned" { return library.pins.contains(key(thread)) }

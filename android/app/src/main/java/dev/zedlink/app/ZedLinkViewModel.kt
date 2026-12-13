@@ -231,6 +231,17 @@ class ZedLinkViewModel(application: Application) : AndroidViewModel(application)
             SessionPins.bump()
         } else SessionPins.set(preferences, gatewayId, targetId, threadId, pinned)
     }
+
+    fun isArchived(gatewayId: String, targetId: String, threadId: String): Boolean {
+        SessionArchive.revision
+        return SessionArchive.isArchived(preferences, gatewayId, targetId, threadId)
+    }
+
+    /** Moves a thread to the phone's archive (unpinning it) or brings it back; Zed keeps the thread as it is. */
+    fun setArchived(gatewayId: String, targetId: String, threadId: String, archived: Boolean) {
+        if (archived) setPin(gatewayId, targetId, threadId, false)
+        SessionArchive.set(preferences, gatewayId, targetId, threadId, archived)
+    }
     /** Conversation reading state: thread recovery, saved copies, closed projects, session controls (ConversationTalk.kt). */
     val talk = ConversationTalk()
     /** `zed.status/start/restart` for the current gateway + target (ZedControl.kt). */
