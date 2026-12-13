@@ -497,6 +497,8 @@ private fun Messages(snapshot: ThreadSnapshot, model: ZedLinkViewModel, modifier
     val transcript = rememberTranscriptScroll(list, snapshot.threadId)
     val following = transcript.follows
     var lastReadTotal by remember(snapshot.threadId) { mutableIntStateOf(snapshot.totalEntries) }
+    // Runs of tool calls the reader unfolded, by the entry index that opens the run; the rest stay folded.
+    var expandedToolRuns by remember(snapshot.threadId) { mutableStateOf(emptySet<Int>()) }
     val activeChildren = snapshot.subagents.filter { child -> child.isActive || snapshot.approvals.any { it.subagentId == child.id } }
     val headerCount = (if (snapshot.hasOlderEntries) 1 else 0) + (if (activeChildren.isNotEmpty()) 1 else 0) + activeChildren.size
     val rootApprovals = snapshot.approvals.filter { it.subagentId == null }
@@ -522,6 +524,8 @@ private fun Messages(snapshot: ThreadSnapshot, model: ZedLinkViewModel, modifier
         val absolute = jumpTo ?: return@LaunchedEffect
         if (absolute < snapshot.entryStartIndex) return@LaunchedEffect
         transcript.stopFollowing()
+        // A folded run would hide the wanted row.
+        NativeToolRun.containing(absolute, snapshot.entries, snapshot.entryStartIndex)?.let { expandedToolRuns = expandedToolRuns + it.first }
         list.scrollToItem(headerCount + absolute - snapshot.entryStartIndex)
         jumped()
     }
@@ -554,18 +558,36 @@ private fun Messages(snapshot: ThreadSnapshot, model: ZedLinkViewModel, modifier
             val absoluteIndex = snapshot.entryStartIndex + index
             val meta = snapshot.entryMeta.getOrNull(index)
             val question = model.state.elicitations.firstOrNull { it.id == meta?.elicitationId }
-            val entry = remember(markdown) { NativeEntry.parse(markdown) }
-            if (question == null) {
-                Message(entry, snapshot.isBusy && index == snapshot.entries.lastIndex, snapshot.entryTimes[absoluteIndex]?.at)
-                if (!(snapshot.isBusy && index == snapshot.entries.lastIndex)) Box(Modifier.padding(horizontal = 12.dp)) {
-                    MessageFooter(model, entry, snapshot.threadId)
-                }
+            val run = NativeToolRun.containing(absoluteIndex, snapshot.entries, snapshot.entryStartIndex)
+            // A run is open when the reader opened it, or when something in it needs an answer.
+            val unfolded = run == null || run.first in expandedToolRuns || run.indices.any { i ->
+                val inRun = snapshot.entryMeta.getOrNull(i - snapshot.entryStartIndex)
+                rootApprovals.any { it.id == inRun?.callId } || model.state.elicitations.any { it.id == inRun?.elicitationId }
             }
-            question?.let { ElicitationCard(it, model) }
-            rootApprovals.firstOrNull { it.id == meta?.callId }?.let { ApprovalCard(it, model::respondApproval) }
-            snapshot.rewindPoints.firstOrNull { it.entryIndex == absoluteIndex }?.let { point ->
-                if (!snapshot.isBusy && "thread.rewind" in model.state.capabilities) {
-                    TextButton(onClick = { rewindPoint = point }) { Text("REWIND CONVERSATION HERE", color = Warning) }
+            val opensRun = run != null && absoluteIndex == maxOf(run.first, snapshot.entryStartIndex)
+            if (run != null && opensRun) {
+                val running = run.running(snapshot.entries, snapshot.entryStartIndex)
+                ToolRunHeader(run.title(running), running, unfolded) {
+                    transcript.holdForExpansion()
+                    expandedToolRuns = if (run.first in expandedToolRuns) expandedToolRuns - run.first else expandedToolRuns + run.first
+                }
+                if (!unfolded) Rule(14.dp)
+            }
+            // Folded: the row stays (scrolling and focus address it by index) but takes no room.
+            if (unfolded) {
+                val entry = remember(markdown) { NativeEntry.parse(markdown) }
+                if (question == null) {
+                    Message(entry, snapshot.isBusy && index == snapshot.entries.lastIndex, snapshot.entryTimes[absoluteIndex]?.at)
+                    if (!(snapshot.isBusy && index == snapshot.entries.lastIndex)) Box(Modifier.padding(horizontal = 12.dp)) {
+                        MessageFooter(model, entry, snapshot.threadId)
+                    }
+                }
+                question?.let { ElicitationCard(it, model) }
+                rootApprovals.firstOrNull { it.id == meta?.callId }?.let { ApprovalCard(it, model::respondApproval) }
+                snapshot.rewindPoints.firstOrNull { it.entryIndex == absoluteIndex }?.let { point ->
+                    if (!snapshot.isBusy && "thread.rewind" in model.state.capabilities) {
+                        TextButton(onClick = { rewindPoint = point }) { Text("REWIND CONVERSATION HERE", color = Warning) }
+                    }
                 }
             }
         }
@@ -695,7 +717,8 @@ private fun ActivityPanel(snapshot: ThreadSnapshot) {
 @Composable
 private fun Message(entry: NativeEntry, thinkingLive: Boolean = false, at: java.time.Instant? = null) {
     val label = entry.label.uppercase() + (at?.let { " · " + ExtrasFormat.time(it) } ?: "")
-    var reasoningExpanded by remember(entry.reasoning, thinkingLive) { mutableStateOf(thinkingLive) }
+    // Thoughts are open by default, finished or not; the reader's own choice stays while the row lives.
+    var reasoningExpanded by remember { mutableStateOf(true) }
     when (entry.kind) {
         EntryKind.TOOL -> ToolCard(entry)
         EntryKind.USER -> Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp)) {
@@ -723,6 +746,24 @@ private fun Message(entry: NativeEntry, thinkingLive: Boolean = false, at: java.
         }
     }
     Rule(14.dp)
+}
+
+/** One folded row for a run of tool calls: «Выполняется · N» or «Выполнено · N». */
+@Composable
+private fun ToolRunHeader(title: String, running: Boolean, unfolded: Boolean, toggle: () -> Unit) {
+    val tint = if (running) Blue else Muted
+    Row(
+        Modifier.fillMaxWidth().heightIn(min = 44.dp)
+            .clickable(onClickLabel = if (unfolded) "Свернуть" else "Развернуть", onClick = toggle)
+            .padding(horizontal = 16.dp).semantics { contentDescription = title + ", " + if (unfolded) "развёрнуто" else "свёрнуто" },
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        if (running) CircularProgressIndicator(Modifier.size(14.dp), strokeWidth = 2.dp)
+        else Icon(Icons.Default.Terminal, contentDescription = null, tint = tint, modifier = Modifier.size(16.dp))
+        Spacer(Modifier.width(9.dp))
+        Text(title, color = tint, fontSize = 13.sp, fontWeight = FontWeight.Medium, modifier = Modifier.weight(1f))
+        Icon(if (unfolded) Icons.Default.ExpandLess else Icons.Default.ExpandMore, contentDescription = null, tint = tint, modifier = Modifier.size(18.dp))
+    }
 }
 
 @Composable

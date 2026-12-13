@@ -110,6 +110,7 @@ private struct ZedSettingsRow: View {
 private struct VersionsSection: View {
     @EnvironmentObject private var session: SessionManager
     @EnvironmentObject private var extras: GatewayExtrasStore
+    @EnvironmentObject private var updates: AppUpdateStore
     @State private var build: String?
     @State private var gatewayStatus = ""
     @State private var updateAvailable = false
@@ -120,7 +121,15 @@ private struct VersionsSection: View {
         Section("Версии и обновления") {
             VStack(alignment: .leading, spacing: 4) {
                 LabeledContent("Приложение", value: appVersion)
-                Text("Новые сборки приходят через TestFlight.").font(.caption).foregroundStyle(ZLTheme.muted)
+                if let available = updates.available {
+                    Text("Вышла сборка \(available.title).").font(.caption).foregroundStyle(ZLTheme.warning)
+                        .accessibilityIdentifier("settings-app-update")
+                    Button("Открыть TestFlight") { updates.openTestFlight() }.font(.caption).buttonStyle(.bordered)
+                } else if !updates.message.isEmpty {
+                    Text(updates.message).font(.caption).foregroundStyle(ZLTheme.muted)
+                } else {
+                    Text("Новые сборки приходят через TestFlight.").font(.caption).foregroundStyle(ZLTheme.muted)
+                }
             }
             VStack(alignment: .leading, spacing: 4) {
                 LabeledContent("Gateway", value: build.map(Self.short) ?? "—")
@@ -144,14 +153,14 @@ private struct VersionsSection: View {
                         .fixedSize(horizontal: false, vertical: true)
                 }
             }
-            Button { Task { await check() } } label: {
+            Button { Task { await updates.check(manual: true); await check() } } label: {
                 HStack {
                     Text("Проверить обновления")
                     Spacer()
-                    if busy { ProgressView().controlSize(.small) }
+                    if busy || updates.checking { ProgressView().controlSize(.small) }
                 }
             }
-            .disabled(busy || session.profile == nil || session.demoPreview)
+            .disabled(busy || updates.checking || session.demoPreview)
             .accessibilityIdentifier("settings-check-updates")
         }
         .task(id: session.profile?.gatewayID ?? "") {

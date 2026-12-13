@@ -49,6 +49,8 @@ class AppUpdater(private val context: Context, private val scope: CoroutineScope
     private val http = OkHttpClient.Builder().connectTimeout(20, TimeUnit.SECONDS).readTimeout(60, TimeUnit.SECONDS).build()
     private var job: Job? = null
     private var resumeAfterPermission = false
+    /** Set by the first check after the process started: every start looks for a new version once. */
+    private var checkedThisRun = false
 
     init { lastChecked = preferences.getLong("checkedAt", 0) }
 
@@ -59,12 +61,13 @@ class AppUpdater(private val context: Context, private val scope: CoroutineScope
     fun onForeground(activity: Activity) {
         InstallStatus.message.takeIf { it.isNotBlank() }?.let { message = it; InstallStatus.message = ""; if (busy == Busy.INSTALLING) busy = null }
         if (resumeAfterPermission && canInstall()) { resumeAfterPermission = false; install(activity); return }
-        if (!BuildConfig.DEBUG && System.currentTimeMillis() - lastChecked > CHECK_INTERVAL_MS) check(manual = false)
+        if (UpdateFeed.shouldCheck(BuildConfig.DEBUG, System.currentTimeMillis(), lastChecked, checkedThisRun, CHECK_INTERVAL_MS)) check(manual = false)
     }
 
     fun check(manual: Boolean = true) {
         if (busy != null) return
         busy = Busy.CHECKING
+        checkedThisRun = true
         if (manual) message = ""
         job = scope.launch {
             val result = runCatching { withContext(Dispatchers.IO) { fetchUpdate() } }

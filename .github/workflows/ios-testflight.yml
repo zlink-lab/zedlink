@@ -226,6 +226,9 @@ jobs:
     if: needs.testflight.outputs.uploaded == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 60
+    # Only this job writes: it publishes update.json on the `ios-latest` release (see the last step).
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v4
       - name: Wait for Apple, then give the build to the testers
@@ -234,3 +237,24 @@ jobs:
           ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
           ASC_KEY_P8_BASE64: ${{ secrets.ASC_KEY_P8_BASE64 }}
         run: python3 ios/ci/testflight-distribute.py ${{ github.run_number }} "${{ vars.TESTFLIGHT_GROUP || 'dev' }}"
+
+      # TestFlight has no API an app can ask «is there a newer build», so the app reads this file at
+      # start (ios/ZedLink/AppUpdateCheck.swift) and compares `build` with its own CFBundleVersion, which
+      # is this run number. Only after Apple has processed the build, and never backwards: an older run
+      # that finishes late does not replace a newer number. `ios-latest` is a prerelease, so the Android
+      # and gateway updaters (they filter by tag prefix and skip prereleases) never see it.
+      - name: Tell the app which build is out
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BUILD: ${{ github.run_number }}
+        run: |
+          set -euo pipefail
+          version=$(sed -n 's/^ *MARKETING_VERSION: *"\{0,1\}\([^"]*\)"\{0,1\} *$/\1/p' ios/project.yml | head -1)
+          gh release view ios-latest >/dev/null 2>&1 || gh release create ios-latest --prerelease --latest=false \
+            --target "$GITHUB_SHA" --title "iOS: newest TestFlight build" \
+            --notes "update.json names the newest build Apple has processed; the iOS app reads it to offer an update. Not a download."
+          current=$(gh release download ios-latest -p update.json -O - 2>/dev/null | python3 -c 'import json,sys; print(int(json.load(sys.stdin).get("build", 0)))' 2>/dev/null || echo 0)
+          if [ "$BUILD" -le "$current" ]; then echo "build $BUILD is not newer than $current; left alone"; exit 0; fi
+          printf '{"build":%s,"version":"%s","commit":"%s"}\n' "$BUILD" "$version" "$GITHUB_SHA" > update.json
+          gh release upload ios-latest update.json --clobber
+          echo "update.json now says build $BUILD ($version)"

@@ -101,7 +101,7 @@ object FileLinks {
     fun failureText(error: Throwable): String {
         val code = (error as? GatewayException)?.code ?: return error.message ?: "Файл не открылся."
         return when (code) {
-            "FILE_UNAVAILABLE" -> "Файла нет в проекте этого треда, или он скрыт либо исключён из проекта."
+            "FILE_UNAVAILABLE" -> "Файла нет в разрешённых папках (проекты и /tmp), либо он скрыт или исключён из проекта."
             "FILE_TOO_LARGE" -> "Файл больше 25 МБ."
             "UNSUPPORTED_FILE", "UNSUPPORTED_CAPABILITY", "INVALID_REQUEST" ->
                 "Zed не отдал этот файл ($code). Проверьте, что на компьютере обновлена сборка ZLink и открыт доступ к файлам проекта."

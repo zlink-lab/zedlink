@@ -12,6 +12,7 @@ import SwiftUI
     @StateObject private var session = SessionManager()
     @StateObject private var summary = SummaryStore()
     @StateObject private var extras = GatewayExtrasStore()
+    @StateObject private var updates = AppUpdateStore()
     @Environment(\.scenePhase) private var scenePhase
     @AppStorage("zedlink.appearance") private var appearance = "dark"
     /// Tags: 0 Sessions, 1 Сводка (shown first and selected at launch), 2 Settings, 3 Автопилот.
@@ -58,6 +59,7 @@ import SwiftUI
             }
             .environmentObject(profiles)
             .environmentObject(session)
+            .environmentObject(updates)
             .environmentObject(library)
             .environmentObject(summary)
             .environmentObject(extras)
@@ -117,6 +119,7 @@ import SwiftUI
                 // The demo preview (UI tests, screenshots) starts on the Sessions list.
                 if ProcessInfo.processInfo.arguments.contains("--zedlink-demo") { selectedTab = 0; session.loadDemoPreview(); return }
                 #endif
+                Task { await updates.checkIfDue() }
                 ApprovalNotifications.shared.configure()
                 await ApprovalNotifications.shared.refreshStatus()
                 ApprovalNotifications.shared.onRemoteToken = { _ = Task { await session.syncAPNs() } }
@@ -136,7 +139,14 @@ import SwiftUI
                 }
                 await SharedInboxProcessor.shared.process(profiles: profiles.profiles)
             }
+            .alert("Вышла новая сборка", isPresented: $updates.prompt, presenting: updates.available) { _ in
+                Button("Обновить") { updates.openTestFlight() }
+                Button("Позже", role: .cancel) { updates.later() }
+            } message: { build in
+                Text("ZLink \(build.title) уже в TestFlight. Откроется TestFlight, там нажмите «Обновить».")
+            }
             .onChange(of: scenePhase) { _, phase in
+                if phase == .active { Task { await updates.checkIfDue() } }
                 if phase == .active, session.profile != nil, !session.demoPreview {
                     session.enterForeground()
                     // The badge does not wait for the session to reconnect.

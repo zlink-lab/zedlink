@@ -196,6 +196,51 @@ final class NativeContentTests: XCTestCase {
         XCTAssertEqual(entry.toolName, "Run tests")
         XCTAssertEqual(entry.toolStatus, "InProgress")
     }
+
+    private func tool(_ name: String, _ status: String) -> String { "**Tool Call: \(name)**\nStatus: \(status)\n\nOutput" }
+
+    func testConsecutiveToolCallsFormOneRun() {
+        let entries = [
+            "## User\n\nHi",
+            tool("powershell.exe", "Completed"), tool("Guardian Review", "Failed"), tool("powershell.exe", "Completed"),
+            "## Assistant\n\n<thinking>\nplan\n</thinking>\n\nDone",
+            tool("Search", "Completed")
+        ]
+        // The entries are the loaded page 10..15, so entry indices are offset by the page start.
+        let run = NativeToolRun.containing(12, in: entries, start: 10)
+        XCTAssertEqual(run, NativeToolRun(first: 11, count: 3))
+        XCTAssertEqual(NativeToolRun.containing(11, in: entries, start: 10), run)
+        XCTAssertEqual(NativeToolRun.containing(13, in: entries, start: 10), run)
+        XCTAssertNil(NativeToolRun.containing(10, in: entries, start: 10))
+        XCTAssertNil(NativeToolRun.containing(14, in: entries, start: 10))
+        XCTAssertEqual(NativeToolRun.containing(15, in: entries, start: 10), NativeToolRun(first: 15, count: 1))
+        XCTAssertNil(NativeToolRun.containing(16, in: entries, start: 10))
+        XCTAssertEqual(run?.indices, 11..<14)
+    }
+
+    func testRunTitleFollowsUnfinishedCalls() {
+        let done = [tool("A", "Completed"), tool("B", "Failed"), tool("C", "Canceled")]
+        let busy = [tool("A", "Completed"), tool("B", "In Progress")]
+        let waiting = [tool("A", "Waiting for confirmation")]
+        let run = NativeToolRun(first: 0, count: 3)
+        XCTAssertFalse(run.running(in: done, start: 0))
+        XCTAssertEqual(run.title(running: false), "Выполнено · 3")
+        XCTAssertTrue(NativeToolRun(first: 0, count: 2).running(in: busy, start: 0))
+        XCTAssertEqual(NativeToolRun(first: 0, count: 2).title(running: true), "Выполняется · 2")
+        XCTAssertTrue(NativeToolRun(first: 0, count: 1).running(in: waiting, start: 0))
+        // A status that is missing is not a reason to spin forever.
+        XCTAssertFalse(NativeToolRun.isRunning("**Tool Call: A**\n\nOutput"))
+    }
+
+    func testOnlyToolCallsCountAsTools() {
+        XCTAssertTrue(NativeToolRun.isTool("**Tool Call: Read**\nStatus: Completed"))
+        XCTAssertTrue(NativeToolRun.isTool("\n**Tool Call: Read**\nStatus: Completed"))
+        XCTAssertTrue(NativeToolRun.isTool("<thinking>\nhm\n</thinking>\n**Tool Call: Read**\nStatus: Completed"))
+        XCTAssertFalse(NativeToolRun.isTool("## Assistant\n\n**Tool Call: quoted in an answer**"))
+        XCTAssertFalse(NativeToolRun.isTool("## User\n\nHi"))
+        XCTAssertFalse(NativeToolRun.isTool("## Plan\n\n- step"))
+        XCTAssertFalse(NativeToolRun.isTool("Plain text"))
+    }
 }
 
 final class MobileReviewTests: XCTestCase {
@@ -306,5 +351,78 @@ final class NativeAgentErrorTests: XCTestCase {
         XCTAssertNil(NativeAgentError(snapshot: ["had_error": false, "agent_error": NSNull()]))
         XCTAssertNil(NativeAgentError(snapshot: ["agent_error": ["title": 42, "message": "invalid"]]))
         XCTAssertEqual(NativeAgentError(snapshot: ["agent_error": ["title": "Retry", "message": "Busy", "retrying": true]])?.retrying, true)
+    }
+}
+
+@MainActor final class AppUpdateCheckTests: XCTestCase {
+    private func store(installed: String?, manifest: String, defaults: UserDefaults) -> AppUpdateStore {
+        AppUpdateStore(defaults: defaults, installedBuild: installed, fetch: { _ in Data(manifest.utf8) })
+    }
+
+    private func isolatedDefaults() -> (UserDefaults, String) {
+        let name = "zedlink.tests." + UUID().uuidString
+        return (UserDefaults(suiteName: name)!, name)
+    }
+
+    func testOnlyANewerBuildIsOffered() {
+        let manifest = AppBuildManifest.decode(Data(#"{"build":120,"version":"0.2.0"}"#.utf8))
+        XCTAssertEqual(manifest?.build, 120)
+        XCTAssertEqual(manifest?.title, "0.2.0 (120)")
+        XCTAssertTrue(manifest!.isNewer(than: "119"))
+        XCTAssertFalse(manifest!.isNewer(than: "120"))
+        XCTAssertFalse(manifest!.isNewer(than: "121"))
+        XCTAssertFalse(manifest!.isNewer(than: nil))
+        XCTAssertFalse(manifest!.isNewer(than: "—"))
+        XCTAssertNil(AppBuildManifest.decode(Data("not json".utf8)))
+    }
+
+    func testStartupCheckPromptsOnceAndLaterSilencesThatBuild() async {
+        let (defaults, name) = isolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: name) }
+        let json = #"{"build":50,"version":"0.2.0"}"#
+        let updates = store(installed: "49", manifest: json, defaults: defaults)
+        await updates.check()
+        XCTAssertEqual(updates.available?.build, 50)
+        XCTAssertTrue(updates.prompt)
+        updates.later()
+        XCTAssertFalse(updates.prompt)
+        // The next start does not ask again about build 50, but Settings still offers it.
+        let next = store(installed: "49", manifest: json, defaults: defaults)
+        await next.check()
+        XCTAssertFalse(next.prompt)
+        XCTAssertEqual(next.available?.build, 50)
+        // A manual check asks again, and a newer build is offered even after «Позже».
+        await next.check(manual: true)
+        XCTAssertTrue(next.prompt)
+        let newer = store(installed: "49", manifest: #"{"build":51}"#, defaults: defaults)
+        await newer.check()
+        XCTAssertTrue(newer.prompt)
+    }
+
+    func testCurrentBuildAndFailureAreSaidOnlyWhenAsked() async {
+        let (defaults, name) = isolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: name) }
+        let current = store(installed: "50", manifest: #"{"build":50}"#, defaults: defaults)
+        await current.check(manual: true)
+        XCTAssertNil(current.available)
+        XCTAssertEqual(current.message, "Установлена последняя сборка.")
+        let broken = AppUpdateStore(defaults: defaults, installedBuild: "1", fetch: { _ in throw URLError(.notConnectedToInternet) })
+        await broken.check()
+        XCTAssertEqual(broken.message, "")
+        XCTAssertFalse(broken.prompt)
+        await broken.check(manual: true)
+        XCTAssertTrue(broken.message.hasPrefix("Не удалось проверить сборку"))
+    }
+
+    func testForegroundChecksAreThrottled() async {
+        let (defaults, name) = isolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: name) }
+        var calls = 0
+        let updates = AppUpdateStore(defaults: defaults, installedBuild: "1", fetch: { _ in calls += 1; return Data(#"{"build":1}"#.utf8) })
+        await updates.checkIfDue()
+        await updates.checkIfDue()
+        XCTAssertEqual(calls, 1)
+        await updates.checkIfDue(now: Date().addingTimeInterval(AppUpdateStore.interval + 1))
+        XCTAssertEqual(calls, 2)
     }
 }

@@ -78,7 +78,7 @@ enum FileLinks {
     static func failureText(_ error: Error) -> String {
         guard case GatewayFailure.native(let code) = error else { return error.localizedDescription }
         switch code {
-        case "FILE_UNAVAILABLE": return "Файла нет в проекте этого треда, или он скрыт либо исключён из проекта."
+        case "FILE_UNAVAILABLE": return "Файла нет в разрешённых папках (проекты и /tmp), либо он скрыт или исключён из проекта."
         case "FILE_TOO_LARGE": return "Файл больше 25 МБ."
         case "UNSUPPORTED_FILE", "UNSUPPORTED_CAPABILITY", "INVALID_REQUEST":
             return "Zed не отдал этот файл (\(code)). Проверьте, что на компьютере обновлена сборка ZLink и открыт доступ к файлам проекта."

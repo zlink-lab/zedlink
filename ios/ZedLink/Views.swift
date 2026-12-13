@@ -603,6 +603,8 @@ private struct SessionRow: View {
     @State private var windowFloor: Int?
     /// The row that was first when earlier messages were requested; it keeps its place.
     @State private var anchorIndex: Int?
+    /// Runs of tool calls the reader unfolded, by the entry index that opens the run; the rest stay folded.
+    @State private var expandedToolRuns: Set<Int> = []
     @State private var scrollHeight: CGFloat = 0
     @State private var pendingReviewVisible = false
     @State private var proposedTitle = ""
@@ -1197,13 +1199,24 @@ private struct SessionRow: View {
                         .padding(.horizontal, 16).padding(.vertical, 12)
                     }
                     ForEach(start..<loaded.upperBound, id: \.self) { entryIndex in
-                        VStack(alignment: .leading, spacing: 0) {
-                            transcriptRow(snapshot, index: entryIndex, live: live)
-                                .background { if entryIndex == reviewIndex { reviewPosition } }
-                            Hairline().padding(.horizontal, 14)
+                        let run = NativeToolRun.containing(entryIndex, in: snapshot.entries, start: snapshot.entryStartIndex)
+                        let unfolded = run.map { toolRunUnfolded($0, snapshot) } ?? true
+                        let opensRun = run.map { max($0.first, start) == entryIndex } ?? false
+                        if run != nil, !unfolded, !opensRun {
+                            // Folded: the row stays (scrolling and focus address it by index) but takes no room.
+                            Color.clear.frame(height: 0).id(entryIndex)
+                        } else {
+                            VStack(alignment: .leading, spacing: 0) {
+                                if let run, opensRun { toolRunHeader(run, snapshot, unfolded: unfolded) }
+                                if unfolded {
+                                    transcriptRow(snapshot, index: entryIndex, live: live)
+                                        .background { if entryIndex == reviewIndex { reviewPosition } }
+                                }
+                                Hairline().padding(.horizontal, 14)
+                            }
+                            .background { if entryIndex == anchorIndex { anchorPosition } }
+                            .id(entryIndex)
                         }
-                        .background { if entryIndex == anchorIndex { anchorPosition } }
-                        .id(entryIndex)
                     }
                     // The agent is still working on the desktop (not waiting for the user): three dots at the end.
                     if live && snapshot.isBusy && snapshot.pendingApprovals.isEmpty && session.elicitations.isEmpty {
@@ -1315,6 +1328,11 @@ private struct SessionRow: View {
 
     private func reveal(_ index: Int, loaded: Range<Int>) {
         if index < TranscriptWindow.start(loaded: loaded, floor: windowFloor) { windowFloor = index }
+        // A folded run would hide the wanted row.
+        if let snapshot = session.snapshot,
+           let run = NativeToolRun.containing(index, in: snapshot.entries, start: snapshot.entryStartIndex) {
+            expandedToolRuns.insert(run.first)
+        }
     }
 
     private var anchorPosition: some View {
@@ -1381,6 +1399,46 @@ private struct SessionRow: View {
                 "reviewBottom": geometry.frame(in: .named("conversation-scroll")).maxY,
             ])
         }
+    }
+
+    /// A run is open when the reader opened it, or when something in it needs an answer (approval or question).
+    private func toolRunUnfolded(_ run: NativeToolRun, _ snapshot: ThreadSnapshot) -> Bool {
+        if expandedToolRuns.contains(run.first) { return true }
+        let approvalCalls = Set(snapshot.pendingApprovals.filter { $0.subagentID == nil }.map(\.id))
+        let questionIDs = Set(session.elicitations.map(\.id))
+        return run.indices.contains { index in
+            let offset = index - snapshot.entryStartIndex
+            guard snapshot.entryMeta.indices.contains(offset), let meta = snapshot.entryMeta[offset] else { return false }
+            let asksApproval = meta.callID.map { approvalCalls.contains($0) } ?? false
+            let asksQuestion = meta.elicitationID.map { questionIDs.contains($0) } ?? false
+            return asksApproval || asksQuestion
+        }
+    }
+
+    private func toolRunHeader(_ run: NativeToolRun, _ snapshot: ThreadSnapshot, unfolded: Bool) -> some View {
+        let running = run.running(in: snapshot.entries, start: snapshot.entryStartIndex)
+        return Button {
+            scroll.holdForExpansion()
+            if expandedToolRuns.contains(run.first) { expandedToolRuns.remove(run.first) } else { expandedToolRuns.insert(run.first) }
+        } label: {
+            HStack(spacing: 9) {
+                if running {
+                    ProgressView().controlSize(.mini).tint(ZLTheme.focus)
+                } else {
+                    Image(systemName: "terminal").font(.caption).foregroundStyle(ZLTheme.muted)
+                }
+                Text(run.title(running: running)).font(.footnote.weight(.medium))
+                Spacer()
+                Image(systemName: unfolded ? "chevron.up" : "chevron.down").font(.caption)
+            }
+            .foregroundStyle(running ? ZLTheme.focus : ZLTheme.muted)
+            .padding(.horizontal, 16)
+            .frame(minHeight: 44)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("\(run.title(running: running)), \(unfolded ? "развёрнуто" : "свёрнуто")")
+        .accessibilityIdentifier("tool-run-\(run.first)")
     }
 
     private func transcriptRow(_ snapshot: ThreadSnapshot, index: Int, live: Bool) -> some View {
@@ -2348,7 +2406,8 @@ private struct ThinkingDisclosure: View {
     init(thought: String, live: Bool) {
         self.thought = thought
         self.live = live
-        _expanded = State(initialValue: live)
+        // Thoughts are open by default, finished or not; the reader's own choice stays until the row goes away.
+        _expanded = State(initialValue: true)
     }
 
     var body: some View {

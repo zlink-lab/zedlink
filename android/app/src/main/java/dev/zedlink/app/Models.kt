@@ -397,3 +397,46 @@ data class NativeEntry(
         }
     }
 }
+
+/**
+ * Consecutive tool calls shown as one folded row: «Выполняется · N» while any call is unfinished,
+ * «Выполнено · N» once all are. A run is found among the loaded entries; [first] is its entry index.
+ */
+data class NativeToolRun(val first: Int, val count: Int) {
+    val indices: IntRange get() = first until first + count
+
+    fun title(running: Boolean): String = (if (running) "Выполняется" else "Выполнено") + " · $count"
+
+    /** `entries[i]` is entry `start + i`. */
+    fun running(entries: List<String>, start: Int): Boolean =
+        indices.any { index -> entries.getOrNull(index - start)?.let(::isRunning) == true }
+
+    companion object {
+        private val notToolPrefixes = listOf("## User", "## Assistant", "## Input Requested", "## Plan", "## Context Compaction")
+        private val finishedStatuses = setOf("completed", "failed", "rejected", "canceled", "cancelled")
+
+        /** Cheap enough to ask about every neighbour of a row; only reasoning-bearing entries are parsed in full. */
+        fun isTool(markdown: String): Boolean {
+            if (notToolPrefixes.any { markdown.startsWith(it) }) return false
+            if (markdown.contains("<thinking>\n")) return NativeEntry.parse(markdown).kind == EntryKind.TOOL
+            return markdown.trimStart().startsWith("**Tool Call: ")
+        }
+
+        /** A call with a status that is not final (In Progress, Pending, Waiting for confirmation) is still running. */
+        fun isRunning(markdown: String): Boolean {
+            val line = markdown.take(400).lineSequence().firstOrNull { it.startsWith("Status: ") } ?: return false
+            return line.removePrefix("Status: ").trim().lowercase() !in finishedStatuses
+        }
+
+        /** The run holding entry [index], or null when that entry is not a tool call. */
+        fun containing(index: Int, entries: List<String>, start: Int): NativeToolRun? {
+            val offset = index - start
+            if (offset !in entries.indices || !isTool(entries[offset])) return null
+            var low = offset
+            while (low > 0 && isTool(entries[low - 1])) low--
+            var high = offset
+            while (high + 1 < entries.size && isTool(entries[high + 1])) high++
+            return NativeToolRun(start + low, high - low + 1)
+        }
+    }
+}

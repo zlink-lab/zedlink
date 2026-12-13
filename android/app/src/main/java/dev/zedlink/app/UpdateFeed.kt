@@ -45,6 +45,13 @@ object UpdateFeed {
     /** Assets are only ever fetched from this repository's release downloads (GitHub then redirects to its CDN). */
     const val DOWNLOAD_PREFIX = "https://github.com/$REPOSITORY/releases/download/"
 
+    /**
+     * Release builds look for a new version at every start of the app, and again when the screen
+     * comes back after [intervalMs]; debug builds never do.
+     */
+    fun shouldCheck(debug: Boolean, now: Long, lastChecked: Long, checkedThisRun: Boolean, intervalMs: Long): Boolean =
+        !debug && (!checkedThisRun || now - lastChecked > intervalMs)
+
     fun version(tag: String): List<Int>? {
         if (!tag.startsWith(TAG_PREFIX)) return null
         val parts = tag.removePrefix(TAG_PREFIX).split('.')

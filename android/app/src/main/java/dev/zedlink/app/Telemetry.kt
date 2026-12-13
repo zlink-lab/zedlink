@@ -334,7 +334,9 @@ class TelemetryCall internal constructor(
     private fun capture(forked: IScopes, code: String, error: Throwable?, events: Boolean) {
         val method = rpcMethod ?: path.substringBefore('?')
         val message = "$name failed: $code" + (error?.message?.takeIf { it != code }?.let { " ($it)" } ?: "")
-        forked.captureMessage(TelemetryFormat.redactString(message), if (events) SentryLevel.WARNING else SentryLevel.ERROR) { scope ->
+        // A phone that cannot reach the gateway (private route, sleeping network) is not a bug in the app.
+        val level = if (events || code == "TIMEOUT") SentryLevel.WARNING else SentryLevel.ERROR
+        forked.captureMessage(TelemetryFormat.redactString(message), level) { scope ->
             scope.fingerprint = if (events) listOf("events", code) else listOf("rpc", method, code)
             Telemetry.gatewayTags(gatewayId).forEach { (key, value) -> if (value != null) scope.setTag(key, value) }
             tags(code).forEach { (key, value) -> scope.setTag(key, value) }

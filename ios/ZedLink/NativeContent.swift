@@ -81,3 +81,48 @@ struct NativeEntryPresentation: Identifiable, Equatable {
         return result
     }
 }
+
+/// Consecutive tool calls shown as one folded row: «Выполняется · N» while any call is unfinished,
+/// «Выполнено · N» once all are. A run is found from the loaded entries; `first` is its entry index.
+struct NativeToolRun: Equatable {
+    let first: Int
+    let count: Int
+
+    var indices: Range<Int> { first..<(first + count) }
+
+    func title(running: Bool) -> String { "\(running ? "Выполняется" : "Выполнено") · \(count)" }
+
+    private static let notToolPrefixes = ["## User", "## Assistant", "## Input Requested", "## Plan", "## Context Compaction"]
+    private static let finishedStatuses: Set<String> = ["completed", "failed", "rejected", "canceled", "cancelled"]
+
+    /// Cheap enough to ask about every neighbour of a row; only reasoning-bearing entries are parsed in full.
+    static func isTool(_ markdown: String) -> Bool {
+        if notToolPrefixes.contains(where: { markdown.hasPrefix($0) }) { return false }
+        if markdown.contains("<thinking>\n") { return NativeEntryPresentation(markdown, index: 0).kind == .tool }
+        return markdown.drop(while: { $0.isWhitespace }).hasPrefix("**Tool Call: ")
+    }
+
+    /// A call with a status that is not final (In Progress, Pending, Waiting for confirmation) is still running.
+    static func isRunning(_ markdown: String) -> Bool {
+        guard let line = String(markdown.prefix(400)).split(separator: "\n").first(where: { $0.hasPrefix("Status: ") }) else { return false }
+        return !finishedStatuses.contains(line.dropFirst("Status: ".count).trimmingCharacters(in: .whitespaces).lowercased())
+    }
+
+    /// The run holding entry `index`, or nil when that entry is not a tool call. `entries[i]` is entry `start + i`.
+    static func containing(_ index: Int, in entries: [String], start: Int) -> NativeToolRun? {
+        let offset = index - start
+        guard entries.indices.contains(offset), isTool(entries[offset]) else { return nil }
+        var low = offset
+        while low > 0, isTool(entries[low - 1]) { low -= 1 }
+        var high = offset
+        while high + 1 < entries.count, isTool(entries[high + 1]) { high += 1 }
+        return NativeToolRun(first: start + low, count: high - low + 1)
+    }
+
+    func running(in entries: [String], start: Int) -> Bool {
+        indices.contains { index in
+            let offset = index - start
+            return entries.indices.contains(offset) && Self.isRunning(entries[offset])
+        }
+    }
+}

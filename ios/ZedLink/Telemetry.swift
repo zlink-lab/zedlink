@@ -7,7 +7,7 @@ enum Telemetry {
     static let enabledKey = "zlink.telemetry.enabled"
     /// The iOS UI revision (`ui.revision` tag). Bump it when the interface changes, like Android's
     /// `BuildConfig.UI_REVISION`, so a report names the screens the user saw.
-    static let uiRevision = "ios-ui-2026-12-13"
+    static let uiRevision = "ios-ui-2026-12-13.2"
     /// Random per app launch (`session.id` tag).
     static let sessionID = UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
 
@@ -251,7 +251,8 @@ enum Telemetry {
         let detail = error.map { TelemetryRedaction.maskBearer($0.localizedDescription) } ?? "HTTP \(call.status ?? 0)"
         let message = "\(call.name) failed: \(code) — \(TelemetryRedaction.truncate(detail, limit: 512)) trace=\(call.trace.traceID)"
         SentrySDK.capture(message: message) { scope in
-            scope.setLevel(.error)
+            // A phone that cannot reach the gateway (private route, sleeping network) is not a bug in the app.
+            scope.setLevel(code == "TIMEOUT" || code == "STREAM_TIMEOUT" ? .warning : .error)
             scope.setFingerprint(["rpc", call.operation, code])
             scope.setTag(value: call.operation, key: "rpc.method")
             scope.setTag(value: code, key: "rpc.code")

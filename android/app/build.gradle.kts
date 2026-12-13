@@ -12,9 +12,9 @@ android {
         applicationId = "cx.m42.zlink"
         minSdk = 26
         targetSdk = 35
-        versionCode = 31
-        versionName = "0.5.10"
-        buildConfigField("String", "UI_REVISION", "\"2026.12.13.1\"")
+        versionCode = 32
+        versionName = "0.5.11"
+        buildConfigField("String", "UI_REVISION", "\"2026.12.13.2\"")
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
     // Release key: the same one for every release, or Android refuses to update in place (self-update).

@@ -65,4 +65,18 @@ class UpdateFeedTest {
         // APK named in the manifest is missing from the release.
         assertNull(UpdateFeed.offer(r, UpdateFeed.manifest(manifest(apk = "other.apk")), 20, 34))
     }
+
+    @Test fun releaseBuildsLookForAnUpdateAtEveryStart() {
+        val hour = 60 * 60 * 1000L
+        val interval = 6 * hour
+        val now = 100 * hour
+        // First look after the process started: always, however recent the last one was.
+        assertTrue(UpdateFeed.shouldCheck(false, now, now - 1000, false, interval))
+        assertTrue(UpdateFeed.shouldCheck(false, now, 0, false, interval))
+        // Later foregrounds in the same run wait for the interval.
+        assertFalse(UpdateFeed.shouldCheck(false, now, now - hour, true, interval))
+        assertTrue(UpdateFeed.shouldCheck(false, now, now - 7 * hour, true, interval))
+        // Debug builds never look.
+        assertFalse(UpdateFeed.shouldCheck(true, now, 0, false, interval))
+    }
 }
