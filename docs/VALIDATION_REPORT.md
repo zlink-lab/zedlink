@@ -14,3 +14,11 @@
 - Not performed: a real Zed-to-gateway-to-iPhone steering round trip, including Codex, disconnect/reconnect, and an agent that completes the turn during submission. These require a paired physical iPhone and configured agents. GitHub Actions macOS simulator runs `52049289780`, `52049707302`, `52072116756`, and `52072637045` ended without starting any job steps because no runner was assigned. No TestFlight upload was performed.
 
 The existing Zed build workflows compile the pinned source. A steer request names the current turn and uses the existing device-scoped `thread.send` request ID and `request.status` lookup. A declined or uncertain delivery is not automatically resent. An agent may keep the request pending until its concurrent prompt completes; while that request is pending the mobile composer waits for confirmation.
+
+## Codex limits without a service chat
+
+- `cargo test --offline --manifest-path gateway/Cargo.toml`: 97 passed.
+- `cargo fmt --manifest-path gateway/Cargo.toml -- --check`: passed.
+- The remote helper was exercised against a disposable rollout containing private text; only limit fields and a timestamp were emitted.
+- Live SSH, the running gateway, Zed UI and physical phone were not tested. The change must be installed before it affects the running gateway. Existing service chats in Zed are not deleted.
+- Remote readings require a known SSH host, non-interactive SSH and Python 3. Rollout events reflect the last recorded usage, so they can be stale when Codex is idle.

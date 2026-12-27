@@ -268,7 +268,7 @@ pub(super) fn ssh_destination(connection: &str) -> Option<SshDestination> {
     Some(SshDestination { destination, port })
 }
 
-fn sampler_command(ssh: Option<&SshDestination>) -> tokio::process::Command {
+pub(super) fn sampler_command(ssh: Option<&SshDestination>) -> tokio::process::Command {
     let Some(ssh) = ssh else {
         let mut command = tokio::process::Command::new("sh");
         command.arg("-s");
@@ -446,7 +446,7 @@ fn prune_metrics(connection: &Connection, now: i64) -> rusqlite::Result<()> {
 }
 
 /// Hosts to sample besides the local one.
-fn stored_ssh_hosts(connection: &Connection) -> rusqlite::Result<Vec<(String, String)>> {
+pub(super) fn stored_ssh_hosts(connection: &Connection) -> rusqlite::Result<Vec<(String, String)>> {
     connection
         .prepare(
             "SELECT host, label FROM metric_hosts WHERE listed = 1 AND host LIKE 'ssh:%'
