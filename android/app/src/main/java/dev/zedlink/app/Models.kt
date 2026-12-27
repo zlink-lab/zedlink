@@ -309,6 +309,7 @@ data class ThreadSnapshot(
     /** By entry index; entries from before the gateway recorded times have none. */
     val entryTimes: Map<Int, NativeEntryTime> = emptyMap(),
     val activity: NativeAgentActivity = NativeAgentActivity.READY,
+    val supportsSteering: Boolean = false,
 ) { val isBusy: Boolean get() = status == "Generating" || currentTurnId != null }
 
 enum class EntryKind { USER, ASSISTANT, TOOL, PLAN, APPROVAL, CONTEXT, OTHER }

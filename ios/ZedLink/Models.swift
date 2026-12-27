@@ -495,6 +495,7 @@ struct ThreadSnapshot: Equatable {
     var entryMeta: [NativeEntryMeta?] = []
     /// By entry index; entries from before the gateway recorded times have none.
     var entryTimes: [Int: NativeEntryTime] = [:]
+    var supportsSteering: Bool = false
 
     var isBusy: Bool { status == "Generating" || currentTurnID != nil }
 }
@@ -542,6 +543,7 @@ enum MessageText {
         case "UNSUPPORTED_FILE": return "Zed не принял вложение: такой тип файла не поддерживается (UNSUPPORTED_FILE). Черновик сохранён."
         case "FILE_UNAVAILABLE": return "Zed не нашёл приложенный файл (FILE_UNAVAILABLE). Черновик сохранён."
         case "UNSUPPORTED_CAPABILITY": return "Эта команда недоступна в Zed (UNSUPPORTED_CAPABILITY). Черновик сохранён."
+        case "TURN_EXPIRED": return "Ход агента уже завершился. Сообщение не отправлено; черновик сохранён."
         default: return nil
         }
     }
@@ -559,6 +561,7 @@ struct PendingSend: Codable {
     var attachments: [PromptAttachment] = []
     /// `upload_ref`s from `project.upload.commit` (files already written to the project).
     var uploadRefs: [String] = []
+    var steerTurnID: Int? = nil
 
     var submissionParams: [String: Any] {
         var params: [String: Any] = ["instance_id": instanceID, "epoch": epoch, "thread_id": threadID, "text": text ?? ""]
@@ -566,10 +569,11 @@ struct PendingSend: Codable {
         if !contextPaths.isEmpty { params["context_paths"] = contextPaths }
         if !attachments.isEmpty { params["uploads"] = attachments.map(\.payload) }
         if !uploadRefs.isEmpty { params["upload_refs"] = uploadRefs }
+        if let steerTurnID { params["steer_turn_id"] = steerTurnID }
         return params
     }
 
-    enum CodingKeys: String, CodingKey { case id, instanceID, epoch, threadID }
+    enum CodingKeys: String, CodingKey { case id, instanceID, epoch, threadID, steerTurnID }
 }
 
 enum LinkState: Equatable {

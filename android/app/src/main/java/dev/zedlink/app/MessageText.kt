@@ -33,6 +33,7 @@ object MessageText {
         "UNSUPPORTED_FILE" -> "Zed не принял вложение: такой тип файла не поддерживается (UNSUPPORTED_FILE). Черновик сохранён."
         "FILE_UNAVAILABLE" -> "Zed не нашёл приложенный файл (FILE_UNAVAILABLE). Черновик сохранён."
         "UNSUPPORTED_CAPABILITY" -> "Эта команда недоступна в Zed (UNSUPPORTED_CAPABILITY). Черновик сохранён."
+        "TURN_EXPIRED" -> "Ход агента уже завершился. Сообщение не отправлено; черновик сохранён."
         else -> null
     }
 }

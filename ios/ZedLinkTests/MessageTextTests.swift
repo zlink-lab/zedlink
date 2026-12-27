@@ -31,7 +31,22 @@ final class MessageTextTests: XCTestCase {
 
     func testDefinitiveRefusalsAreRecognized() {
         XCTAssertNotNil(MessageText.refusal(GatewayFailure.native("INVALID_REQUEST")))
+        XCTAssertNotNil(MessageText.refusal(GatewayFailure.native("TURN_EXPIRED")))
         XCTAssertNil(MessageText.refusal(GatewayFailure.native("BUSY")))
         XCTAssertNil(MessageText.refusal(GatewayFailure.invalidResponse))
+    }
+
+    func testSteerRetainsTurnIdentityWithoutPersistingMessageText() throws {
+        var pending = PendingSend(id: "request", instanceID: "instance", epoch: "epoch",
+                                  threadID: "thread", text: "private draft")
+        pending.steerTurnID = 42
+        XCTAssertEqual(pending.submissionParams["steer_turn_id"] as? Int, 42)
+        let data = try JSONEncoder().encode(pending)
+        XCTAssertFalse(String(decoding: data, as: UTF8.self).contains("private draft"))
+        let restored = try JSONDecoder().decode(PendingSend.self, from: data)
+        XCTAssertEqual(restored.steerTurnID, 42)
+        XCTAssertNil(restored.text)
+        let legacy = Data("{\"id\":\"r\",\"instanceID\":\"i\",\"epoch\":\"e\",\"threadID\":\"t\"}".utf8)
+        XCTAssertNil(try JSONDecoder().decode(PendingSend.self, from: legacy).steerTurnID)
     }
 }

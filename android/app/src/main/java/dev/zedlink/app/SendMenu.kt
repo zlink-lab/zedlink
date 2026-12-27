@@ -32,6 +32,7 @@ internal data class SendAvailability(
     val canCancel: Boolean,
     val canInterrupt: Boolean,
     val canSchedule: Boolean,
+    val canSteer: Boolean,
 ) {
     val showsStop: Boolean get() = canCancel && !hasContent
     val ready: Boolean get() = canSend && hasContent
@@ -42,10 +43,13 @@ internal data class SendAvailability(
             val live = state.live && state.selectedThreadId != null && state.snapshot?.threadId == state.selectedThreadId
             val canSend = live && !state.sending && !pendingDelivery
             val canCancel = live && state.snapshot?.currentTurnId != null && "thread.cancel" in state.capabilities
+            val canSteer = canSend && "thread.send.steer" in state.capabilities &&
+                state.snapshot?.supportsSteering == true && state.snapshot.status == "Generating" &&
+                state.snapshot.currentTurnId != null && !state.draft.trimStart().startsWith("/")
             // A scheduled message is plain text: the gateway sends it later through the autopilot.
             val canSchedule = live && state.profile != null && state.targetId != null && autopilotAvailable &&
                 state.attachments.isEmpty() && state.contextPaths.isEmpty() && state.uploads.isEmpty()
-            return SendAvailability(canSend, state.hasSendableContent, canCancel, "thread.queue.send_now" in state.capabilities, canSchedule)
+            return SendAvailability(canSend, state.hasSendableContent, canCancel, "thread.queue.send_now" in state.capabilities, canSchedule, canSteer)
         }
     }
 }
@@ -54,7 +58,7 @@ internal data class SendAvailability(
 @Composable
 internal fun SendButton(
     availability: SendAvailability,
-    send: (interrupting: Boolean) -> Unit,
+    send: (interrupting: Boolean, steering: Boolean) -> Unit,
     stop: () -> Unit,
     sendLater: (series: Boolean) -> Unit,
 ) {
@@ -62,18 +66,20 @@ internal fun SendButton(
     val haptics = LocalHapticFeedback.current
     val label = when {
         availability.showsStop -> "Stop current turn"
+        availability.canSteer -> "Steer"
         availability.canCancel -> "Добавить в очередь"
         else -> "Send"
     }
     val tag = when {
         availability.showsStop -> "stop-current-turn"
+        availability.canSteer -> "steer-prompt"
         availability.canCancel -> "queue-prompt"
         else -> "send-prompt"
     }
     Box {
         Box(Modifier.size(44.dp).clip(CircleShape)
             .combinedClickable(
-                onClick = { if (availability.showsStop) stop() else if (availability.ready) send(false) },
+                onClick = { if (availability.showsStop) stop() else if (availability.ready) send(false, availability.canSteer) },
                 onLongClick = { if (availability.hasMenu) { haptics.performHapticFeedback(HapticFeedbackType.LongPress); menu = true } },
                 onLongClickLabel = "Удерживайте, чтобы выбрать способ отправки",
             )
@@ -94,9 +100,10 @@ internal fun SendButton(
             val close = { menu = false }
             if (availability.ready) {
                 if (availability.canCancel) {
-                    if (availability.canInterrupt) MenuAction("Прервать и отправить", Icons.Default.Bolt, close) { send(true) }
-                    MenuAction("В очередь", Icons.Default.PlaylistAdd, close) { send(false) }
-                } else MenuAction("Отправить", Icons.Default.ArrowUpward, close) { send(false) }
+                    if (availability.canSteer) MenuAction("Steer", Icons.Default.SubdirectoryArrowRight, close) { send(false, true) }
+                    if (availability.canInterrupt) MenuAction("Прервать и отправить", Icons.Default.Bolt, close) { send(true, false) }
+                    MenuAction("В очередь", Icons.Default.PlaylistAdd, close) { send(false, false) }
+                } else MenuAction("Отправить", Icons.Default.ArrowUpward, close) { send(false, false) }
             }
             if (availability.canSchedule) {
                 MenuAction("Отправить позже…", Icons.Default.Schedule, close) { sendLater(false) }

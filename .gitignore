@@ -2,7 +2,8 @@
 /gateway/target/
 /gateway/web/node_modules
 /zed-source/
-/docs/
+/docs/*
+!/docs/VALIDATION_REPORT.md
 __pycache__/
 *.pyc
 .env

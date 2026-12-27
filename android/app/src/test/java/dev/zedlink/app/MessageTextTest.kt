@@ -26,6 +26,7 @@ class MessageTextTest {
 
     @Test fun definitiveRefusals() {
         assertNotNull(MessageText.refusal("INVALID_REQUEST"))
+        assertNotNull(MessageText.refusal("TURN_EXPIRED"))
         assertNull(MessageText.refusal("BUSY"))
         assertNull(MessageText.refusal(null))
     }
