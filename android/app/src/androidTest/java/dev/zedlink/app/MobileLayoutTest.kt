@@ -141,7 +141,7 @@ class MobileLayoutTest {
                     Surface(Modifier.width(320.dp)) {
                         Column {
                             ThreadRow(NativeThread("fixture", title, "generating", 1), true, false, true,
-                                { pinned++ }, { opened++ })
+                                host = null, project = null, togglePin = { pinned++ }, hold = null, open = { opened++ })
                         }
                     }
                 }
