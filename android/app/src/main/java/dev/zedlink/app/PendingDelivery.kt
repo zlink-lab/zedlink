@@ -14,6 +14,7 @@ data class PendingDelivery(
     val instanceId: String,
     val epoch: String,
     val threadId: String,
+    val steerTurnId: Int? = null,
 ) {
     companion object {
         private fun key(gatewayId: String?, targetId: String?) = "pending.${gatewayId.orEmpty().lowercase()}.${targetId ?: "default"}"
@@ -21,6 +22,7 @@ data class PendingDelivery(
         fun save(preferences: SharedPreferences, pending: PendingDelivery) {
             val row = JSONObject().put("id", pending.id).put("instance_id", pending.instanceId)
                 .put("epoch", pending.epoch).put("thread_id", pending.threadId)
+            pending.steerTurnId?.let { row.put("steer_turn_id", it) }
             preferences.edit().putString(key(pending.gatewayId, pending.targetId), row.toString()).apply()
         }
 
@@ -37,7 +39,23 @@ data class PendingDelivery(
             val instance = row.opt("instance_id") as? String ?: return null
             val epoch = row.opt("epoch") as? String ?: return null
             val thread = row.opt("thread_id") as? String ?: return null
-            return PendingDelivery(id, gatewayId, targetId, instance, epoch, thread)
+            val steerTurn = if (row.has("steer_turn_id") && !row.isNull("steer_turn_id")) {
+                val value = row.opt("steer_turn_id") as? Number ?: return null
+                value.toInt().takeIf { it >= 0 } ?: return null
+            } else null
+            return PendingDelivery(id, gatewayId, targetId, instance, epoch, thread, steerTurn)
+        }
+
+        enum class SteerStatus { PENDING, STEERED, NOT_SENT, UNKNOWN }
+
+        fun steerStatus(result: JSONObject): SteerStatus {
+            if (result.opt("known") != true) return SteerStatus.UNKNOWN
+            return when (result.optString("outcome")) {
+                "pending" -> SteerStatus.PENDING
+                "steered" -> SteerStatus.STEERED
+                "not_sent" -> SteerStatus.NOT_SENT
+                else -> SteerStatus.UNKNOWN
+            }
         }
 
         /** The answer of `request.status` as the delivery line shows it. */

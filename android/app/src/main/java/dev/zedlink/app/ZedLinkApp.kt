@@ -861,13 +861,13 @@ private fun Composer(state: AppState, model: ZedLinkViewModel, commands: () -> U
     val keyboard = LocalSoftwareKeyboardController.current
     val autopilotAvailable = state.profile?.let { model.extras.autopilotStatus(it.gatewayId) } != null
     val availability = SendAvailability.of(state, model.hasPendingDelivery, autopilotAvailable)
-    fun send(interrupting: Boolean) {
+    fun send(interrupting: Boolean, steering: Boolean) {
         if (!availability.ready) return
         focusManager.clearFocus(force = true)
         keyboard?.hide()
-        model.send(interrupting = interrupting)
+        model.send(interrupting = interrupting, steering = steering)
     }
-    val submit = { send(false) }
+    val submit = { send(false, availability.canSteer) }
     val shape = RoundedCornerShape(22.dp)
     Column(Modifier.fillMaxWidth()) {
     if (state.live) state.threadSettings?.let { settings ->

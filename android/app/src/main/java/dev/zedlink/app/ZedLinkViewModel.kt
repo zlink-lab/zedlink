@@ -184,6 +184,8 @@ class ZedLinkViewModel(application: Application) : AndroidViewModel(application)
     private var eventStreamGeneration = 0L
     private var pendingId by mutableStateOf<String?>(null)
     private var pendingText by mutableStateOf<String?>(null)
+    private var pendingSteerTurnId: Int? = null
+    private var pendingSubmittedDraft: String? = null
     private var pendingUploadRefs: List<String> = emptyList()
     private var lastReconcile = 0L
     private var pendingScope: List<String?>? = null
@@ -425,7 +427,8 @@ class ZedLinkViewModel(application: Application) : AndroidViewModel(application)
                 )
                 if (pendingId == null) PendingDelivery.load(preferences, profile.gatewayId, selectedTarget.id)?.let { saved ->
                     // A send from before a relaunch: reconcile by id, never resend.
-                    pendingId = saved.id; pendingText = null
+                    pendingId = saved.id; pendingText = null; pendingSteerTurnId = saved.steerTurnId; pendingSubmittedDraft = null
+                    pendingContextPaths = emptySet(); pendingAttachments = emptyList(); pendingUploadRefs = emptyList()
                     pendingScope = listOf(saved.gatewayId, saved.targetId, saved.instanceId, saved.epoch, saved.threadId)
                     state = state.copy(delivery = "Прошлая отправка не подтверждена, проверяю, дошла ли она до Zed…")
                 }
@@ -474,7 +477,8 @@ class ZedLinkViewModel(application: Application) : AndroidViewModel(application)
         val remembered = state.selectedThreadId
         if (pendingId == null) PendingDelivery.load(preferences, profile.gatewayId, targetId)?.let { saved ->
             // A send from before a relaunch: reconcile by id, never resend.
-            pendingId = saved.id; pendingText = null
+            pendingId = saved.id; pendingText = null; pendingSteerTurnId = saved.steerTurnId; pendingSubmittedDraft = null
+            pendingContextPaths = emptySet(); pendingAttachments = emptyList(); pendingUploadRefs = emptyList()
             pendingScope = listOf(saved.gatewayId, saved.targetId, saved.instanceId, saved.epoch, saved.threadId)
             state = state.copy(delivery = "Прошлая отправка не подтверждена, проверяю, дошла ли она до Zed…")
         }
@@ -784,7 +788,7 @@ class ZedLinkViewModel(application: Application) : AndroidViewModel(application)
     }
 
     /** `interrupting`: if Zed queues the message, "Send Now" it, which stops the running turn. */
-    fun send(localConfirmed: Boolean = false, interrupting: Boolean = false) = viewModelScope.launch {
+    fun send(localConfirmed: Boolean = false, interrupting: Boolean = false, steering: Boolean = false) = viewModelScope.launch {
         val text = state.draft.trim()
         val threadId = state.selectedThreadId ?: return@launch
         val instance = state.instanceId ?: return@launch
@@ -793,6 +797,10 @@ class ZedLinkViewModel(application: Application) : AndroidViewModel(application)
         val generation = connectionGeneration
         val submissionScope = listOf(state.profile?.gatewayId, state.targetId, instance, epoch, threadId)
         val submittedDraft = state.draft
+        val steerTurnId = if (steering) state.snapshot?.currentTurnId else null
+        if (steering && (!SendAvailability.of(state, pendingId != null, false).canSteer || steerTurnId == null)) {
+            state = state.copy(issue = "Steer недоступен для текущего хода."); return@launch
+        }
         fun current() = generation == connectionGeneration && activeClient === client &&
             submissionScope == listOf(state.profile?.gatewayId, state.targetId, state.instanceId, state.epoch, state.selectedThreadId)
         if (pendingId != null && pendingScope == submissionScope && !state.sending) {
@@ -836,11 +844,12 @@ class ZedLinkViewModel(application: Application) : AndroidViewModel(application)
         pendingLocalConfirmed = localConfirmed
         val requestId = UUID.randomUUID().toString()
         pendingId = requestId; pendingText = sentText
+        pendingSteerTurnId = steerTurnId; pendingSubmittedDraft = submittedDraft
         pendingScope = listOf(state.profile?.gatewayId, state.targetId, instance, epoch, threadId)
         pendingContextPaths = state.contextPaths.toSet()
         pendingAttachments = state.attachments.toList()
         pendingUploadRefs = uploadRefs
-        PendingDelivery.save(preferences, PendingDelivery(requestId, state.profile?.gatewayId, state.targetId, instance, epoch, threadId))
+        PendingDelivery.save(preferences, PendingDelivery(requestId, state.profile?.gatewayId, state.targetId, instance, epoch, threadId, steerTurnId))
         state = state.copy(sending = true, delivery = "Sending to native Zed…")
         try {
             val result = ServerActivity.around("Отправляю сообщение…") {
@@ -854,6 +863,11 @@ class ZedLinkViewModel(application: Application) : AndroidViewModel(application)
                 if (state.draft == submittedDraft) setDraft("")
                 state = state.copy(sending = false, delivery = "")
                 showAutopilotNote(note)
+                return@launch
+            }
+            if (steerTurnId != null) {
+                state = state.copy(sending = false, delivery = "Steer отправлен, ожидается подтверждение агента.")
+                reconcileDelivery()
                 return@launch
             }
             settlePending()
@@ -897,10 +911,11 @@ class ZedLinkViewModel(application: Application) : AndroidViewModel(application)
                 .put("data", Base64.encodeToString(image.data, Base64.NO_WRAP)) }))
             if (pendingUploadRefs.isNotEmpty()) put("upload_refs", JSONArray(pendingUploadRefs))
             if (pendingLocalConfirmed) put("local_confirmed", true)
+            pendingSteerTurnId?.let { put("steer_turn_id", it) }
         }
 
     private fun settlePending() {
-        pendingId = null; pendingText = null; pendingUploadRefs = emptyList()
+        pendingId = null; pendingText = null; pendingSteerTurnId = null; pendingSubmittedDraft = null; pendingUploadRefs = emptyList()
         PendingDelivery.clear(preferences, state.profile?.gatewayId, state.targetId)
     }
 
@@ -928,6 +943,11 @@ class ZedLinkViewModel(application: Application) : AndroidViewModel(application)
                 activeClient.rpc("thread.send", submissionParams(instance, epoch, threadId, text), id)
             }
             if (!current()) return@launch
+            if (pendingSteerTurnId != null) {
+                state = state.copy(sending = false, delivery = "Steer отправлен, ожидается подтверждение агента.")
+                reconcileDelivery()
+                return@launch
+            }
             val sentRefs = pendingUploadRefs.toSet()
             settlePending()
             if (state.draft == retryDraft && retryDraft.trim() == text) setDraft("")
@@ -948,9 +968,11 @@ class ZedLinkViewModel(application: Application) : AndroidViewModel(application)
     fun reconcilePending() = viewModelScope.launch { reconcileDelivery() }
 
     private suspend fun reconcileDelivery() {
+        if (state.sending) return
         val id = pendingId ?: return
         val scope = pendingScope ?: return
         val activeClient = client ?: return
+        val generation = connectionGeneration
         lastReconcile = System.currentTimeMillis()
         if (scope.getOrNull(2) != state.instanceId || scope.getOrNull(3) != state.epoch) {
             state = state.copy(delivery = "Zed перезапускался: дошло ли прошлое сообщение, неизвестно. Проверьте тред и сбросьте.")
@@ -958,14 +980,40 @@ class ZedLinkViewModel(application: Application) : AndroidViewModel(application)
         }
         try {
             val result = activeClient.rpc("request.status", JSONObject().put("instance_id", scope[2]).put("epoch", scope[3]).put("original_request_id", id))
-            if (pendingId != id) return
+            if (pendingId != id || generation != connectionGeneration || activeClient !== client || pendingScope != scope) return
+            if (pendingSteerTurnId != null) {
+                when (PendingDelivery.steerStatus(result)) {
+                    PendingDelivery.Companion.SteerStatus.STEERED -> {
+                        if (state.selectedThreadId == scope[4]) {
+                            if (pendingSubmittedDraft != null && state.draft == pendingSubmittedDraft) setDraft("")
+                            val sentImageIds = pendingAttachments.map { it.id }.toSet()
+                            val sentRefs = pendingUploadRefs.toSet()
+                            state = state.copy(
+                                contextPaths = if (state.contextPaths == pendingContextPaths) emptySet() else state.contextPaths,
+                                attachments = state.attachments.filterNot { it.id in sentImageIds },
+                                uploads = state.uploads.filterNot { it.ref in sentRefs },
+                            )
+                        }
+                        settlePending()
+                        state = state.copy(delivery = "Сообщение передано в текущий ход агента.")
+                    }
+                    PendingDelivery.Companion.SteerStatus.NOT_SENT -> {
+                        val draftKept = pendingSubmittedDraft != null && state.selectedThreadId == scope[4]
+                        settlePending()
+                        state = state.copy(delivery = if (draftKept) "Ход завершился до steer. Сообщение осталось в черновике." else "Ход завершился до steer. Сообщение не было отправлено.")
+                    }
+                    PendingDelivery.Companion.SteerStatus.PENDING -> state = state.copy(delivery = "Steer отправлен, ожидается подтверждение агента.")
+                    PendingDelivery.Companion.SteerStatus.UNKNOWN -> state = state.copy(delivery = "Доставка steer не подтверждена. Проверьте разговор в Zed.")
+                }
+                return
+            }
             // Same Zed instance and epoch: Zed remembers every send it received, so "known" means
             // delivered and "not known" means it never arrived. Either way the send is settled and
             // the button unlocks; the draft was kept for a resend.
             settlePending()
             state = state.copy(delivery = PendingDelivery.statusText(result))
         } catch (error: Exception) {
-            if (pendingId == id) state = state.copy(delivery = "Request status unavailable: ${error.message}")
+            if (pendingId == id && generation == connectionGeneration && activeClient === client && pendingScope == scope) state = state.copy(delivery = "Request status unavailable: ${error.message}")
         }
     }
 
@@ -1096,7 +1144,7 @@ class ZedLinkViewModel(application: Application) : AndroidViewModel(application)
                     }
                 }
                 if (state.selectedThreadId != null && System.currentTimeMillis() - lastCommandsRefresh >= 5000) loadCommands(state.selectedThreadId!!)
-                if (pendingId != null && !state.sending && System.currentTimeMillis() - lastReconcile >= 15_000) reconcileDelivery()
+                if (pendingId != null && !state.sending && System.currentTimeMillis() - lastReconcile >= (if (pendingSteerTurnId != null) 2_000 else 15_000)) reconcileDelivery()
                 if (generation != connectionGeneration) return
                 state = state.copy(live = true, status = "Connected to Zed", issue = "")
             } catch (error: Exception) {
@@ -1239,7 +1287,8 @@ class ZedLinkViewModel(application: Application) : AndroidViewModel(application)
             }, agentError = NativeAgentError.decode(result), entryMeta = mergedMeta,
             // Times are keyed by absolute entry index, so older pages keep theirs.
             entryTimes = (if (canMerge) old!!.entryTimes else emptyMap()) + NativeEntryTime.page(result.optJSONArray("entry_times")),
-            activity = NativeAgentActivity.decode(result.opt("activity"), result.optString("status", "Unknown"), result.optIntOrNull("current_turn_id"))))
+            activity = NativeAgentActivity.decode(result.opt("activity"), result.optString("status", "Unknown"), result.optIntOrNull("current_turn_id")),
+            supportsSteering = result.optBoolean("supports_steering", false)))
         lastChildSnapshot = System.currentTimeMillis()
         val shown = state.snapshot
         val profile = state.profile; val target = state.targetId

@@ -252,6 +252,11 @@ import Network
     }
 
     var canSend: Bool { state == .live && capabilities.contains("thread.send") && selectedThreadID != nil && snapshot?.threadID == selectedThreadID && pending == nil }
+    var canSteer: Bool {
+        canSend && capabilities.contains("thread.send.steer") && snapshot?.supportsSteering == true
+            && snapshot?.status == "Generating" && snapshot?.currentTurnID != nil
+            && !draft.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("/")
+    }
     func savedTargetID(for profile: ConnectionProfile) -> String? {
         UserDefaults.standard.string(forKey: targetKey(profile))
     }
@@ -1575,7 +1580,8 @@ import Network
                                   activityTruncated: delta ? mergedStart > 0 : (result["activity_truncated"] as? Bool ?? false),
                                   pendingApprovals: approvals, rewindPoints: rewindPoints, subagents: uniqueSubagents,
                                   agentError: NativeAgentError(snapshot: result), entryMeta: mergedMeta,
-                                  entryTimes: entryTimes)
+                                  entryTimes: entryTimes,
+                                  supportsSteering: result["supports_steering"] as? Bool ?? false)
         let turnEnded = snapshot?.threadID == id && snapshot?.isBusy == true && !nextSnapshot.isBusy
         let snapshotChanged = snapshot != nextSnapshot
         if snapshotChanged {
@@ -2620,7 +2626,8 @@ import Network
                                       pendingApprovals: current.pendingApprovals, rewindPoints: current.rewindPoints,
                                       subagents: current.subagents, agentError: current.agentError,
                                       entryMeta: pageMeta + currentMeta,
-                                      entryTimes: current.entryTimes.merging(NativeEntryTime.page(result["entry_times"])) { known, _ in known })
+                                      entryTimes: current.entryTimes.merging(NativeEntryTime.page(result["entry_times"])) { known, _ in known },
+                                      supportsSteering: current.supportsSteering)
             scheduleCacheSave()
         } catch {
             if scope == operationScope { issue = error.localizedDescription }
@@ -2698,7 +2705,8 @@ import Network
                                              truncated: old.truncated, activityTruncated: old.activityTruncated,
                                              pendingApprovals: old.pendingApprovals, rewindPoints: old.rewindPoints,
                                              subagents: old.subagents, agentError: old.agentError,
-                                             entryMeta: old.entryMeta, entryTimes: old.entryTimes)
+                                             entryMeta: old.entryMeta, entryTimes: old.entryTimes,
+                                             supportsSteering: old.supportsSteering)
                         snapshot = old
                     }
                 } else {
@@ -3004,9 +3012,10 @@ import Network
         await send()
     }
 
-    func send(localConfirmed: Bool = false, interrupting: Bool = false) async {
+    func send(localConfirmed: Bool = false, interrupting: Bool = false, steering: Bool = false) async {
         guard canSend, let client, let profile, let instanceID, let epoch,
               let threadID = selectedThreadID else { return }
+        guard !steering || canSteer else { issue = "Steer недоступен для текущего хода."; return }
         let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !uploads.contains(where: \.isUploading) else { issue = "Wait for the uploads to finish, or remove them."; return }
         let uploadRefs: [String] = uploads.compactMap(\.ref)
@@ -3031,6 +3040,7 @@ import Network
                               epoch: epoch, threadID: threadID, text: sentText, contextPaths: Array(contextPaths), attachments: attachments)
         pending?.localConfirmed = localConfirmed ? true : nil
         pending?.uploadRefs = uploadRefs
+        pending?.steerTurnID = steering ? snapshot?.currentTurnID : nil
         persistPending(for: profile)
         delivery = "Sending to native Zed…"
         await retryPending(interrupting: interrupting)
@@ -3055,6 +3065,14 @@ import Network
                 return
             }
             let outcome = result["outcome"] as? String ?? "received"
+            if pending.steerTurnID != nil {
+                if outcome == "pending" || outcome == "unknown" {
+                    delivery = "Steer отправлен, ожидается подтверждение агента."
+                    return
+                }
+                await reconcilePending()
+                return
+            }
             if draft.trimmingCharacters(in: .whitespacesAndNewlines) == pending.text { draft = "" }
             contextPaths.subtract(pending.contextPaths)
             let sentImages = Set(pending.attachments.map(\.id))
@@ -3099,17 +3117,41 @@ import Network
             delivery = "Zed restarted. Delivery remains unknown; inspect the desktop thread."
             return
         }
+        let scope = operationScope
         do {
             let result = try await client.rpc("request.status", params: [
                 "instance_id": pending.instanceID, "epoch": pending.epoch,
                 "original_request_id": pending.id
             ])
+            guard scope == operationScope, self.pending?.id == pending.id else { return }
             if result["known"] as? Bool == true {
+                if pending.steerTurnID != nil {
+                    let outcome = result["outcome"] as? String ?? "unknown"
+                    if outcome == "steered" {
+                        if draft.trimmingCharacters(in: .whitespacesAndNewlines) == pending.text { draft = "" }
+                        contextPaths.subtract(pending.contextPaths)
+                        let sentImages = Set(pending.attachments.map(\.id))
+                        attachments.removeAll { sentImages.contains($0.id) }
+                        let sentRefs = Set(pending.uploadRefs)
+                        uploads.removeAll { upload in upload.ref.map { sentRefs.contains($0) } ?? false }
+                        settlePending()
+                        delivery = "Сообщение передано в текущий ход агента."
+                    } else if outcome == "not_sent" {
+                        settlePending()
+                        delivery = pending.text == nil ? "Ход завершился до steer. Сообщение не было отправлено." : "Ход завершился до steer. Сообщение осталось в черновике."
+                    } else {
+                        delivery = outcome == "pending" ? "Steer отправлен, ожидается подтверждение агента." : "Доставка steer не подтверждена. Проверьте разговор в Zed."
+                    }
+                    return
+                }
                 delivery = "Zed knows this request (\(result["outcome"] as? String ?? "unknown")); native acceptance remains provisional."
             } else {
                 delivery = "Request status is unknown. It was not resent."
             }
-        } catch { delivery = "Request status unavailable: \(error.localizedDescription)" }
+        } catch {
+            guard scope == operationScope, self.pending?.id == pending.id else { return }
+            delivery = "Request status unavailable: \(error.localizedDescription)"
+        }
     }
 
     func clearPending() {

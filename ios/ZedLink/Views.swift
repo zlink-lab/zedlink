@@ -1833,9 +1833,9 @@ private struct SessionRow: View {
         } primaryAction: {
             if showsStop { stopTurn() } else { sendAndDismissKeyboard() }
         }
-        .accessibilityLabel(showsStop ? "Stop current turn" : session.canCancel ? "Добавить в очередь" : "Send")
+        .accessibilityLabel(showsStop ? "Stop current turn" : session.canSteer ? "Steer" : session.canCancel ? "Добавить в очередь" : "Send")
         .accessibilityHint("Удерживайте, чтобы выбрать способ отправки")
-        .accessibilityIdentifier(showsStop ? "stop-current-turn" : session.canCancel ? "queue-prompt" : "send-prompt")
+        .accessibilityIdentifier(showsStop ? "stop-current-turn" : session.canSteer ? "steer-prompt" : session.canCancel ? "queue-prompt" : "send-prompt")
     }
 
     private var showsStop: Bool { session.canCancel && !hasSendableContent }
@@ -1862,10 +1862,13 @@ private struct SessionRow: View {
     @ViewBuilder private var sendMenuItems: some View {
         if session.canSend && hasSendableContent {
             if session.canCancel {
-                if session.capabilities.contains("thread.queue.send_now") {
-                    Button("Прервать и отправить", systemImage: "bolt") { sendAndDismissKeyboard(interrupting: true) }
+                if session.canSteer {
+                    Button("Steer", systemImage: "arrow.turn.up.right") { sendAndDismissKeyboard(steering: true) }
                 }
-                Button("В очередь", systemImage: "text.badge.plus") { sendAndDismissKeyboard() }
+                if session.capabilities.contains("thread.queue.send_now") {
+                    Button("Прервать и отправить", systemImage: "bolt") { sendAndDismissKeyboard(interrupting: true, steering: false) }
+                }
+                Button("В очередь", systemImage: "text.badge.plus") { sendAndDismissKeyboard(steering: false) }
             } else {
                 Button("Отправить", systemImage: "arrow.up") { sendAndDismissKeyboard() }
             }
@@ -1906,10 +1909,11 @@ private struct SessionRow: View {
         .accessibilityIdentifier("agent-working-indicator")
     }
 
-    private func sendAndDismissKeyboard(interrupting: Bool = false) {
+    private func sendAndDismissKeyboard(interrupting: Bool = false, steering: Bool? = nil) {
         guard session.canSend, hasSendableContent else { return }
         composerFocused = false
-        Task { await session.send(interrupting: interrupting) }
+        let shouldSteer = steering ?? session.canSteer
+        Task { await session.send(interrupting: interrupting, steering: shouldSteer) }
     }
 
     @discardableResult private func appendToDraft(_ text: String) -> Bool {
