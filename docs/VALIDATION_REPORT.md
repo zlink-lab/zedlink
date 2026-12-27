@@ -2,6 +2,7 @@
 
 - Zed source: `zlink-lab/zed` at `37a0b680c6284036bc030acb6a193894a74c7a00` (mobile steering and Codex dictation). Inspected `ThreadView::steer_draft`, `AcpThread::steer`, `zedlink_probe::send_request`, and the gateway's `thread.send` forwarding and `request.status` handling.
 - `CARGO_TARGET_DIR=/prj/zed/build/target CARGO_BUILD_JOBS=1 cargo check -p agent_ui --offline` in the patched Zed checkout: passed.
+- `CARGO_TARGET_DIR=/prj/zed/build/target CARGO_BUILD_JOBS=1 cargo check -p agent_ui --features audio --offline` at the combined Zed pin: passed.
 - `python3 script/test-codex-dictation.py`: six tests passed against the combined Zed source.
 - `git diff --check` in ZedLink: passed.
 - Added iOS tests for the persisted request identity, exclusion of message text, compatibility with older pending records, and expired turns. Not run: Xcode and Swift are unavailable on this Linux host.
