@@ -163,15 +163,11 @@ Deleting the file loses the history only; it is recreated on the next start.
 
 ## Codex limits from an SSH host
 
-Codex running on an SSH host keeps its rollout files there. The gateway therefore also asks
-the agent: it creates one thread "ZLink: лимиты Codex" in the (preferably remote) project
-where a Codex thread was last listed, sends `/status` (answered by codex-acp itself, no model
-call) and parses the limit lines. It asks when the phone requests `limits.list` (at most every
-2 minutes; the new value shows on the next request) and every 10 minutes while a Codex turn
-runs. The thread is hidden from the phone and gets no pushes or autopilot; Zed shows it, and
-creating it selects it in the agent panel once. It needs thread creation to be allowed in the
-`zedlink` settings and the project open in Zed. Reset times are read in the gateway's time
-zone. `ZEDLINK_CODEX_STATUS=0` turns this off.
+The gateway periodically reads recent Codex rollout files on known SSH hosts using the
+existing non-interactive SSH connection and `python3`. Only limit values and timestamps are
+returned; conversation content stays on the host. Values update when Codex records a new
+limit event, and can therefore be stale when it is idle. No service chat is created in Zed.
+SSH authentication and host discovery have the same prerequisites as machine load sampling.
 
 
 ## Machine load

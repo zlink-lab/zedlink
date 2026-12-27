@@ -111,7 +111,6 @@ struct Inner {
     limit_samples: std::sync::Mutex<limits::SampleMemory>,
     autopilot_runtime: std::sync::Mutex<autopilot::Runtime>,
     zed_update: std::sync::Mutex<zed_update::Status>,
-    codex_status_runtime: std::sync::Mutex<codex_status::Runtime>,
 }
 struct ApnsProvider {
     team_id: String,
@@ -1619,7 +1618,6 @@ impl Gateway {
             limit_samples: std::sync::Mutex::new(HashMap::new()),
             autopilot_runtime: std::sync::Mutex::new(autopilot::Runtime::default()),
             zed_update: std::sync::Mutex::new(zed_update::Status::default()),
-            codex_status_runtime: std::sync::Mutex::new(codex_status::Runtime::default()),
         })))
     }
     /// Applies `change` to a copy of the persisted state and saves it; the in-memory state
@@ -2206,7 +2204,6 @@ impl Gateway {
                     .collect::<HashSet<_>>();
                 self.autopilot_zed_seen(&target.id, epoch, new_run, &listed)
                     .await;
-                self.codex_status_seen(&target.id, threads).await;
                 for thread in threads {
                     let Some(thread_id) = thread["thread_id"].as_str() else {
                         continue;
