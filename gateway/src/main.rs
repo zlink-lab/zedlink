@@ -3242,6 +3242,7 @@ fn allowed_rpc_method(method: &str) -> bool {
             | "thread.elicitations"
             | "elicitation.respond"
             | "thread.queue"
+            | "thread.queue.remove"
             | "thread.queue.clear"
             | "thread.queue.send_now"
             | "thread.queue.delete"
@@ -3659,7 +3660,7 @@ async fn rpc(State(state): State<Gateway>, headers: HeaderMap, body: Bytes) -> i
             | "changes.unstage"
     ) {
         request["request_id"] = json!(format!("{device_id}:{original_request_id}"));
-    } else if method == "request.status" {
+    } else if matches!(method.as_str(), "request.status" | "thread.queue.remove") {
         let Some(original_send_id) = request["params"]["original_request_id"]
             .as_str()
             .filter(|id| !id.is_empty() && id.len() <= 80)
