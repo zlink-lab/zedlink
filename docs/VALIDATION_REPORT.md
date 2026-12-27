@@ -1,3 +1,11 @@
+# Codex dictation without Chromium
+
+- Zed source: `zlink-lab/zed` branch `zedlink/v1.29.3` at `eb04257590560764082966e18ff6fe376ba03d87`. Inspected `ThreadView::stop_dictation`, `codex_dictation.mjs`, and `script/bundle-linux`. The bundle includes the pinned native Node WebRTC package.
+- `python3 script/test-codex-dictation.py`: seven tests passed, including isolated Codex home, inert sideband gateway and unexpected agent turn handling. A clean `npm ci` installed the locked package and its native audio and peer APIs loaded successfully.
+- `CARGO_TARGET_DIR=/prj/zed/build/target CARGO_BUILD_JOBS=1 cargo build -p zed`: passed. An isolated Linux/Xvfb UI test ran the resulting Zed binary from a temporary bundle layout with the locked WebRTC module inside the bundle and an empty `XDG_DATA_HOME`. A virtual microphone and Codex ChatGPT login added the test phrase to an existing draft and produced no agent turn. The full release archive was not built.
+- An experimental shared voice session recognized two different test recordings, but per-recording finalization and routing between chats remain unverified. The shipped implementation starts a new session for each recording.
+- iOS: macOS workflow `52072599421` successfully built the iOS simulator app and test bundles at `baafe6e6175bb3fb9baa8a9f84df97574c27201a`. The only tracked change from that commit to the main base `7e8f71728732f967d4f040fa2b705e61faea0a97` is this validation report; the proposed pin update likewise changes no iOS, gateway, protocol, or workflow files. Fresh simulator build workflows `52085255479` (macos-15) and `52085486078` (macos-26) are waiting for runners. This Linux host has no Xcode; no new iOS build or simulator execution is claimed.
+
 # Mobile steering validation
 
 - Zed source: `zlink-lab/zed` branch `zedlink/v1.29.3` at `37a0b680c6284036bc030acb6a193894a74c7a00` (mobile steering and Codex dictation). Inspected `ThreadView::steer_draft`, `AcpThread::steer`, `zedlink_probe::send_request`, and the gateway's `thread.send` forwarding and `request.status` handling.
