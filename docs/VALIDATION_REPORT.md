@@ -1,3 +1,10 @@
+# Streaming Codex dictation and draft auto-send
+
+- Zed source: `zlink-lab/zed` commit `ea2c472c9ab5c380b6f10c41165605aecc6b40de`. Inspected `ThreadView::run_dictation`, `ThreadView::insert_dictation_text`, `codex_dictation.mjs`, and `CaptureInput`.
+- `python3 script/test-codex-dictation.py`: 10 tests passed locally, including sending PCM before recording ends and the existing WAV path, using a mocked voice service.
+- `cargo check -p agent_ui --features audio --offline` and `cargo check -p agent_ui --features audio --tests --offline` passed before the final fixture and helper adjustments. The timer integration test passed with an interrupted-link temporary test executable; a complete hosted test run is required to confirm it. Local attempts to relink were stopped because of memory pressure.
+- The existing four-second voice-session finalization delay remains. Real microphone, live transcription latency and a production release were not verified locally.
+
 # Codex dictation without Chromium
 
 - Zed source: `zlink-lab/zed` branch `zedlink/v1.29.3` at `eb04257590560764082966e18ff6fe376ba03d87`. Inspected `ThreadView::stop_dictation`, `codex_dictation.mjs`, and `script/bundle-linux`. The bundle includes the pinned native Node WebRTC package.
