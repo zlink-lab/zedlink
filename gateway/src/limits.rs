@@ -277,6 +277,84 @@ fn read_rollout_limits(path: &Path, modified: SystemTime) -> Option<Observation>
     parse_rollout_tail(&tail, start > 0, fallback)
 }
 
+// The remote helper emits only rate-limit events, never transcript content. It reads a
+// bounded tail from recent rollouts and works without changing the active Zed thread.
+const REMOTE_LIMITS_SCRIPT: &str = r#"python3 - <<'PYCODE'
+import datetime, glob, json, os
+root = os.path.join(os.environ.get('CODEX_HOME') or os.path.expanduser('~/.codex'), 'sessions')
+days = sorted(glob.glob(os.path.join(root, '[0-9][0-9][0-9][0-9]', '[0-9][0-9]', '[0-9][0-9]')), reverse=True)[:7]
+files = []
+for day in days:
+    for path in glob.glob(os.path.join(day, 'rollout-*.jsonl')):
+        try: files.append((os.path.getmtime(path), path))
+        except OSError: pass
+for _, path in sorted(files, reverse=True)[:8]:
+    try:
+        with open(path, 'rb') as f:
+            size = os.fstat(f.fileno()).st_size
+            f.seek(max(0, size - 262144))
+            if size > 262144: f.readline()
+            lines = f.readlines()
+        for line in reversed(lines):
+            if b'rate_limits' not in line: continue
+            try: event = json.loads(line)
+            except (ValueError, UnicodeDecodeError): continue
+            if not isinstance(event, dict): continue
+            payload = event.get('payload', {})
+            if not isinstance(payload, dict): continue
+            if payload.get('type') != 'token_count' or not isinstance(payload.get('rate_limits'), dict): continue
+            limits = payload['rate_limits']
+            windows = {}
+            for name in ('primary', 'secondary'):
+                w = limits.get(name)
+                if isinstance(w, dict):
+                    windows[name] = {k: w.get(k) for k in ('window_minutes', 'used_percent', 'resets_at') if isinstance(w.get(k), (int, float)) and not isinstance(w.get(k), bool)}
+            try: stamp = datetime.datetime.fromisoformat(event.get('timestamp', '').replace('Z', '+00:00')).isoformat()
+            except (ValueError, TypeError, AttributeError): continue
+            print(json.dumps({'timestamp': stamp, 'payload': {'type': 'token_count', 'rate_limits': windows}}))
+            break
+    except OSError: pass
+PYCODE
+"#;
+
+async fn remote_codex_limits(ssh: &metrics::SshDestination) -> Option<Observation> {
+    use std::process::Stdio;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut command = metrics::sampler_command(Some(ssh));
+    command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let mut child = command.spawn().ok()?;
+        let mut stdin = child.stdin.take()?;
+        stdin
+            .write_all(REMOTE_LIMITS_SCRIPT.as_bytes())
+            .await
+            .ok()?;
+        drop(stdin);
+        let mut output = Vec::new();
+        child
+            .stdout
+            .take()?
+            .take(65536)
+            .read_to_end(&mut output)
+            .await
+            .ok()?;
+        if !child.wait().await.ok()?.success() {
+            return None;
+        }
+        output
+            .split(|byte| *byte == b'\n')
+            .filter_map(|line| parse_rollout_tail(line, false, 0))
+            .max_by_key(|observation| observation.windows.iter().map(|w| w.observed_at).max())
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
 /// Keeps per window kind the newest observation. Returns whether anything changed.
 pub(super) fn merge(store: &mut BTreeMap<String, StoredAgent>, observation: Observation) -> bool {
     let agent = store.entry(observation.agent.to_owned()).or_default();
@@ -471,6 +549,18 @@ impl Gateway {
         {
             observations.push(observation);
         }
+        if with_bridge && let Some(hosts) = self.0.database.run(metrics::stored_ssh_hosts).await {
+            use futures_util::{StreamExt, stream};
+            let destinations = hosts.into_iter().filter_map(|(host, _)| {
+                host.strip_prefix("ssh:").and_then(metrics::ssh_destination)
+            });
+            let remote = stream::iter(destinations)
+                .map(|destination| async move { remote_codex_limits(&destination).await })
+                .buffer_unordered(4)
+                .collect::<Vec<_>>()
+                .await;
+            observations.extend(remote.into_iter().flatten());
+        }
         if observations.is_empty() {
             return;
         }
@@ -486,8 +576,6 @@ impl Gateway {
 
     pub(super) async fn limits_list(&self) -> Value {
         self.refresh_limits(false).await;
-        // Answers with what is known; a newer Codex value arrives on the next request.
-        self.codex_status_on_demand();
         limits_report(&self.0.persisted.lock().await.limits, now_seconds())
     }
 
@@ -509,6 +597,43 @@ impl Gateway {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn remote_helper_returns_limits_without_conversation_content() {
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+        let root = std::env::temp_dir().join(format!("zlink-remote-limits-{}", Uuid::new_v4()));
+        let day = root.join("sessions/2026/11/28");
+        fs::create_dir_all(&day).unwrap();
+        fs::write(
+            day.join("rollout-test.jsonl"),
+            format!(
+                "{{\"message\":\"secret transcript\"}}\n{}\n",
+                rollout_line("2026-11-28T10:00:00Z", 32.0)
+            ),
+        )
+        .unwrap();
+        let mut child = Command::new("sh")
+            .arg("-s")
+            .env("CODEX_HOME", &root)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(REMOTE_LIMITS_SCRIPT.as_bytes())
+            .unwrap();
+        let result = child.wait_with_output().unwrap();
+        fs::remove_dir_all(root).unwrap();
+        assert!(result.status.success());
+        assert!(!String::from_utf8_lossy(&result.stdout).contains("secret transcript"));
+        let observation = parse_rollout_tail(&result.stdout, false, 0).unwrap();
+        assert_eq!(observation.windows[0].used_percent, 32.0);
+        assert!(observation.windows[0].observed_at > 0);
+    }
 
     fn rollout_line(stamp: &str, primary: f64) -> String {
         json!({"timestamp": stamp, "type": "event_msg", "payload": {"type": "token_count",

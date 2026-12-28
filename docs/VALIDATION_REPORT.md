@@ -1,3 +1,18 @@
+# Codex dictation without Chromium
+
+- Zed source: `zlink-lab/zed` branch `zedlink/v1.29.3` at `eb04257590560764082966e18ff6fe376ba03d87`. Inspected `ThreadView::stop_dictation`, `codex_dictation.mjs`, and `script/bundle-linux`. The bundle includes the pinned native Node WebRTC package.
+- `python3 script/test-codex-dictation.py`: seven tests passed, including isolated Codex home, inert sideband gateway and unexpected agent turn handling. A clean `npm ci` installed the locked package and its native audio and peer APIs loaded successfully.
+- `CARGO_TARGET_DIR=/prj/zed/build/target CARGO_BUILD_JOBS=1 cargo build -p zed`: passed. An isolated Linux/Xvfb UI test ran the resulting Zed binary from a temporary bundle layout with the locked WebRTC module inside the bundle and an empty `XDG_DATA_HOME`. A virtual microphone and Codex ChatGPT login added the test phrase to an existing draft and produced no agent turn. The full release archive was not built.
+- An experimental shared voice session recognized two different test recordings, but per-recording finalization and routing between chats remain unverified. The shipped implementation starts a new session for each recording.
+- iOS: macOS workflow `52072599421` successfully built the iOS simulator app and test bundles at `baafe6e6175bb3fb9baa8a9f84df97574c27201a`. The app source and protocol are unchanged, but this integration also updates an iOS test and gateway files. Fresh simulator build workflows `52088598408` (macos-15) and `52088597461` (macos-26) for integration commit `038505822a1b4fb60cea61b624d2fd9c16512d28` are waiting for runners; the earlier workflows `52085255479` and `52085486078` ended without assigned runners. This Linux host has no Xcode; no new iOS build or simulator execution is claimed.
+
+## Combined branches
+
+- The ACP audio and ignored-file branches only changed older Zed pins. Their features are in the selected source: `adb97f6005aeea199634f7ff9cba8213096f02dd` is an ancestor, and the ACP audio commit `d544e3db3e91407e20a33da05dbd352a068af567` is patch-equivalent to an ancestor.
+- The Codex limits and iOS test fixes were merged with the experimental Paseo integration. The existing native patch already contains Paseo's queue-removal and structured-transcript support, so it was kept while the gateway allowlist and request scoping were updated.
+- `node --test plugins/paseo-zedlink/server/*.test.mjs`: 24 passed. `CARGO_TARGET_DIR=/prj/zed/build/zedlink-target cargo test --manifest-path gateway/Cargo.toml --locked --offline -j 1`: 97 passed.
+- The isolated native Zed fixture passed streaming, replay, cancellation, one-time approvals, exact queued-message removal and structured transcript checks. A gateway transport fixture passed its API and cross-device queue-isolation checks; its browser section was not run because `/usr/bin/geckodriver` is unavailable. The Paseo plugin's physical phone and user's configured model were not retested during this merge.
+
 # Mobile steering validation
 
 - Zed source: `zlink-lab/zed` branch `zedlink/v1.29.3` at `37a0b680c6284036bc030acb6a193894a74c7a00` (mobile steering and Codex dictation). Inspected `ThreadView::steer_draft`, `AcpThread::steer`, `zedlink_probe::send_request`, and the gateway's `thread.send` forwarding and `request.status` handling.
@@ -5,10 +20,20 @@
 - `CARGO_TARGET_DIR=/prj/zed/build/target CARGO_BUILD_JOBS=1 cargo check -p agent_ui --features audio --offline` at the combined Zed pin: passed.
 - `python3 script/test-codex-dictation.py`: six tests passed against the combined Zed source.
 - `git diff --check` in ZedLink: passed.
-- Added iOS tests for the persisted request identity, exclusion of message text, compatibility with older pending records, and expired turns. Not run: Xcode and Swift are unavailable on this Linux host.
+- Added iOS tests for the persisted request identity, exclusion of message text, compatibility with older pending records, and expired turns. GitHub Actions run `52072599421` successfully built the iOS simulator app and test bundles; it did not execute the simulator tests.
 - Android: `:app:testDebugUnitTest` with the installed SDK 35 and Gradle 8.14.2 passed all 120 tests, including steering availability, status reconciliation and older pending records. Gradle was limited to one worker, a 1 GB heap and in-process Kotlin compilation. The initial offline run could not resolve all dependencies; the successful run used the existing disk-backed Gradle cache and resolved the missing project libraries.
+- Android emulator: GitHub Actions run `52053482632` passed all 16 instrumentation tests on Android 16 after fixing the test harness and its navigation fixture.
 - `:app:assembleDebug` passed; `aapt dump badging` reports `cx.m42.zlink` 0.5.14 (35), and `apksigner verify --print-certs` confirms an Android Debug certificate. This APK cannot update an installation signed with a different key.
+- GitHub Actions run `52049738407` passed 98 release-mode gateway tests and published `gateway-v18+c50593802cca`; the published archive's checksum and binary version were verified after download. Run `52049707287` built Zed and passed its native agent smoke test. Release `zed-v1.29.3-zlink.23` was published, and its downloaded archive checksum was verified.
 - `adb devices -l`: no Android devices connected. A real Android-to-Zed steering round trip, including reconnection and a turn ending during submission, remains untested.
-- Not performed: a real Zed-to-gateway-to-iPhone steering round trip, including Codex, disconnect/reconnect, and an agent that completes the turn during submission. These require a built patched Zed, an iOS build, a paired physical iPhone, and configured agents. The change has not been released.
+- Not performed: a real Zed-to-gateway-to-iPhone steering round trip, including Codex, disconnect/reconnect, and an agent that completes the turn during submission. These require a paired physical iPhone and configured agents. GitHub Actions macOS simulator runs `52049289780`, `52049707302`, `52072116756`, and `52072637045` ended without starting any job steps because no runner was assigned. No TestFlight upload was performed.
 
 The existing Zed build workflows compile the pinned source. A steer request names the current turn and uses the existing device-scoped `thread.send` request ID and `request.status` lookup. A declined or uncertain delivery is not automatically resent. An agent may keep the request pending until its concurrent prompt completes; while that request is pending the mobile composer waits for confirmation.
+
+## Codex limits without a service chat
+
+- `cargo test --offline --manifest-path gateway/Cargo.toml`: 97 passed.
+- `cargo fmt --manifest-path gateway/Cargo.toml -- --check`: passed.
+- The remote helper was exercised against a disposable rollout containing private text; only limit fields and a timestamp were emitted.
+- Live SSH, the running gateway, Zed UI and physical phone were not tested. The change must be installed before it affects the running gateway. Existing service chats in Zed are not deleted.
+- Remote readings require a known SSH host, non-interactive SSH and Python 3. Rollout events reflect the last recorded usage, so they can be stale when Codex is idle.
