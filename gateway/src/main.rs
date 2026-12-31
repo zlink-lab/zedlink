@@ -47,6 +47,7 @@ mod codex_status;
 mod db;
 mod desktop;
 mod feed;
+mod handoff;
 mod idle_projects;
 mod limits;
 mod metrics;
@@ -2339,6 +2340,7 @@ impl Gateway {
                 self.mark_thread_read_everywhere(&target.id, thread_id)
                     .await;
                 self.autopilot_exempt_turns(&target.id, thread_id, true);
+                self.autopilot_user_took_over(&target.id, thread_id).await;
             }
         }
         let initial = ThreadObservation::default();
@@ -2407,6 +2409,7 @@ impl Gateway {
                     event,
                     stop_reason.as_deref(),
                     snapshot,
+                    autopilot::context_percent(thread),
                 )
                 .await;
             }
@@ -2451,8 +2454,13 @@ impl Gateway {
                 self.autopilot_stalled(&target.id, thread_id, snapshot)
                     .await;
             } else {
-                self.autopilot_budget_stop(&target.id, thread_id, snapshot)
-                    .await;
+                self.autopilot_budget_stop(
+                    &target.id,
+                    thread_id,
+                    snapshot,
+                    autopilot::context_percent(thread),
+                )
+                .await;
             }
         }
         self.autopilot_track_turn(
@@ -3231,6 +3239,8 @@ fn allowed_rpc_method(method: &str) -> bool {
             | "thread.list"
             | "thread.create"
             | "thread.create.options"
+            | "thread.handoff"
+            | "thread.handoff.options"
             | "thread.rename"
             | "thread.unexpose"
             | "thread.snapshot"
@@ -3317,6 +3327,7 @@ fn allowed_rpc_method(method: &str) -> bool {
 /// Methods the gateway answers itself (no bridge call is forwarded).
 fn gateway_local_method(method: &str) -> bool {
     method == "limits.list"
+        || handoff::is_method(method)
         || method.starts_with("summary.")
         || method.starts_with("autopilot.")
         || method.starts_with("stats.")
@@ -3432,6 +3443,7 @@ async fn rpc(State(state): State<Gateway>, headers: HeaderMap, body: Bytes) -> i
         let params = &request["params"];
         let target = target_id.as_deref();
         let (status, body) = match method.split('.').next() {
+            Some("thread") => state.handoff_rpc(&method, target, params).await,
             Some("zed") => state.zed_rpc(&method, target, params).await,
             Some("summary") => state.summary_rpc(&method, device_id, target, params).await,
             Some("autopilot") => state.autopilot_rpc(&method, target, params).await,
@@ -3684,6 +3696,7 @@ async fn rpc(State(state): State<Gateway>, headers: HeaderMap, body: Bytes) -> i
             {
                 state.set_remote_thread(&target.id, thread_id, true).await;
                 state.autopilot_exempt_turns(&target.id, thread_id, true);
+                state.autopilot_user_took_over(&target.id, thread_id).await;
             }
             if matches!(
                 method.as_str(),
@@ -4308,6 +4321,8 @@ mod tests {
             "limits.list",
             "summary.unread",
             "summary.mark_read",
+            "thread.handoff",
+            "thread.handoff.options",
             "autopilot.status",
             "autopilot.schedule",
             "autopilot.cancel",
@@ -4325,6 +4340,8 @@ mod tests {
             assert!(gateway_local_method(method), "{method}");
         }
         assert!(!allowed_rpc_method("autopilot.run"));
+        assert!(!allowed_rpc_method("thread.context.save"));
+        assert!(!allowed_rpc_method("thread.handoff.send"));
         assert!(!gateway_local_method("thread.send"));
         assert!(!gateway_local_method("agent.limits"));
     }

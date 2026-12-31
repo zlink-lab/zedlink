@@ -168,9 +168,11 @@ struct AutopilotSettings: Equatable {
     var holdPercent = 95
     var stopPercent = 98
     var holdMinResetMinutes = 60
-    var warmEnabled = true
-    var warmText = "Кратко, одной фразой: на чём остановились? Работу пока не продолжай."
-    var warmMaxIntervalMinutes = 55
+    /// Above this context share a thread stopped by a limit is compacted or continued in a new one.
+    var compactEnabled = true
+    var hasCompactEnabled = false
+    var compactPercent = 25
+    var hasCompactPercent = false
     var stallMinutes = 15
     var hasEnabled = false
     var hasStopPercent = false
@@ -191,9 +193,8 @@ struct AutopilotSettings: Equatable {
         if let value = ExtrasJSON.int(row["stop_percent"]) { stopPercent = value; hasStopPercent = true }
         if let value = ExtrasJSON.int(row["hold_min_reset_minutes"]) { holdMinResetMinutes = value }
         if let value = row["user_turns_bypass_limits"] as? Bool { userTurnsBypassLimits = value; hasUserTurnsBypassLimits = true }
-        if let value = row["warm_enabled"] as? Bool { warmEnabled = value }
-        if let value = row["warm_text"] as? String { warmText = value }
-        if let value = ExtrasJSON.int(row["warm_max_interval_minutes"]) { warmMaxIntervalMinutes = value }
+        if let value = row["compact_enabled"] as? Bool { compactEnabled = value; hasCompactEnabled = true }
+        if let value = ExtrasJSON.int(row["compact_percent"]) { compactPercent = value; hasCompactPercent = true }
         if let value = ExtrasJSON.int(row["stall_minutes"]) { stallMinutes = value }
     }
 
@@ -203,6 +204,8 @@ struct AutopilotSettings: Equatable {
         defaults.hasEnabled = hasEnabled
         defaults.hasStopPercent = hasStopPercent
         defaults.hasUserTurnsBypassLimits = hasUserTurnsBypassLimits
+        defaults.hasCompactEnabled = hasCompactEnabled
+        defaults.hasCompactPercent = hasCompactPercent
         return defaults
     }
 
@@ -214,14 +217,13 @@ struct AutopilotSettings: Equatable {
             "allow_zed_restart": allowZedRestart,
             "hold_percent": holdPercent,
             "hold_min_reset_minutes": holdMinResetMinutes,
-            "warm_enabled": warmEnabled,
-            "warm_text": warmText,
-            "warm_max_interval_minutes": warmMaxIntervalMinutes,
             "stall_minutes": stallMinutes,
         ]
         if hasEnabled { result["enabled"] = enabled }
         if hasStopPercent { result["stop_percent"] = stopPercent }
         if hasUserTurnsBypassLimits { result["user_turns_bypass_limits"] = userTurnsBypassLimits }
+        if hasCompactEnabled { result["compact_enabled"] = compactEnabled }
+        if hasCompactPercent { result["compact_percent"] = compactPercent }
         return result
     }
 
@@ -408,6 +410,9 @@ struct AutopilotLogEntry: Identifiable, Equatable {
         switch action {
         case "continued": return "Продолжил"
         case "warmed": return "Прогрел"
+        case "compacted": return "Запустил сжатие"
+        case "context_saved": return "Сохранил переписку"
+        case "new_thread": return "Перешёл в новый тред"
         case "deferred": return "Отложил"
         case "skipped": return "Пропустил"
         case "zed_started": return "Запустил Zed"
@@ -435,6 +440,9 @@ struct AutopilotLogEntry: Identifiable, Equatable {
             default: text = "продолжил"
             }
         case "warmed": text = "прогрел кэш, пока ждём сброса"
+        case "compacted": text = "сжимает контекст перед ожиданием сброса"
+        case "context_saved": text = "сохранил переписку в .zlink/ctx"
+        case "new_thread": text = "продолжает в новом треде с чистым контекстом"
         case "deferred": text = why.isEmpty ? "отложил продолжение" : "отложил продолжение (\(AutopilotText.reason(why)))"
         case "skipped": text = "пропустил продолжение" + (detail.map { " (\($0))" } ?? "")
         case "zed_started": text = "запустил Zed"
@@ -462,6 +470,9 @@ struct AutopilotLogEntry: Identifiable, Equatable {
         switch action {
         case "continued": return "play.circle"
         case "warmed": return "flame"
+        case "compacted": return "arrow.down.right.and.arrow.up.left"
+        case "context_saved": return "doc.text"
+        case "new_thread": return "plus.bubble"
         case "deferred", "scheduled": return "clock"
         case "skipped", "dropped": return "forward"
         case "zed_started", "zed_restarted": return "power"

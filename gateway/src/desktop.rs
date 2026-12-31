@@ -8,18 +8,27 @@ use std::{fs, path::Path};
 /// A series of ten full messages with JSON escaping fits with room to spare.
 pub(super) const MAX_ADMIN_REQUEST: usize = 128 * 1024;
 
-/// What the desktop may ask: scheduling and the limits shown next to it.
+/// What the desktop may ask: scheduling, the limits shown next to it, and the one global switch
+/// its menu has.
 fn desktop_method(method: &str) -> bool {
-    matches!(
-        method,
-        "autopilot.status"
-            | "autopilot.thread"
-            | "autopilot.schedule"
-            | "autopilot.update"
-            | "autopilot.run_now"
-            | "autopilot.cancel"
-            | "limits.list"
-    )
+    super::handoff::is_method(method)
+        || matches!(
+            method,
+            "autopilot.status"
+                | "autopilot.thread"
+                | "autopilot.schedule"
+                | "autopilot.update"
+                | "autopilot.run_now"
+                | "autopilot.cancel"
+                | "autopilot.settings"
+                | "limits.list"
+        )
+}
+
+fn switches_only(settings: &Value) -> bool {
+    settings
+        .as_object()
+        .is_some_and(|settings| settings.keys().all(|key| key == "compact_enabled"))
 }
 
 /// Compares the files, not the spelling: Zed and the gateway may reach one socket through
@@ -63,7 +72,17 @@ impl Gateway {
         if method == "limits.list" {
             return json!({"result": self.limits_list().await});
         }
-        params["target_id"] = json!(target.id);
+        if super::handoff::is_method(method) {
+            return match self.handoff_rpc(method, Some(&target.id), &params).await.1 {
+                Ok(result) => json!({"result": result}),
+                Err(error) => json!({"error": error}),
+            };
+        }
+        if method != "autopilot.settings" {
+            params["target_id"] = json!(target.id);
+        } else if !switches_only(&params) {
+            return failure("UNSUPPORTED_CAPABILITY");
+        }
         match self
             .autopilot_rpc(method, Some(&target.id), &params)
             .await
@@ -80,13 +99,22 @@ mod tests {
     use super::*;
 
     #[test]
-    fn desktop_gets_scheduling_but_no_global_settings() {
-        for method in ["autopilot.thread", "autopilot.schedule", "limits.list"] {
+    fn desktop_gets_scheduling_and_one_global_switch() {
+        for method in [
+            "autopilot.thread",
+            "autopilot.schedule",
+            "autopilot.settings",
+            "limits.list",
+        ] {
             assert!(desktop_method(method), "{method}");
         }
-        for method in ["autopilot.settings", "thread.send", "gateway.update", ""] {
+        for method in ["thread.send", "gateway.update", ""] {
             assert!(!desktop_method(method), "{method}");
         }
+        assert!(switches_only(&json!({"compact_enabled": false})));
+        assert!(!switches_only(
+            &json!({"compact_enabled": false, "daily_limit": 50})
+        ));
     }
 
     #[test]

@@ -5,6 +5,10 @@
 //! (`thread.open`, `thread.snapshot`, `thread.send`, `thread.cancel`), never approve anything,
 //! and wait while a thread needs approval or input. Every thread is on unless the phone turned
 //! it off. The log keeps short codes only, never thread text or error messages.
+//!
+//! A long context is costly to reread once a limit resets and its cache is gone. So a thread held
+//! by a limit between turns is compacted; one cut off mid-work, or one compaction did not reach,
+//! is continued in a new thread that gets the path of the saved conversation.
 
 use super::*;
 use chrono::{DateTime, Days, Local, TimeZone};
@@ -40,8 +44,9 @@ const MAX_SEQUENCE_PAUSE_MINUTES: u32 = 24 * 60;
 /// The shortest wait between two steps; also how often a busy thread is rechecked.
 const SEQUENCE_RECHECK: i64 = 60;
 const COMPACT_COMMAND: &str = "/compact";
-/// Warm pings are not sent at or above this.
-const WARM_MAX_PERCENT: f64 = 99.0;
+/// `/compact` is not sent at or above this: the limit would cut it off.
+const COMPACT_MAX_PERCENT: f64 = 99.0;
+const HANDOFF_SUFFIX: &str = " (продолжение)";
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
@@ -60,9 +65,10 @@ pub(super) struct Settings {
     /// Turns the user started (phone send or a message typed in Zed) are never hard-stopped.
     /// Off (default): the stop threshold applies to them as to automatic turns.
     pub(super) user_turns_bypass_limits: bool,
-    pub(super) warm_enabled: bool,
-    pub(super) warm_text: String,
-    pub(super) warm_max_interval_minutes: u32,
+    /// Compaction and the move to a new thread after a limit stop.
+    pub(super) compact_enabled: bool,
+    /// The share of the context window above which they happen.
+    pub(super) compact_percent: u32,
     pub(super) stall_minutes: u32,
 }
 
@@ -78,12 +84,17 @@ impl Default for Settings {
             stop_percent: 98,
             hold_min_reset_minutes: 60,
             user_turns_bypass_limits: false,
-            warm_enabled: true,
-            warm_text: "Кратко, одной фразой: на чём остановились? Работу пока не продолжай."
-                .into(),
-            warm_max_interval_minutes: 55,
+            compact_enabled: true,
+            compact_percent: 25,
             stall_minutes: 15,
         }
+    }
+}
+
+impl Settings {
+    /// A context this full is worth compacting or leaving behind after a limit stop.
+    fn too_full(&self, percent: u32) -> bool {
+        self.compact_enabled && percent > self.compact_percent
     }
 }
 
@@ -92,12 +103,12 @@ pub(super) struct Job {
     pub(super) job_id: Uuid,
     pub(super) target_id: String,
     pub(super) thread_id: String,
-    /// `continue` or `warm`.
+    /// `continue`.
     pub(super) kind: String,
     pub(super) at: i64,
     pub(super) text: String,
     /// `user`, `rate_limit`, `max_turn_requests`, `stalled`, `budget_hold`, `budget_stop`,
-    /// `warm`.
+    /// `zed_restarted`.
     pub(super) reason: String,
     pub(super) created_at: i64,
     pub(super) attempts: u32,
@@ -113,6 +124,9 @@ pub(super) struct Job {
     /// When the job was due as it first failed; cleared by any other kind of wait.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) failing_since: Option<i64>,
+    /// A limit stopped or held the thread: its context then, in percent (0: unknown).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) stopped_context: Option<u32>,
 }
 
 /// Messages sent in turn, `cycles` times over, each one after the thread is Idle again.
@@ -235,6 +249,7 @@ impl Job {
         self.attempts = 0;
         self.failing_since = None;
         self.forced = false;
+        self.stopped_context = None;
         self.request_id = format!("autopilot:{}", Uuid::new_v4());
         true
     }
@@ -266,9 +281,10 @@ pub(super) struct LogEntry {
 /// Hard-stop bookkeeping that does not need to survive a gateway restart.
 #[derive(Default)]
 pub(super) struct Runtime {
+    pub(super) thread_operations: HashMap<String, Arc<tokio::sync::Mutex<()>>>,
     /// Wakes the job runner before its next poll.
     wake: Arc<tokio::sync::Notify>,
-    /// `target:thread` → a turn started before this is not hard-stopped: a warm ping
+    /// `target:thread` → a turn started before this is not hard-stopped: a compaction
     /// (`by_user` false) always, a user turn only with `user_turns_bypass_limits`.
     exempt_until: HashMap<String, (Instant, bool)>,
     /// `target:thread` → (turn, by_user) that took such an exemption; it lasts the whole turn.
@@ -287,6 +303,7 @@ const USER_OVERRIDE: Duration = Duration::from_secs(10 * 60);
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub(super) struct AutopilotState {
+    pub(super) handoffs: HashMap<String, handoff::Handoff>,
     pub(super) settings: Settings,
     pub(super) jobs: Vec<Job>,
     pub(super) threads: Vec<ThreadFlags>,
@@ -400,8 +417,20 @@ impl AutopilotState {
     }
     /// A thread without a record is on (wave 3 §6.1).
     pub(super) fn auto_continue(&self, target_id: &str, thread_id: &str) -> bool {
-        self.flags(target_id, thread_id)
-            .is_none_or(|flags| flags.auto_continue)
+        !self.handoff_paused(target_id, thread_id)
+            && self
+                .flags(target_id, thread_id)
+                .is_none_or(|flags| flags.auto_continue)
+    }
+
+    fn handoff_paused(&self, target_id: &str, thread_id: &str) -> bool {
+        self.handoffs
+            .get(&remote_thread_key(target_id, thread_id))
+            .is_some_and(|handoff| handoff.paused)
+    }
+
+    pub(super) fn pause_for_handoff(&mut self, target_id: &str, thread_id: &str) {
+        self.flags_mut(target_id, thread_id, &today()).auto_continue = false;
     }
 
     /// Automatic actions may happen on this thread.
@@ -516,6 +545,7 @@ pub(super) fn new_job(
         sequence: None,
         forced: false,
         failing_since: None,
+        stopped_context: None,
     }
 }
 
@@ -933,21 +963,81 @@ pub(super) fn hold_until(
         .filter(|reset| reset - now > i64::from(hold_min_reset_minutes) * 60)
 }
 
-/// Warm jobs while holding: next at now + min((reset − now)/2, max), repeated while the reset
-/// is more than ten minutes after the next one.
-pub(super) fn warm_schedule(now: i64, reset: i64, max_interval_minutes: u32) -> Vec<i64> {
-    let max_interval = i64::from(max_interval_minutes.max(1)) * 60;
-    let mut times = Vec::new();
-    let mut at = now;
-    while times.len() < 64 {
-        let next = at + ((reset - at) / 2).min(max_interval);
-        if reset - next <= 600 || next <= at {
-            break;
-        }
-        times.push(next);
-        at = next;
+/// How full the context window of a `thread.list` row is, in percent.
+pub(super) fn context_percent(row: &Value) -> Option<u32> {
+    let used = row["context"]["used_tokens"].as_u64()?;
+    let max = row["context"]["max_tokens"]
+        .as_u64()
+        .filter(|max| *max > 0)?;
+    u32::try_from(used.saturating_mul(100) / max).ok()
+}
+
+/// The new thread's title: the old one, marked once.
+pub(super) fn handoff_title(title: &str) -> String {
+    let mut base = truncate_chars(title.trim_end_matches(HANDOFF_SUFFIX), 40);
+    // The bridge limits titles in bytes.
+    while base.len() > 96 {
+        base.pop();
     }
-    times
+    format!("{base}{HANDOFF_SUFFIX}")
+}
+
+/// The first message of the new thread.
+fn handoff_text(path: &str, text: &str) -> String {
+    format!(
+        "Это продолжение работы из другого треда: там её остановил лимит. Вся переписка сохранена \
+         в файле {path}. Не читай его целиком: в начале файла список сообщений пользователя с \
+         номерами строк, возьми только нужное и начни с конца. Проверь, что уже сделано \
+         (часть правок могла остаться незаконченной).\n\n{text}"
+    )
+}
+
+/// The `thread.settings.update` calls that give a new thread the old one's model and mode, so
+/// that it does not start asking for approvals the old one did not. The model goes first (it can
+/// change the other options), the mode last.
+fn settings_changes(old: &Value, new: &Value) -> Vec<Value> {
+    let mut changes = Vec::new();
+    if let Some(model_id) = old["model"]["id"].as_str()
+        && new["model"]["id"] != old["model"]["id"]
+    {
+        changes.push(if old["configuration_owner"] == "external_agent" {
+            json!({"model_id": model_id})
+        } else {
+            json!({"provider_id": old["model"]["provider_id"], "model_id": model_id})
+        });
+    }
+    for field in ["profile_id", "thinking_enabled"] {
+        if !old[field].is_null() && old[field] != new[field] {
+            changes.push(json!({field: old[field]}));
+        }
+    }
+    let empty = Vec::new();
+    let new_options = new["config_options"].as_array().unwrap_or(&empty);
+    let mut options = old["config_options"]
+        .as_array()
+        .unwrap_or(&empty)
+        .iter()
+        .filter(|option| !option["current_value"].is_null())
+        .filter(|option| {
+            new_options.iter().any(|other| {
+                other["id"] == option["id"] && other["current_value"] != option["current_value"]
+            })
+        })
+        .collect::<Vec<_>>();
+    options.sort_by_key(|option| match option["category"].as_str() {
+        Some("model") => 0,
+        Some("mode") => 2,
+        _ => 1,
+    });
+    changes.extend(options.into_iter().map(
+        |option| json!({"config_option": {"id": option["id"], "value": option["current_value"]}}),
+    ));
+    if let Some(mode_id) = old["modes"]["current"].as_str()
+        && new["modes"]["current"] != old["modes"]["current"]
+    {
+        changes.push(json!({"mode_id": mode_id}));
+    }
+    changes
 }
 
 /// When to continue after a rate-limit error.
@@ -983,6 +1073,8 @@ fn local_clock(at: i64) -> String {
 
 enum Outcome {
     Sent,
+    /// The jobs now point at a new thread; the runner takes them up again at once.
+    Moved,
     Defer {
         at: i64,
         action: &'static str,
@@ -1147,35 +1239,6 @@ impl Gateway {
         .await;
     }
 
-    /// With `warm_enabled`, replaces the thread's warm pings by a fresh schedule up to `reset`,
-    /// keeping its prompt cache alive while the thread waits for the limit.
-    async fn schedule_warm(
-        &self,
-        target_id: &str,
-        thread_id: &str,
-        settings: &Settings,
-        now: i64,
-        reset: i64,
-    ) {
-        if !settings.warm_enabled {
-            return;
-        }
-        let warm_text = settings.warm_text.clone();
-        let max_interval = settings.warm_max_interval_minutes;
-        self.mutate_persisted(|state| {
-            let autopilot = &mut state.autopilot;
-            autopilot.jobs.retain(|item| {
-                !(item.kind == "warm" && item.target_id == target_id && item.thread_id == thread_id)
-            });
-            for at in warm_schedule(now, reset, max_interval) {
-                autopilot.add_job(new_job(
-                    target_id, thread_id, "warm", at, &warm_text, "warm", now,
-                ));
-            }
-        })
-        .await;
-    }
-
     /// Adds an automatic continue job unless the thread already has one.
     async fn schedule_auto_continue(
         &self,
@@ -1186,6 +1249,9 @@ impl Gateway {
     ) -> bool {
         self.change_persisted(|state| {
             let autopilot = &mut state.autopilot;
+            if autopilot.handoff_paused(target_id, thread_id) {
+                return (false, false);
+            }
             if autopilot.jobs.iter().any(|job| {
                 job.target_id == target_id
                     && job.thread_id == thread_id
@@ -1212,19 +1278,317 @@ impl Gateway {
         .await
     }
 
-    /// The thread has a job that will send into it later (auto-continue, a series step or a
-    /// send the user scheduled): only then is its cache worth keeping warm.
-    async fn has_pending_continue(&self, target_id: &str, thread_id: &str) -> bool {
-        self.0
-            .persisted
-            .lock()
+    /// The thread's context in percent, as Zed reports it now.
+    async fn thread_context(&self, target_id: &str, thread_id: &str) -> Option<u32> {
+        let list = self
+            .native_call(target_id, "thread.list", json!({}), None)
             .await
-            .autopilot
-            .jobs
+            .ok()?;
+        let row = list["threads"]
+            .as_array()?
             .iter()
-            .any(|job| {
-                job.target_id == target_id && job.thread_id == thread_id && job.kind == "continue"
-            })
+            .find(|row| row["thread_id"] == thread_id)?;
+        context_percent(row)
+    }
+
+    /// Notes on the thread's jobs that a limit stopped it: before sending, they look at the
+    /// context.
+    async fn mark_limit_stop(&self, target_id: &str, thread_id: &str, context: Option<u32>) {
+        self.change_persisted(|state| {
+            let mut changed = false;
+            for job in state
+                .autopilot
+                .jobs
+                .iter_mut()
+                .filter(|job| job.target_id == target_id && job.thread_id == thread_id)
+            {
+                let next = Some(context.or(job.stopped_context).unwrap_or(0));
+                changed |= job.stopped_context != next;
+                job.stopped_context = next;
+            }
+            (changed, ())
+        })
+        .await;
+    }
+
+    /// The user wrote into the thread after the stop: the autopilot stays in it.
+    pub(super) async fn autopilot_user_took_over(&self, target_id: &str, thread_id: &str) {
+        self.change_persisted(|state| {
+            let mut changed = false;
+            for job in state
+                .autopilot
+                .jobs
+                .iter_mut()
+                .filter(|job| job.target_id == target_id && job.thread_id == thread_id)
+            {
+                changed |= job.stopped_context.take().is_some();
+            }
+            (changed, ())
+        })
+        .await;
+    }
+
+    /// Has Zed write the whole conversation into the project's `.zlink/ctx/`; no model is
+    /// involved, so it works with the limit used up. Returns the file's path.
+    async fn save_context(
+        &self,
+        target_id: &str,
+        instance: &Value,
+        epoch: &Value,
+        thread_id: &str,
+        stamp: &str,
+    ) -> Result<String, String> {
+        let name = format!(
+            "{}-{stamp}",
+            thread_id
+                .chars()
+                .filter(char::is_ascii_alphanumeric)
+                .take(8)
+                .collect::<String>()
+        );
+        let saved = self
+            .native_call(
+                target_id,
+                "thread.context.save",
+                json!({"instance_id": instance, "epoch": epoch, "thread_id": thread_id,
+                    "name": name}),
+                None,
+            )
+            .await?;
+        saved["abs_path"]
+            .as_str()
+            .map(str::to_owned)
+            .ok_or_else(|| "UNKNOWN".to_owned())
+    }
+
+    /// Keeps a copy of a long conversation the moment a limit cuts it off.
+    async fn save_stopped_context(
+        &self,
+        target_id: &str,
+        thread_id: &str,
+        snapshot: &Value,
+        context: Option<u32>,
+        settings: &Settings,
+        reason: &str,
+    ) {
+        if context.is_none_or(|percent| !settings.too_full(percent)) {
+            return;
+        }
+        let (action, detail) = match self
+            .save_context(
+                target_id,
+                &snapshot["instance_id"],
+                &snapshot["epoch"],
+                thread_id,
+                &format!("stop-{}", now_seconds()),
+            )
+            .await
+        {
+            Ok(_) => ("context_saved", String::new()),
+            Err(code) => ("failed", format!("context {code}")),
+        };
+        self.autopilot_log(log_entry(target_id, thread_id, action, reason, &detail))
+            .await;
+    }
+
+    /// A job held by the limit between turns: a long context is compacted while the limit still
+    /// allows it. Whether that worked shows when the job runs after the reset.
+    async fn compact_before_hold(
+        &self,
+        job: &Job,
+        snapshot: &Value,
+        windows: &[limits::WindowView],
+        settings: &Settings,
+        reset: i64,
+    ) {
+        let context = self.thread_context(&job.target_id, &job.thread_id).await;
+        self.mark_limit_stop(&job.target_id, &job.thread_id, context)
+            .await;
+        if job.text == COMPACT_COMMAND || context.is_none_or(|percent| !settings.too_full(percent))
+        {
+            return;
+        }
+        if windows
+            .iter()
+            .any(|window| !window.reset && window.used_percent >= COMPACT_MAX_PERCENT)
+        {
+            self.job_log(job, "skipped", "compact_budget_99").await;
+            return;
+        }
+        self.autopilot_exempt_turns(&job.target_id, &job.thread_id, false);
+        let sent = self
+            .native_call(
+                &job.target_id,
+                "thread.send",
+                json!({"instance_id": snapshot["instance_id"], "epoch": snapshot["epoch"],
+                    "thread_id": job.thread_id, "text": COMPACT_COMMAND}),
+                Some(&format!("autopilot:{}", Uuid::new_v4())),
+            )
+            .await;
+        if let Err(code) = sent {
+            self.job_log(job, "skipped", &format!("compact {code}"))
+                .await;
+            return;
+        }
+        self.set_remote_thread(&job.target_id, &job.thread_id, true)
+            .await;
+        self.job_log(job, "compacted", "").await;
+        self.autopilot_push(
+            &job.target_id,
+            &job.thread_id,
+            snapshot,
+            format!(
+                "Автопилот: сжимаю контекст «{}», продолжу после сброса в {}",
+                short_title(snapshot),
+                local_clock(reset + AFTER_RESET)
+            ),
+        )
+        .await;
+    }
+
+    /// Saves the conversation, starts a thread with the same agent, model and mode, and moves the
+    /// old thread's jobs there; the current job's message gets the file's path. `None`: this Zed
+    /// cannot do that, so the job goes into the old thread after all.
+    async fn continue_in_new_thread(
+        &self,
+        job: &Job,
+        instance: &Value,
+        epoch: &Value,
+        snapshot: &Value,
+    ) -> Option<Outcome> {
+        let cannot = |code: &str| matches!(code, "UNSUPPORTED_CAPABILITY" | "INVALID_REQUEST");
+        let attempt = job.request_id.rsplit(':').next().unwrap_or_default();
+        let stamp = attempt.chars().take(8).collect::<String>();
+        let path = match self
+            .save_context(&job.target_id, instance, epoch, &job.thread_id, &stamp)
+            .await
+        {
+            Ok(path) => path,
+            Err(code) if cannot(&code) => {
+                self.job_log(job, "skipped", &format!("context {code}"))
+                    .await;
+                return None;
+            }
+            Err(code) => {
+                return Some(defer(
+                    NOT_READY_DEFER,
+                    "deferred",
+                    format!("context {code}"),
+                ));
+            }
+        };
+
+        let title = handoff_title(&short_title(snapshot));
+        let mut params = json!({"instance_id": instance, "epoch": epoch, "title": title,
+            "agent_id": snapshot["agent"]["id"]});
+        if let Some(project_id) = nonempty(&snapshot["project_id"]) {
+            params["project_id"] = json!(project_id);
+        }
+        // The same id on every poll and retry: Zed answers with the thread it already made.
+        let request_id = format!("autopilot-new:{attempt}");
+        let deadline = Instant::now() + THREAD_OPEN_WAIT;
+        let new_thread = loop {
+            match self
+                .native_call(
+                    &job.target_id,
+                    "thread.create",
+                    params.clone(),
+                    Some(&request_id),
+                )
+                .await
+            {
+                Ok(created) => {
+                    if let Some(thread_id) = created["thread_id"].as_str() {
+                        break thread_id.to_owned();
+                    }
+                }
+                Err(code) if cannot(&code) => {
+                    self.job_log(job, "skipped", &format!("new_thread {code}"))
+                        .await;
+                    return None;
+                }
+                Err(code) => {
+                    return Some(defer(
+                        NOT_READY_DEFER,
+                        "deferred",
+                        format!("new_thread {code}"),
+                    ));
+                }
+            }
+            if Instant::now() >= deadline {
+                return Some(defer(NOT_READY_DEFER, "deferred", "thread_creating"));
+            }
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        };
+        self.copy_thread_settings(job, instance, epoch, &new_thread)
+            .await;
+
+        let day = today();
+        self.mutate_persisted(|state| {
+            let autopilot = &mut state.autopilot;
+            for item in autopilot
+                .jobs
+                .iter_mut()
+                .filter(|item| item.target_id == job.target_id && item.thread_id == job.thread_id)
+            {
+                item.thread_id = new_thread.clone();
+                item.stopped_context = None;
+                if item.job_id == job.job_id {
+                    item.text = handoff_text(&path, &item.text);
+                    item.request_id = format!("autopilot:{}", Uuid::new_v4());
+                }
+            }
+            if let Some(old) = autopilot.flags(&job.target_id, &job.thread_id).cloned() {
+                let flags = autopilot.flags_mut(&job.target_id, &new_thread, &day);
+                flags.auto_continue = old.auto_continue;
+                flags.actions_today = if old.day == day { old.actions_today } else { 0 };
+            }
+        })
+        .await;
+        self.job_log(job, "new_thread", "").await;
+        self.autopilot_push(
+            &job.target_id,
+            &new_thread,
+            snapshot,
+            format!(
+                "Автопилот: продолжаю «{}» в новом треде с чистым контекстом",
+                short_title(snapshot)
+            ),
+        )
+        .await;
+        Some(Outcome::Moved)
+    }
+
+    async fn copy_thread_settings(&self, job: &Job, instance: &Value, epoch: &Value, to: &str) {
+        let read = |thread_id: &str| {
+            let params = json!({"instance_id": instance, "epoch": epoch, "thread_id": thread_id});
+            async move {
+                self.native_call(&job.target_id, "thread.settings", params, None)
+                    .await
+            }
+        };
+        let (old, new) = match (read(&job.thread_id).await, read(to).await) {
+            (Ok(old), Ok(new)) => (old, new),
+            (Err(code), _) | (_, Err(code)) => {
+                self.job_log(job, "skipped", &format!("settings {code}"))
+                    .await;
+                return;
+            }
+        };
+        for mut change in settings_changes(&old, &new) {
+            change["instance_id"] = instance.clone();
+            change["epoch"] = epoch.clone();
+            change["thread_id"] = json!(to);
+            if let Err(code) = self
+                .native_call(&job.target_id, "thread.settings.update", change, None)
+                .await
+            {
+                self.job_log(job, "skipped", &format!("setting {code}"))
+                    .await;
+            }
+            // Zed applies it in the background, and the next one may depend on it.
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
     }
 
     async fn autopilot_active(&self, target_id: &str, thread_id: &str) -> (bool, Settings) {
@@ -1243,6 +1607,7 @@ impl Gateway {
         event: NotificationEvent,
         stop_reason: Option<&str>,
         snapshot: &Value,
+        context: Option<u32>,
     ) {
         let (active, settings) = self.autopilot_active(target_id, thread_id).await;
         if event == NotificationEvent::Error {
@@ -1285,10 +1650,23 @@ impl Gateway {
         }
         let windows = self.agent_windows(agent_of(snapshot)).await;
         let at = rate_limit_resume_at(&text, &Local::now(), &windows, settings.hold_percent);
-        if self
+        let scheduled = self
             .schedule_auto_continue(target_id, thread_id, at, "rate_limit")
-            .await
-        {
+            .await;
+        // A shorter wait ends while the context is still cached: the thread just goes on.
+        if at - AFTER_RESET - now > i64::from(settings.hold_min_reset_minutes) * 60 {
+            self.mark_limit_stop(target_id, thread_id, context).await;
+            self.save_stopped_context(
+                target_id,
+                thread_id,
+                snapshot,
+                context,
+                &settings,
+                "rate_limit",
+            )
+            .await;
+        }
+        if scheduled {
             self.autopilot_log(log_entry(
                 target_id,
                 thread_id,
@@ -1541,8 +1919,8 @@ impl Gateway {
             .await;
     }
 
-    /// The user (phone send or a message typed in Zed, `by_user`) or a warm ping is about to
-    /// start a turn. A warm ping is never hard-stopped; a user turn only with
+    /// The user (phone send or a message typed in Zed, `by_user`) or a compaction is about to
+    /// start a turn. A compaction is never hard-stopped; a user turn only with
     /// `user_turns_bypass_limits`, checked when the stop would happen.
     pub(super) fn autopilot_exempt_turns(&self, target_id: &str, thread_id: &str, by_user: bool) {
         if let Ok(mut runtime) = self.0.autopilot_runtime.lock() {
@@ -1562,6 +1940,7 @@ impl Gateway {
         target_id: &str,
         thread_id: &str,
         snapshot: &Value,
+        context: Option<u32>,
     ) {
         let Some(turn_id) = snapshot["current_turn_id"].as_u64() else {
             return;
@@ -1648,15 +2027,19 @@ impl Gateway {
             &format!("{used:.0}%"),
         ))
         .await;
-        let continues = self
-            .schedule_auto_continue(target_id, thread_id, reset + AFTER_RESET, "budget_stop")
-            .await
-            || self.has_pending_continue(target_id, thread_id).await;
-        // The stopped thread continues after the reset: keep its cache warm meanwhile.
-        if continues {
-            self.schedule_warm(target_id, thread_id, &settings, now, reset)
-                .await;
-        }
+        self.schedule_auto_continue(target_id, thread_id, reset + AFTER_RESET, "budget_stop")
+            .await;
+        // Cut off mid-work, too close to the limit to compact.
+        self.mark_limit_stop(target_id, thread_id, context).await;
+        self.save_stopped_context(
+            target_id,
+            thread_id,
+            snapshot,
+            context,
+            &settings,
+            "budget_stop",
+        )
+        .await;
         let first_push = self.0.autopilot_runtime.lock().is_ok_and(|mut runtime| {
             if runtime.stop_pushed.len() > 1024 {
                 runtime.stop_pushed.clear();
@@ -1689,6 +2072,13 @@ impl Gateway {
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut clocks = (now_seconds(), Instant::now());
         let mut quiet_until = 0;
+        // Cache warm-ups queued by an earlier gateway.
+        self.change_persisted(|state| {
+            let before = state.autopilot.jobs.len();
+            state.autopilot.jobs.retain(|job| job.kind != "warm");
+            (state.autopilot.jobs.len() != before, ())
+        })
+        .await;
         loop {
             tokio::select! {
                 _ = interval.tick() => {}
@@ -1718,30 +2108,64 @@ impl Gateway {
                 .cloned()
                 .collect::<Vec<_>>();
             for job in due {
-                let (settings, active) = {
-                    let persisted = self.0.persisted.lock().await;
-                    // Cancelled meanwhile?
-                    if !persisted
-                        .autopilot
-                        .jobs
-                        .iter()
-                        .any(|item| item.job_id == job.job_id)
-                    {
-                        continue;
-                    }
-                    (
-                        persisted.autopilot.settings.clone(),
-                        persisted.autopilot.active(&job.target_id, &job.thread_id),
-                    )
-                };
-                let mut snapshot = Value::Null;
-                let outcome = if job.reason != "user" && !active {
-                    drop_job("skipped", "autopilot_off", None)
-                } else {
-                    self.run_job(&job, &settings, &mut snapshot).await
-                };
-                self.finish_job(&job, outcome, &snapshot).await;
+                self.run_due_job(job.job_id, now).await;
             }
+        }
+    }
+
+    async fn run_due_job(&self, job_id: Uuid, now: i64) {
+        let (job, settings, active) = {
+            let persisted = self.0.persisted.lock().await;
+            let autopilot = &persisted.autopilot;
+            // Read anew: cancelled meanwhile, or moved to another thread by the job before it.
+            let Some(job) = autopilot
+                .jobs
+                .iter()
+                .find(|job| job.job_id == job_id && job.at <= now)
+            else {
+                return;
+            };
+            (
+                job.clone(),
+                autopilot.settings.clone(),
+                autopilot.active(&job.target_id, &job.thread_id),
+            )
+        };
+        let Ok(_operation) = self
+            .thread_operation(&job.target_id, &job.thread_id)
+            .try_lock_owned()
+        else {
+            return;
+        };
+        if self
+            .0
+            .persisted
+            .lock()
+            .await
+            .autopilot
+            .handoff_paused(&job.target_id, &job.thread_id)
+        {
+            return;
+        }
+        let mut snapshot = Value::Null;
+        let outcome = if job.reason != "user" && !active {
+            drop_job("skipped", "autopilot_off", None)
+        } else {
+            self.run_job(&job, &settings, &mut snapshot).await
+        };
+        self.finish_job(&job, outcome, &snapshot).await;
+    }
+
+    fn wake_runner(&self) {
+        // `ok()` at once: the guard must not live across an await.
+        let wake = self
+            .0
+            .autopilot_runtime
+            .lock()
+            .ok()
+            .map(|runtime| runtime.wake.clone());
+        if let Some(wake) = wake {
+            wake.notify_one();
         }
     }
 
@@ -1749,6 +2173,7 @@ impl Gateway {
         let title = short_title(snapshot);
         let outcome_label = match &outcome {
             Outcome::Sent => "sent".to_owned(),
+            Outcome::Moved => "moved to a new thread".to_owned(),
             Outcome::Defer { action, detail, .. } | Outcome::Drop { action, detail, .. } => {
                 format!("{action} {detail}")
             }
@@ -1765,6 +2190,7 @@ impl Gateway {
             Outcome::Sent => {
                 self.complete_step(job).await;
             }
+            Outcome::Moved => self.wake_runner(),
             Outcome::Drop {
                 action,
                 detail,
@@ -2160,24 +2586,7 @@ impl Gateway {
         // Step 4: budget hold.
         let now = now_seconds();
         let windows = self.agent_windows(agent_of(&snapshot)).await;
-        if job.kind == "warm" {
-            if windows
-                .iter()
-                .any(|window| !window.reset && window.used_percent >= WARM_MAX_PERCENT)
-            {
-                return drop_job("skipped", "budget_99", None);
-            }
-            if holding_until(&windows, now, settings.hold_percent).is_none() {
-                return drop_job("skipped", "no_hold", None);
-            }
-            // Nothing will use the cache after the reset: no point keeping it warm.
-            if !self
-                .has_pending_continue(&job.target_id, &job.thread_id)
-                .await
-            {
-                return drop_job("skipped", "no_continue", None);
-            }
-        } else if !queues
+        if !queues
             && let Some(reset) = hold_until(
                 &windows,
                 now,
@@ -2185,8 +2594,11 @@ impl Gateway {
                 settings.hold_min_reset_minutes,
             )
         {
-            self.schedule_warm(&job.target_id, &job.thread_id, settings, now, reset)
-                .await;
+            // Once per stop: a marked thread was compacted here, or was cut off mid-work.
+            if job.stopped_context.is_none() {
+                self.compact_before_hold(job, &snapshot, &windows, settings, reset)
+                    .await;
+            }
             return Outcome::Defer {
                 at: reset + AFTER_RESET,
                 action: "deferred",
@@ -2198,7 +2610,7 @@ impl Gateway {
             };
         }
 
-        // Step 5: daily limit (warm jobs count too).
+        // Step 5: daily limit.
         let day = today();
         let (over_limit, notify) = self
             .mutate_persisted(|state| {
@@ -2222,9 +2634,27 @@ impl Gateway {
             );
         }
 
-        // Step 6: send, as the phone would.
-        if job.kind == "warm" || by_user {
-            self.autopilot_exempt_turns(&target.id, &job.thread_id, by_user);
+        // Step 6: a thread a limit stopped with its context still long goes on in a new one.
+        if job.text != COMPACT_COMMAND
+            && snapshot["status"] == "Idle"
+            && snapshot["current_turn_id"].is_null()
+            && settings.compact_enabled
+            && let Some(stopped) = job.stopped_context
+            && settings.too_full(
+                self.thread_context(&target.id, &job.thread_id)
+                    .await
+                    .unwrap_or(stopped),
+            )
+            && let Some(outcome) = self
+                .continue_in_new_thread(job, instance, epoch, &snapshot)
+                .await
+        {
+            return outcome;
+        }
+
+        // Step 7: send, as the phone would.
+        if by_user {
+            self.autopilot_exempt_turns(&target.id, &job.thread_id, true);
         }
         let sent = self
             .native_call(
@@ -2304,11 +2734,6 @@ impl Gateway {
         }
         self.set_remote_thread(&target.id, &job.thread_id, true)
             .await;
-        let (action, body) = if job.kind == "warm" {
-            ("warmed", format!("Автопилот: прогрел «{title}»"))
-        } else {
-            ("continued", format!("Автопилот: продолжил «{title}»"))
-        };
         self.mutate_persisted(|state| {
             state
                 .autopilot
@@ -2316,8 +2741,8 @@ impl Gateway {
                 .actions_today += u32::from(!in_series);
         })
         .await;
-        self.job_log(job, action, "").await;
-        if job.kind == "continue" && !queued {
+        self.job_log(job, "continued", "").await;
+        if !queued {
             let gateway = self.clone();
             let job = job.clone();
             let title = title.clone();
@@ -2325,6 +2750,7 @@ impl Gateway {
         }
         // A series is announced once, when all its cycles are done.
         if !in_series {
+            let body = format!("Автопилот: продолжил «{title}»");
             self.autopilot_push(&job.target_id, &job.thread_id, &snapshot, body)
                 .await;
         }
@@ -2470,16 +2896,7 @@ impl Gateway {
                     }
                 };
                 if run_now {
-                    // `ok()` at once: the guard must not live across an await.
-                    let wake = self
-                        .0
-                        .autopilot_runtime
-                        .lock()
-                        .ok()
-                        .map(|runtime| runtime.wake.clone());
-                    if let Some(wake) = wake {
-                        wake.notify_one();
-                    }
+                    self.wake_runner();
                 } else {
                     self.job_log(&job, "scheduled", &format!("at {}", local_clock(job.at)))
                         .await;
@@ -2590,6 +3007,7 @@ impl Gateway {
             .flags(target_id, thread_id)
             .cloned()
             .unwrap_or_else(|| default_flags(target_id, thread_id, &day));
+        flags.auto_continue = autopilot.auto_continue(target_id, thread_id);
         if flags.day != day {
             flags.day = day;
             flags.actions_today = 0;
@@ -2604,6 +3022,7 @@ impl Gateway {
             "enabled": autopilot.settings.enabled,
             "active": autopilot.active(target_id, thread_id),
             "daily_limit": autopilot.settings.daily_limit,
+            "compact_enabled": autopilot.settings.compact_enabled,
             "jobs": jobs,
         })
     }
@@ -2670,6 +3089,15 @@ impl Gateway {
                             && job.reason != "user")
                     });
                 }
+                if enabled
+                    && let Some(handoff) = autopilot
+                        .handoffs
+                        .get_mut(&remote_thread_key(target_id, thread_id))
+                    && handoff.finished()
+                {
+                    handoff.paused = false;
+                }
+                let enabled = enabled && !autopilot.handoff_paused(target_id, thread_id);
                 let flags = autopilot.flags_mut(target_id, thread_id, &day);
                 flags.auto_continue = enabled;
                 flags.clone()
@@ -2678,7 +3106,11 @@ impl Gateway {
         self.autopilot_log(log_entry(
             target_id,
             thread_id,
-            if enabled { "auto_on" } else { "auto_off" },
+            if flags.auto_continue {
+                "auto_on"
+            } else {
+                "auto_off"
+            },
             "user",
             "",
         ))
@@ -2779,24 +3211,18 @@ pub(super) fn updated_settings(current: &Settings, params: &Value) -> Option<Set
                     .filter(|text| valid_job_text(text))?
                     .to_owned();
             }
-            "warm_text" => {
-                settings.warm_text = value
-                    .as_str()
-                    .filter(|text| valid_job_text(text))?
-                    .to_owned();
-            }
             "enabled" => settings.enabled = value.as_bool()?,
             "daily_limit" => settings.daily_limit = number(value, 0..=50)?,
             "allow_zed_start" => settings.allow_zed_start = value.as_bool()?,
             "allow_zed_restart" => settings.allow_zed_restart = value.as_bool()?,
-            "warm_enabled" => settings.warm_enabled = value.as_bool()?,
+            "compact_enabled" => settings.compact_enabled = value.as_bool()?,
+            "compact_percent" => settings.compact_percent = number(value, 5..=100)?,
+            // Older apps still send these with every save.
+            "warm_enabled" | "warm_text" | "warm_max_interval_minutes" => {}
             "hold_percent" => settings.hold_percent = number(value, 50..=100)?,
             "stop_percent" => settings.stop_percent = number(value, 50..=100)?,
             "hold_min_reset_minutes" => settings.hold_min_reset_minutes = number(value, 0..=1440)?,
             "user_turns_bypass_limits" => settings.user_turns_bypass_limits = value.as_bool()?,
-            "warm_max_interval_minutes" => {
-                settings.warm_max_interval_minutes = number(value, 5..=240)?;
-            }
             "stall_minutes" => settings.stall_minutes = number(value, 2..=240)?,
             _ => return None,
         }
@@ -3275,17 +3701,513 @@ mod tests {
     }
 
     #[test]
-    fn warm_jobs_halve_the_wait_with_a_cap() {
-        let now = 0;
-        // Reset in 4 h, cap 55 min: 55, 110, 165 min, then 165+min(37.5,55)=202.5 min (37.5 min
-        // before reset), then 221.25 (18.75 min before), then 230.6 (9.4 min) stops.
-        let times = warm_schedule(now, 4 * 3600, 55);
-        assert_eq!(times, vec![3300, 6600, 9900, 12150, 13275]);
-        assert!(times.iter().all(|at| 4 * 3600 - at > 600));
-        // Reset in 70 min: first at 35 min (35 before reset), then 52.5 (17.5 before).
-        assert_eq!(warm_schedule(now, 70 * 60, 55), vec![2100, 3150]);
-        // Reset within 20 minutes: nothing.
-        assert!(warm_schedule(now, 20 * 60, 55).is_empty());
+    fn context_percent_needs_a_known_window() {
+        let row = json!({"context": {"used_tokens": 260_000, "max_tokens": 1_000_000}});
+        assert_eq!(context_percent(&row), Some(26));
+        assert_eq!(context_percent(&json!({"context": null})), None);
+        let empty = json!({"context": {"used_tokens": 5, "max_tokens": 0}});
+        assert_eq!(context_percent(&empty), None);
+    }
+
+    #[test]
+    fn a_new_thread_gets_the_old_ones_model_and_mode() {
+        let old = json!({"configuration_owner": "external_agent", "model": null,
+        "profile_id": null, "thinking_enabled": null,
+        "modes": {"current": "bypassPermissions"},
+        "config_options": [
+            {"id": "mode", "category": "mode", "current_value": "bypassPermissions"},
+            {"id": "effort", "category": "thought_level", "current_value": "high"},
+            {"id": "model", "category": "model", "current_value": "opus"},
+            {"id": "fast", "category": null, "current_value": "false"},
+        ]});
+        let new = json!({"model": null, "profile_id": null, "thinking_enabled": null,
+        "modes": {"current": "default"},
+        "config_options": [
+            {"id": "mode", "current_value": "default"},
+            {"id": "effort", "current_value": "medium"},
+            {"id": "model", "current_value": "sonnet"},
+            {"id": "fast", "current_value": "false"},
+        ]});
+        assert_eq!(
+            settings_changes(&old, &new),
+            [
+                json!({"config_option": {"id": "model", "value": "opus"}}),
+                json!({"config_option": {"id": "effort", "value": "high"}}),
+                json!({"config_option": {"id": "mode", "value": "bypassPermissions"}}),
+                json!({"mode_id": "bypassPermissions"}),
+            ]
+        );
+        assert!(settings_changes(&old, &old).is_empty());
+    }
+
+    #[test]
+    fn a_handoff_title_is_marked_once_and_fits_the_bridge() {
+        assert_eq!(handoff_title("Фикс"), "Фикс (продолжение)");
+        assert_eq!(handoff_title("Фикс (продолжение)"), "Фикс (продолжение)");
+        assert!(handoff_title(&"🙂".repeat(80)).len() <= 128);
+    }
+
+    /// A Zed bridge on a Unix socket with one Claude thread, recording what it is asked.
+    #[derive(Default)]
+    struct FakeZed {
+        calls: Vec<(String, Value)>,
+        context_percent: u64,
+        generating: bool,
+        cannot_save_context: bool,
+        long_context: bool,
+    }
+
+    impl FakeZed {
+        fn answer(&mut self, method: &str, params: &Value) -> Result<Value, &'static str> {
+            self.calls.push((method.to_owned(), params.clone()));
+            let thread_id = params["thread_id"].as_str().unwrap_or("old-thread");
+            Ok(match method {
+                "instance.info" => {
+                    json!({"instance_id": "i", "epoch": "e", "capabilities": ["thread.handoff"]})
+                }
+                "thread.list" => json!({"threads": [{"thread_id": "old-thread",
+                    "context": {"used_tokens": self.context_percent, "max_tokens": 100}}]}),
+                "thread.snapshot" => json!({"instance_id": "i", "epoch": "e",
+                    "thread_id": thread_id, "title": "Фикс", "project_id": "p",
+                    "agent": {"id": "claude-acp", "name": "Claude Agent"},
+                    "status": if self.generating { "Generating" } else { "Idle" },
+                    "current_turn_id": self.generating.then_some(7),
+                    "pending_approvals": []}),
+                "thread.elicitations" => json!({"elicitations": []}),
+                "thread.create.options" => {
+                    json!({"source":{"project_id":"p","agent_id":"claude-acp","title":"Фикс"}, "agents": [
+                        {"id":"claude-acp", "name":"Claude Agent"},
+                        {"id":"codex", "name":"Codex"},
+                    ]})
+                }
+                "thread.context.save" if params["handoff"] == true && self.generating => {
+                    return Err("BUSY");
+                }
+                "thread.context.save" if self.cannot_save_context => {
+                    return Err("UNSUPPORTED_CAPABILITY");
+                }
+                "thread.context.save" => json!({"abs_path": "/p/.zlink/ctx/saved.md",
+                    "relative_path": ".zlink/ctx/saved.md", "size": if self.long_context { 300_000 } else { 2000 }, "local": true}),
+                "thread.create" => json!({"outcome": "ready", "thread_id": "new-thread"}),
+                "thread.settings" => json!({"configuration_owner": "external_agent",
+                "modes": {"current": if thread_id == "old-thread" {
+                    "bypassPermissions"
+                } else {
+                    "default"
+                }}}),
+                "thread.send" | "thread.handoff.send" => json!({"outcome": "sent"}),
+                _ => json!({}),
+            })
+        }
+
+        fn sent(&self) -> Vec<(String, String)> {
+            self.calls
+                .iter()
+                .filter(|(method, _)| method == "thread.send")
+                .map(|(_, params)| {
+                    let text = |name: &str| params[name].as_str().unwrap_or("").to_owned();
+                    (text("thread_id"), text("text"))
+                })
+                .collect()
+        }
+
+        fn count(&self, method: &str) -> usize {
+            self.calls.iter().filter(|call| call.0 == method).count()
+        }
+    }
+
+    struct Harness {
+        gateway: Gateway,
+        zed: Arc<std::sync::Mutex<FakeZed>>,
+        directory: std::path::PathBuf,
+    }
+
+    impl Drop for Harness {
+        fn drop(&mut self) {
+            if let Err(error) = std::fs::remove_dir_all(&self.directory) {
+                eprintln!("cannot remove the test directory: {error}");
+            }
+        }
+    }
+
+    impl Harness {
+        fn new() -> Self {
+            use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+
+            // Short: a socket path has about a hundred bytes.
+            let directory = std::env::temp_dir().join(format!("zl-ap-{}", Uuid::new_v4().simple()));
+            std::fs::DirBuilder::new()
+                .mode(0o700)
+                .create(&directory)
+                .unwrap();
+            let socket = directory.join("bridge.sock");
+            let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+            std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600)).unwrap();
+            let zed = Arc::new(std::sync::Mutex::new(FakeZed::default()));
+            let served = zed.clone();
+            tokio::spawn(async move {
+                loop {
+                    let Ok((stream, _)) = listener.accept().await else {
+                        return;
+                    };
+                    let mut stream = tokio::io::BufReader::new(stream);
+                    let mut line = String::new();
+                    if tokio::io::AsyncBufReadExt::read_line(&mut stream, &mut line)
+                        .await
+                        .is_err()
+                    {
+                        continue;
+                    }
+                    let Ok(request) = serde_json::from_str::<Value>(&line) else {
+                        continue;
+                    };
+                    let answer = served
+                        .lock()
+                        .unwrap()
+                        .answer(request["method"].as_str().unwrap_or(""), &request["params"]);
+                    let mut response = json!({"version": 1, "request_id": request["request_id"]});
+                    match answer {
+                        Ok(result) => response["result"] = result,
+                        Err(code) => response["error"] = json!({"code": code}),
+                    }
+                    let bytes = format!("{response}\n");
+                    if tokio::io::AsyncWriteExt::write_all(&mut stream, bytes.as_bytes())
+                        .await
+                        .is_err()
+                    {
+                        continue;
+                    }
+                }
+            });
+            let target =
+                serde_json::from_value(json!({"id": "local", "label": "Local", "probe": socket}))
+                    .unwrap();
+            let gateway =
+                Gateway::load(directory.join("state"), vec![target], vec![], vec![]).unwrap();
+            Self {
+                gateway,
+                zed,
+                directory,
+            }
+        }
+
+        fn zed(&self) -> std::sync::MutexGuard<'_, FakeZed> {
+            self.zed.lock().unwrap()
+        }
+
+        /// The five-hour window of Claude, resetting in two hours.
+        async fn limit(&self, used_percent: f64) {
+            let now = now_seconds();
+            let stored = serde_json::from_value(json!({"source": "test", "observed_at": now,
+                "windows": [{"kind": "five_hour", "used_percent": used_percent,
+                    "resets_at": now + 7200, "observed_at": now}]}))
+            .unwrap();
+            self.gateway
+                .mutate_persisted(|state| state.limits.insert("claude".to_owned(), stored))
+                .await;
+        }
+
+        async fn jobs(&self) -> Vec<Job> {
+            self.gateway.0.persisted.lock().await.autopilot.jobs.clone()
+        }
+
+        /// Makes every job due and runs the first one.
+        async fn run(&self) {
+            let now = now_seconds();
+            self.gateway
+                .mutate_persisted(|state| {
+                    for job in &mut state.autopilot.jobs {
+                        job.at = now - 1;
+                    }
+                })
+                .await;
+            let job_id = self.jobs().await[0].job_id;
+            self.gateway.run_due_job(job_id, now).await;
+        }
+
+        async fn snapshot(&self) -> Value {
+            self.gateway
+                .native_call(
+                    "local",
+                    "thread.snapshot",
+                    json!({"thread_id": "old-thread"}),
+                    None,
+                )
+                .await
+                .unwrap()
+        }
+
+        /// The hard stop cancels a running turn of the thread.
+        async fn cut_off(&self, context: u32) {
+            self.zed().generating = true;
+            self.zed().context_percent = u64::from(context);
+            self.limit(99.5).await;
+            let snapshot = self.snapshot().await;
+            self.gateway
+                .autopilot_budget_stop("local", "old-thread", &snapshot, Some(context))
+                .await;
+            self.zed().generating = false;
+        }
+    }
+
+    #[tokio::test]
+    async fn manual_handoff_waits_for_stop_and_resumes_without_sending_twice() {
+        let harness = Harness::new();
+        let gateway = &harness.gateway;
+        harness.zed().generating = true;
+        let params = json!({"thread_id":"old-thread", "agent_id":"codex"});
+        let options = gateway
+            .handoff_rpc("thread.handoff.options", Some("local"), &params)
+            .await
+            .1
+            .unwrap();
+        assert_eq!(options["agents"], json!([{ "id":"codex", "name":"Codex" }]));
+        let advance = || async {
+            gateway
+                .handoff_rpc("thread.handoff", Some("local"), &params)
+                .await
+                .1
+                .unwrap()
+        };
+        assert_eq!(advance().await["phase"], "saving");
+        assert_eq!(advance().await["phase"], "saving");
+        assert_eq!(harness.zed().count("thread.create"), 0);
+        assert!(
+            !gateway
+                .0
+                .persisted
+                .lock()
+                .await
+                .autopilot
+                .auto_continue("local", "old-thread")
+        );
+        harness.zed().generating = false;
+        assert_eq!(advance().await["phase"], "creating");
+        assert_eq!(advance().await["phase"], "sending");
+        let ready = advance().await;
+        assert_eq!(ready["phase"], "ready");
+        assert_eq!(ready["thread_id"], "new-thread");
+        assert_eq!(advance().await, ready);
+        let reloaded: Persisted = serde_json::from_slice(
+            &std::fs::read(harness.directory.join("state/state.json")).unwrap(),
+        )
+        .unwrap();
+        assert!(reloaded.autopilot.handoff_paused("local", "old-thread"));
+        let zed = harness.zed();
+        assert_eq!(zed.count("thread.create"), 1);
+        assert_eq!(zed.count("thread.handoff.send"), 1);
+        let (_, sent) = zed
+            .calls
+            .iter()
+            .find(|(method, _)| method == "thread.handoff.send")
+            .unwrap();
+        assert_eq!(sent["thread_id"], "new-thread");
+        assert_eq!(sent["handoff_path"], ".zlink/ctx/saved.md");
+        assert!(
+            sent["text"]
+                .as_str()
+                .unwrap()
+                .contains("continue from where the previous agent stopped")
+        );
+    }
+
+    #[tokio::test]
+    async fn manual_handoff_sends_a_path_for_a_long_transcript() {
+        let harness = Harness::new();
+        harness.zed().long_context = true;
+        let params = json!({"thread_id":"old-thread", "agent_id":"codex"});
+        for phase in ["saving", "creating", "sending", "ready"] {
+            let result = harness
+                .gateway
+                .handoff_rpc("thread.handoff", Some("local"), &params)
+                .await
+                .1
+                .unwrap();
+            assert_eq!(result["phase"], phase);
+        }
+        let zed = harness.zed();
+        let (_, sent) = zed
+            .calls
+            .iter()
+            .find(|(method, _)| method == "thread.handoff.send")
+            .unwrap();
+        assert!(sent.get("handoff_path").is_none());
+        assert!(
+            sent["text"]
+                .as_str()
+                .unwrap()
+                .contains("/p/.zlink/ctx/saved.md")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_long_thread_held_between_turns_is_compacted_once_and_goes_on_in_place() {
+        let harness = Harness::new();
+        harness.limit(96.0).await;
+        harness.zed().context_percent = 40;
+        harness
+            .gateway
+            .schedule_auto_continue("local", "old-thread", 0, "max_turn_requests")
+            .await;
+
+        harness.run().await;
+        let compact = ("old-thread".to_owned(), "/compact".to_owned());
+        assert_eq!(harness.zed().sent(), std::slice::from_ref(&compact));
+        let jobs = harness.jobs().await;
+        assert_eq!(jobs[0].stopped_context, Some(40));
+        assert!(jobs[0].at > now_seconds() + 3600);
+
+        harness.run().await;
+        assert_eq!(harness.zed().sent(), std::slice::from_ref(&compact));
+
+        harness.limit(5.0).await;
+        harness.zed().context_percent = 6;
+        harness.run().await;
+        let sent = harness.zed().sent();
+        assert_eq!(
+            sent,
+            [compact, ("old-thread".to_owned(), "продолжай".to_owned())]
+        );
+        assert_eq!(harness.zed().count("thread.create"), 0);
+        assert!(harness.jobs().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_short_thread_is_left_alone_by_the_hold() {
+        let harness = Harness::new();
+        harness.limit(96.0).await;
+        harness.zed().context_percent = 25;
+        harness
+            .gateway
+            .schedule_auto_continue("local", "old-thread", 0, "stalled")
+            .await;
+        harness.run().await;
+        assert!(harness.zed().sent().is_empty());
+        assert_eq!(harness.jobs().await.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_long_thread_cut_off_mid_work_goes_on_in_a_new_one() {
+        let harness = Harness::new();
+        harness.cut_off(40).await;
+        assert_eq!(harness.zed().count("thread.cancel"), 1);
+        assert_eq!(harness.zed().count("thread.context.save"), 1);
+        assert!(harness.zed().sent().is_empty());
+
+        harness.limit(5.0).await;
+        harness.run().await;
+        let jobs = harness.jobs().await;
+        assert_eq!(jobs[0].thread_id, "new-thread");
+        assert_eq!(jobs[0].stopped_context, None);
+        assert!(jobs[0].text.contains("/p/.zlink/ctx/saved.md"));
+        assert!(jobs[0].text.ends_with("\n\nпродолжай"));
+        {
+            let zed = harness.zed();
+            let create = zed.calls.iter().find(|call| call.0 == "thread.create");
+            let create = &create.unwrap().1;
+            assert_eq!(create["agent_id"], "claude-acp");
+            assert_eq!(create["project_id"], "p");
+            assert_eq!(create["title"], "Фикс (продолжение)");
+            let update = zed
+                .calls
+                .iter()
+                .find(|call| call.0 == "thread.settings.update");
+            let update = &update.unwrap().1;
+            assert_eq!(update["thread_id"], "new-thread");
+            assert_eq!(update["mode_id"], "bypassPermissions");
+            assert!(zed.sent().is_empty());
+        }
+
+        let text = jobs[0].text.clone();
+        harness.run().await;
+        assert_eq!(harness.zed().sent(), [("new-thread".to_owned(), text)]);
+    }
+
+    #[tokio::test]
+    async fn switched_off_from_the_desktop_a_long_thread_is_simply_continued() {
+        let harness = Harness::new();
+        let answer = harness
+            .gateway
+            .desktop_rpc(&json!({"method": "rpc", "rpc": "autopilot.settings",
+                "probe_socket": harness.directory.join("bridge.sock"),
+                "params": {"compact_enabled": false}}))
+            .await;
+        assert_eq!(answer["result"]["settings"]["compact_enabled"], false);
+        let status = harness.gateway.thread_status("local", "old-thread").await;
+        assert_eq!(status["compact_enabled"], false);
+
+        // Held between turns: nothing to compact.
+        harness.limit(96.0).await;
+        harness.zed().context_percent = 90;
+        harness
+            .gateway
+            .schedule_auto_continue("local", "old-thread", 0, "stalled")
+            .await;
+        harness.run().await;
+        assert!(harness.zed().sent().is_empty());
+
+        // Cut off mid-work: no copy, no new thread.
+        harness.cut_off(90).await;
+        assert_eq!(harness.zed().count("thread.context.save"), 0);
+        harness.limit(5.0).await;
+        harness.run().await;
+        assert_eq!(
+            harness.zed().sent(),
+            [("old-thread".to_owned(), "продолжай".to_owned())]
+        );
+        assert_eq!(harness.zed().count("thread.create"), 0);
+    }
+
+    #[tokio::test]
+    async fn an_older_zed_continues_the_same_thread() {
+        let harness = Harness::new();
+        harness.zed().cannot_save_context = true;
+        harness.cut_off(40).await;
+        harness.limit(5.0).await;
+        harness.run().await;
+        assert_eq!(
+            harness.zed().sent(),
+            [("old-thread".to_owned(), "продолжай".to_owned())]
+        );
+        assert_eq!(harness.zed().count("thread.create"), 0);
+    }
+
+    #[tokio::test]
+    async fn a_thread_the_user_wrote_into_is_not_replaced() {
+        let harness = Harness::new();
+        harness.cut_off(40).await;
+        harness
+            .gateway
+            .autopilot_user_took_over("local", "old-thread")
+            .await;
+        harness.limit(5.0).await;
+        harness.run().await;
+        assert_eq!(
+            harness.zed().sent(),
+            [("old-thread".to_owned(), "продолжай".to_owned())]
+        );
+    }
+
+    #[tokio::test]
+    async fn warm_ups_queued_by_an_older_gateway_are_dropped() {
+        let harness = Harness::new();
+        harness
+            .gateway
+            .mutate_persisted(|state| {
+                let job = new_job("local", "old-thread", "warm", i64::MAX, "?", "warm", 0);
+                state.autopilot.add_job(job);
+            })
+            .await;
+        let gateway = harness.gateway.clone();
+        let runner = tokio::spawn(async move { gateway.autopilot_runner().await });
+        for _ in 0..100 {
+            if harness.jobs().await.is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        runner.abort();
+        assert!(harness.jobs().await.is_empty());
     }
 
     #[test]
@@ -3303,6 +4225,13 @@ mod tests {
         assert!(updated_settings(&defaults, &json!({"daily_limit": 51})).is_none());
         assert!(updated_settings(&defaults, &json!({"hold_percent": 20})).is_none());
         assert!(updated_settings(&defaults, &json!({"hold_percent": 99})).is_none());
+        assert!(updated_settings(&defaults, &json!({"compact_percent": 4})).is_none());
+        let compact = updated_settings(&defaults, &json!({"compact_percent": 40})).unwrap();
+        assert_eq!(compact.compact_percent, 40);
+        // What an app from before compaction sends with every save.
+        let older = json!({"warm_enabled": true, "warm_text": "?",
+            "warm_max_interval_minutes": 55});
+        assert_eq!(updated_settings(&defaults, &older), Some(defaults.clone()));
         let stop =
             updated_settings(&defaults, &json!({"stop_percent": 97, "enabled": false})).unwrap();
         assert_eq!(stop.stop_percent, 97);

@@ -79,6 +79,7 @@ fun ZedLinkApp(model: ZedLinkViewModel) {
         Surface(modifier = Modifier.fillMaxSize(), color = Black) {
             // Tabs, their stacks and the list screens live in MainTabs.kt; the conversation stays here.
             MainTabsHost(model) { ConversationScreen(state, model) }
+            model.workspaces.handoffRef?.let { AgentHandoffDialog(model.workspaces, it) }
             UpdateDialogs(model.updates)
         }
     }
@@ -207,6 +208,11 @@ private fun ConversationScreen(state: AppState, model: ZedLinkViewModel) {
                         enabled = state.live && "thread.create" in state.capabilities && !state.creatingThread &&
                             model.workspaces.progress == null && state.threads.any { it.id == threadId },
                         onClick = { showActions = false; threadId?.let { id -> model.viewModelScope.launch { model.createSiblingThread(id) } } })
+                    if ("thread.handoff" in state.capabilities) {
+                        DropdownMenuItem(text = { Text("Продолжить у другого агента…") }, leadingIcon = { Icon(Icons.Default.ArrowForward, null) },
+                            enabled = state.live && threadId != null,
+                            onClick = { showActions = false; model.workspaces.handoffRef = threadId?.let(model.workspaces::threadRef) })
+                    }
                     if (threadId != null) DropdownMenuItem(text = { Text(if (pinned) "Открепить" else "Закрепить") }, leadingIcon = { Icon(Icons.Default.PushPin, null) },
                         onClick = { showActions = false; model.toggleSessionPin(threadId) })
                     DropdownMenuItem(text = { Text("Параметры треда") }, leadingIcon = { Icon(Icons.Default.Info, null) }, onClick = { showActions = false; showInfo = true })

@@ -104,7 +104,7 @@ struct ZedTarget: Identifiable, Equatable {
     let available: Bool
 }
 
-struct AgentOption: Identifiable, Equatable {
+struct AgentOption: Identifiable, Hashable {
     let id: String
     let name: String
     let kind: String

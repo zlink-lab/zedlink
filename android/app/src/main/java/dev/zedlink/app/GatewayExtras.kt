@@ -203,31 +203,35 @@ data class AutopilotSettings(
     val holdPercent: Int = 95,
     val stopPercent: Int = 98,
     val holdMinResetMinutes: Int = 60,
-    val warmEnabled: Boolean = true,
-    val warmText: String = "Кратко, одной фразой: на чём остановились? Работу пока не продолжай.",
-    val warmMaxIntervalMinutes: Int = 55,
     val stallMinutes: Int = 15,
     val hasEnabled: Boolean = false,
     val hasStopPercent: Boolean = false,
     /** Turns the user started are never hard-stopped. Off (default): they obey `stopPercent` too. */
     val userTurnsBypassLimits: Boolean = false,
     val hasUserTurnsBypassLimits: Boolean = false,
+    /** Above this context share a thread stopped by a limit is compacted or continued in a new one. */
+    val compactEnabled: Boolean = true,
+    val hasCompactEnabled: Boolean = false,
+    val compactPercent: Int = 25,
+    val hasCompactPercent: Boolean = false,
 ) {
     /** Defaults, keeping which optional fields this gateway knows. */
     fun resetToDefaults() = AutopilotSettings(hasEnabled = hasEnabled, hasStopPercent = hasStopPercent,
-        hasUserTurnsBypassLimits = hasUserTurnsBypassLimits)
+        hasUserTurnsBypassLimits = hasUserTurnsBypassLimits, hasCompactEnabled = hasCompactEnabled,
+        hasCompactPercent = hasCompactPercent)
 
     val payload: Map<String, Any> get() {
         val result = linkedMapOf<String, Any>(
             "continue_text" to continueText, "daily_limit" to dailyLimit,
             "allow_zed_start" to allowZedStart, "allow_zed_restart" to allowZedRestart,
             "hold_percent" to holdPercent, "hold_min_reset_minutes" to holdMinResetMinutes,
-            "warm_enabled" to warmEnabled, "warm_text" to warmText,
-            "warm_max_interval_minutes" to warmMaxIntervalMinutes, "stall_minutes" to stallMinutes,
+            "stall_minutes" to stallMinutes,
         )
         if (hasEnabled) result["enabled"] = enabled
         if (hasStopPercent) result["stop_percent"] = stopPercent
         if (hasUserTurnsBypassLimits) result["user_turns_bypass_limits"] = userTurnsBypassLimits
+        if (hasCompactEnabled) result["compact_enabled"] = compactEnabled
+        if (hasCompactPercent) result["compact_percent"] = compactPercent
         return result
     }
 
@@ -251,9 +255,8 @@ data class AutopilotSettings(
             ExtrasJson.int(row.opt("stop_percent"))?.let { s = s.copy(stopPercent = it, hasStopPercent = true) }
             ExtrasJson.int(row.opt("hold_min_reset_minutes"))?.let { s = s.copy(holdMinResetMinutes = it) }
             (row.opt("user_turns_bypass_limits") as? Boolean)?.let { s = s.copy(userTurnsBypassLimits = it, hasUserTurnsBypassLimits = true) }
-            (row.opt("warm_enabled") as? Boolean)?.let { s = s.copy(warmEnabled = it) }
-            (row.opt("warm_text") as? String)?.let { s = s.copy(warmText = it) }
-            ExtrasJson.int(row.opt("warm_max_interval_minutes"))?.let { s = s.copy(warmMaxIntervalMinutes = it) }
+            (row.opt("compact_enabled") as? Boolean)?.let { s = s.copy(compactEnabled = it, hasCompactEnabled = true) }
+            ExtrasJson.int(row.opt("compact_percent"))?.let { s = s.copy(compactPercent = it, hasCompactPercent = true) }
             ExtrasJson.int(row.opt("stall_minutes"))?.let { s = s.copy(stallMinutes = it) }
             return s
         }
@@ -378,6 +381,9 @@ data class AutopilotLogEntry(
     val actionLabel: String get() = when (action) {
         "continued" -> "Продолжил"
         "warmed" -> "Прогрел"
+        "compacted" -> "Запустил сжатие"
+        "context_saved" -> "Сохранил переписку"
+        "new_thread" -> "Перешёл в новый тред"
         "deferred" -> "Отложил"
         "skipped" -> "Пропустил"
         "zed_started" -> "Запустил Zed"
@@ -403,6 +409,9 @@ data class AutopilotLogEntry(
                 else -> "продолжил"
             }
             "warmed" -> "прогрел кэш, пока ждём сброса"
+            "compacted" -> "сжимает контекст перед ожиданием сброса"
+            "context_saved" -> "сохранил переписку в .zlink/ctx"
+            "new_thread" -> "продолжает в новом треде с чистым контекстом"
             "deferred" -> if (why.isEmpty()) "отложил продолжение" else "отложил продолжение (${AutopilotText.reason(why)})"
             "skipped" -> "пропустил продолжение$suffix"
             "zed_started" -> "запустил Zed"

@@ -59,6 +59,7 @@ struct ThreadActionsMenu: ViewModifier {
     @EnvironmentObject private var library: SessionLibrary
     @EnvironmentObject private var profiles: ProfileStore
     @EnvironmentObject private var extras: GatewayExtrasStore
+    @State private var handoff: ThreadRef?
     let ref: ThreadRef?
     @Binding var info: ThreadRef?
 
@@ -90,6 +91,11 @@ struct ThreadActionsMenu: ViewModifier {
                 }
                 .disabled(session.demoPreview || session.creatingThread || session.workspaceProgress != nil)
                 .accessibilityIdentifier("thread-new-like-this")
+                Button("Продолжить у другого агента…", systemImage: "arrow.right.circle") {
+                    dismissZedLinkKeyboard()
+                    handoff = ref
+                }
+                .disabled(session.demoPreview)
                 Button("Параметры треда", systemImage: "info.circle") { info = ref }
                 let archived: Bool = library.archived.contains(ref.pinKey)
                 Button(archived ? "Вернуть из архива" : "Архивировать",
@@ -98,6 +104,71 @@ struct ThreadActionsMenu: ViewModifier {
                 }
                 .accessibilityIdentifier("thread-archive")
             }
+        }
+        .sheet(item: $handoff) { AgentHandoffSheet(ref: $0) }
+    }
+}
+
+struct AgentHandoffSheet: View {
+    @EnvironmentObject private var session: SessionManager
+    @EnvironmentObject private var profiles: ProfileStore
+    @Environment(\.dismiss) private var dismiss
+    @State private var agents: [AgentOption] = []
+    @State private var agent: AgentOption?
+    @State private var loading = true
+    @State private var working = false
+    @State private var issue: String?
+    @State private var progress = ""
+    let ref: ThreadRef
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section {
+                    if loading {
+                        ProgressView("Загружаю агентов…")
+                    } else if agents.isEmpty && issue == nil {
+                        Text("Для этого проекта нет другого доступного агента.")
+                    } else if !agents.isEmpty {
+                        Picker("Агент", selection: $agent) {
+                            Text("Выбрать").tag(nil as AgentOption?)
+                            ForEach(agents) { option in Text(option.name).tag(Optional(option)) }
+                        }
+                        .disabled(working)
+                    }
+                } footer: {
+                    Text("Zed остановит этот тред, сохранит переписку в .zlink/ctx и отправит её выбранному агенту в новом чате.")
+                }
+                if let issue { Text(issue).foregroundStyle(.red) }
+                if working { ProgressView(progress) }
+                if let agent, !working {
+                    Button(issue == nil ? "Перенести и продолжить" : "Повторить") {
+                        working = true
+                        issue = nil
+                        progress = "Подготавливаю перенос…"
+                        Task {
+                            defer { working = false }
+                            do {
+                                try await session.handoff(ref, to: agent) { progress = $0 }
+                                dismiss()
+                            } catch { issue = error.localizedDescription }
+                        }
+                    }
+                }
+            }
+            .navigationTitle("Продолжить у другого агента")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("Закрыть") { dismiss() }.disabled(working) }
+            }
+        }
+        .interactiveDismissDisabled(working)
+        .task {
+            defer { loading = false }
+            do {
+                agents = try await session.handoffAgents(for: ref, profiles: profiles.profiles)
+                if agents.count == 1 { agent = agents.first }
+            } catch { issue = error.localizedDescription }
         }
     }
 }
