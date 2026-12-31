@@ -382,7 +382,39 @@ private struct ConnectionDetailView: View {
     @State private var removing = false
     @State private var connecting = false
     @State private var inviting = false
+    @State private var importing: ImportScope?
+    @State private var browsingHistory: ImportScope?
+    @State private var openedThreadID: String?
     private var profile: ConnectionProfile? { profiles.profiles.first { $0.id == profileID } }
+    @ViewBuilder private func threadSection(_ profile: ConnectionProfile) -> some View {
+        Section("Треды агентов") {
+            if session.profile?.id == profile.id && session.state == .live {
+                if session.capabilities.contains("import.scan") {
+                    Button("Импорт тредов") { importing = ImportScope() }
+                        .accessibilityIdentifier("import-threads")
+                }
+                if session.capabilities.contains("history.list") {
+                    Button("История тредов") { browsingHistory = ImportScope() }
+                        .accessibilityIdentifier("thread-history")
+                }
+                if !session.capabilities.contains("import.scan") {
+                    Text("Эта версия Zed ещё не умеет импортировать с телефона.")
+                        .font(.caption).foregroundStyle(ZLTheme.muted)
+                }
+            } else {
+                Text("Импорт доступен после подключения к этому серверу.")
+                    .font(.caption).foregroundStyle(ZLTheme.muted)
+            }
+        }
+    }
+
+    private func showOpenedThread() {
+        guard let id = openedThreadID else { return }
+        openedThreadID = nil
+        // The Summary stack switches tabs by itself, unlike the Sessions one.
+        session.summaryThreadID = id
+    }
+
     var body: some View {
         List {
             if let profile {
@@ -416,6 +448,7 @@ private struct ConnectionDetailView: View {
                     Button("Пригласить другой телефон") { inviting = true }.disabled(connecting)
                         .accessibilityIdentifier("invite-phone-\(profile.id)")
                 }
+                threadSection(profile)
                 Section {
                     DisclosureGroup("Identity & access") {
                         Text(profile.gatewayID).font(.caption.monospaced()).textSelection(.enabled)
@@ -428,6 +461,12 @@ private struct ConnectionDetailView: View {
             .navigationTitle("Connection details").navigationBarTitleDisplayMode(.inline)
             .sheet(isPresented: $editing) { AddConnectionView(draft: $draft) }
             .sheet(isPresented: $inviting) { if let profile { InvitePhoneView(preselected: profile.id) } }
+            .sheet(item: $importing, onDismiss: { showOpenedThread() }) { scope in
+                ThreadImportView(scope: scope) { openedThreadID = $0 }
+            }
+            .sheet(item: $browsingHistory, onDismiss: { showOpenedThread() }) { scope in
+                ThreadHistoryView(scope: scope) { openedThreadID = $0 }
+            }
             .confirmationDialog("Remove this saved connection?", isPresented: $removing) {
                 Button("Remove connection", role: .destructive) {
                     guard let profile else { return }

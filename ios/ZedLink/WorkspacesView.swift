@@ -14,6 +14,9 @@ struct WorkspacesView: View {
     @State private var addedHostID: String?
     @State private var newSessionLocation: WorkspaceLocation?
     @State private var createdThreadID: String?
+    @State private var importing: ImportScope?
+    @State private var browsingHistory: ImportScope?
+    @State private var historyThreadID: String?
 
     var body: some View {
         NavigationStack {
@@ -27,6 +30,12 @@ struct WorkspacesView: View {
                 }
                 .sheet(item: $newSessionLocation, onDismiss: { openCreatedThread() }) { location in
                     NewSessionView(workspace: location) { createdThreadID = $0 }
+                }
+                .sheet(item: $importing, onDismiss: { openHistorySelection() }) { scope in
+                    ThreadImportView(scope: scope) { historyThreadID = $0 }
+                }
+                .sheet(item: $browsingHistory, onDismiss: { openHistorySelection() }) { scope in
+                    ThreadHistoryView(scope: scope) { historyThreadID = $0 }
                 }
                 .task { await loadInitial() }
                 .refreshable { await session.loadWorkspaces() }
@@ -75,6 +84,8 @@ struct WorkspacesView: View {
             ForEach(host.projects) { project in
                 WorkspaceProjectRow(host: host, project: project, expanded: expandedBinding(project.id),
                                     onOpenThread: { openThread($0) },
+                                    onImport: { importing = ImportScope(projectID: project.id, projectName: project.name) },
+                                    onHistory: { browsingHistory = ImportScope(projectID: project.id, projectName: project.name) },
                                     onNewThread: { newSessionLocation = WorkspaceLocation(host: host, project: project) })
             }
             if host.projects.isEmpty {
@@ -98,6 +109,15 @@ struct WorkspacesView: View {
             if session.capabilities.contains("host.add") {
                 Button { showingAddServer = true } label: { Image(systemName: "plus") }
                     .accessibilityLabel("Add SSH server")
+            }
+        }
+        ToolbarItem(placement: .topBarTrailing) {
+            if session.capabilities.contains("history.list") {
+                Menu {
+                    Button("Импорт тредов", systemImage: "square.and.arrow.down") { importing = ImportScope() }
+                    Button("История тредов", systemImage: "clock") { browsingHistory = ImportScope() }
+                } label: { Image(systemName: "square.and.arrow.down") }
+                    .accessibilityLabel("Импорт и история тредов")
             }
         }
         ToolbarItem(placement: .topBarTrailing) {
@@ -129,6 +149,14 @@ struct WorkspacesView: View {
             openedThreadID = id
             dismiss()
         }
+    }
+
+    /// A thread opened from the import or history sheet goes to the Sessions stack too.
+    private func openHistorySelection() {
+        guard let id = historyThreadID else { return }
+        historyThreadID = nil
+        openedThreadID = id
+        dismiss()
     }
 
     /// After the new-session sheet closes, hand the thread to the Sessions stack and close Workspaces.
@@ -176,15 +204,26 @@ private struct WorkspaceProjectRow: View {
     let project: WorkspaceProject
     @Binding var expanded: Bool
     let onOpenThread: (WorkspaceHistoryThread) -> Void
+    let onImport: () -> Void
+    let onHistory: () -> Void
     let onNewThread: () -> Void
 
     var body: some View {
         DisclosureGroup(isExpanded: $expanded) {
             threadRows
         } label: {
-            projectLabel
+            projectLabel.contextMenu { importActions }
         }
         .accessibilityIdentifier("workspace-project-" + project.id)
+    }
+
+    @ViewBuilder private var importActions: some View {
+        if session.capabilities.contains("import.scan") {
+            Button("Импорт тредов", systemImage: "square.and.arrow.down") { onImport() }
+        }
+        if session.capabilities.contains("history.list") {
+            Button("История тредов", systemImage: "clock") { onHistory() }
+        }
     }
 
     private var summary: String {
