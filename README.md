@@ -131,6 +131,20 @@ python3 tools/check_public_release.py
 
 Start with [CONTRIBUTING.md](CONTRIBUTING.md), [development and testing](wiki/Development.md), and the [Zed upstream proposal](wiki/Zed-Upstream-Proposal.md). The bridge is based on pinned upstream revision `544780422affd11699fb531c49af5cc6e82a3fd7`; see the proposal for the extension API gaps and core contribution path.
 
+### Zed build cache in CI
+
+The `Patched Zed` and `Patched Zed release` workflows each keep one build cache, shared by every Zed pin. To reset it by hand, delete it in **Actions → Caches** on GitHub, or run:
+
+```sh
+gh cache list -R zlink-lab/zedlink
+gh cache delete <key> -R zlink-lab/zedlink   # key with "smoke": Patched Zed; "bundle": release
+```
+
+- The first build after a reset starts cold and takes 45–60 minutes. With a cache it takes about 20–25, because only third-party dependencies are cached and Zed's own crates always compile.
+- Only successful runs on `main` save the cache. Release with `gh workflow run zed-release.yml -f tag=zed-v<version>-zlink.<n>`; a tag push reads the cache but does not save it.
+- A change to `Cargo.lock` or the Rust toolchain saves a new cache, starting from the previous one.
+- GitHub also removes caches on its own: after 7 days without use, or above 10 GB per repository.
+
 ## Credits
 
 Thank you to **Ringmast4r** and **diablo_rain** for helping test ZedLink and supporting the project. Their feedback helps identify device issues and improve the experience.
