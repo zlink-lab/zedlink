@@ -59,13 +59,17 @@ jobs:
           zed-source/script/linux
           sudo apt-get install -y --no-install-recommends xvfb mesa-vulkan-drivers
 
+      # One cache for every Zed pin, reset by hand: delete it in Actions → Caches (or
+      # `gh cache delete <key>`). A change of Cargo.lock or the toolchain still saves a new one,
+      # starting from the previous. Only successful runs on main save: with a fixed key a
+      # half-built cache would count as a hit and never be overwritten.
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: |
             zed-source
             gateway
-          key: ${{ env.ZED_REF }}
-          cache-on-failure: true
+          key: smoke
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Check ZedLink crates
         working-directory: zed-source
