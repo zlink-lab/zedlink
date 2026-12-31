@@ -204,10 +204,14 @@ private fun autopilotGateways(model: ZedLinkViewModel): List<Pair<ConnectionProf
             if (settings.hasUserTurnsBypassLimits) SwitchRow("Мои ходы не останавливать", settings.userTurnsBypassLimits) { set(settings.copy(userTurnsBypassLimits = it)) }
             StepperRow("Мин. до сброса: ${settings.holdMinResetMinutes}", settings.holdMinResetMinutes, 0..600, 15, onChange = { set(settings.copy(holdMinResetMinutes = it)) })
             StepperRow("Зависший ход, мин: ${settings.stallMinutes}", settings.stallMinutes, 0..240, 5, onChange = { set(settings.copy(stallMinutes = it)) })
-            SectionCaption("Прогрев")
-            SwitchRow("Прогревать перед сбросом", settings.warmEnabled) { set(settings.copy(warmEnabled = it)) }
-            OutlinedTextField(settings.warmText, { set(settings.copy(warmText = it)) }, label = { Text("Текст прогрева") }, enabled = settings.warmEnabled, modifier = Modifier.fillMaxWidth())
-            StepperRow("Интервал, мин: ${settings.warmMaxIntervalMinutes}", settings.warmMaxIntervalMinutes, 5..300, 5, onChange = { set(settings.copy(warmMaxIntervalMinutes = it)) })
+            if (settings.hasCompactEnabled) {
+                SectionCaption("Контекст при остановке по лимиту")
+                SwitchRow("Сжатие и новый тред при лимите", settings.compactEnabled) { set(settings.copy(compactEnabled = it)) }
+                if (settings.compactEnabled && settings.hasCompactPercent) {
+                    StepperRow("Если контекст больше ${settings.compactPercent} %", settings.compactPercent, 5..95, 5, onChange = { set(settings.copy(compactPercent = it)) })
+                }
+                Text("Пауза между ходами: тред сжимается. Обрыв посреди работы: переписка сохраняется в .zlink/ctx, а работа продолжается в новом треде.", fontSize = 12.sp)
+            }
             SectionCaption("Zed")
             SwitchRow("Запускать Zed, если закрыт", settings.allowZedStart) { set(settings.copy(allowZedStart = it)) }
             SwitchRow("Перезапускать зависший Zed", settings.allowZedRestart) { set(settings.copy(allowZedRestart = it)) }

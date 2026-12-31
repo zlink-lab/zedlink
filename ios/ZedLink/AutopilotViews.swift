@@ -1233,7 +1233,7 @@ struct AutopilotSettingsView: View {
             TextField("продолжай", text: $draft.continueText, axis: .vertical).lineLimit(1...4)
             Stepper("Не больше \(draft.dailyLimit) действий в день на тред", value: $draft.dailyLimit, in: 1...50)
         } header: { Text("Продолжение") } footer: {
-            Text("Этот текст отправляется в тред при автопродолжении. Прогрев тоже считается действием.")
+            Text("Этот текст отправляется в тред при автопродолжении.")
         }
         Section {
             Toggle("Запускать закрытый Zed", isOn: $draft.allowZedStart)
@@ -1253,13 +1253,17 @@ struct AutopilotSettingsView: View {
         } header: { Text("Бюджет") } footer: {
             Text(budgetFooter)
         }
-        Section {
-            Toggle("Прогревать кэш, пока ждём", isOn: $draft.warmEnabled)
-            TextField("Текст прогрева", text: $draft.warmText, axis: .vertical).lineLimit(1...4)
-                .disabled(!draft.warmEnabled)
-            Stepper("Не реже чем раз в \(draft.warmMaxIntervalMinutes) мин", value: $draft.warmMaxIntervalMinutes, in: 5...300, step: 5)
-                .disabled(!draft.warmEnabled)
-        } header: { Text("Прогрев") }
+        if draft.hasCompactEnabled {
+            Section {
+                Toggle("Сжатие и новый тред при лимите", isOn: $draft.compactEnabled)
+                    .accessibilityIdentifier("autopilot-compact-enabled")
+                if draft.compactEnabled && draft.hasCompactPercent {
+                    Stepper("Если контекст больше \(draft.compactPercent) %", value: $draft.compactPercent, in: 5...95, step: 5)
+                }
+            } header: { Text("Контекст при остановке по лимиту") } footer: {
+                Text("Пауза между ходами: тред сжимается. Обрыв посреди работы: переписка сохраняется в .zlink/ctx, а работа продолжается в новом треде.")
+            }
+        }
         Section {
             Stepper("Агент завис, если нет событий \(draft.stallMinutes) мин", value: $draft.stallMinutes, in: 1...240)
         } header: { Text("Зависание") } footer: {

@@ -60,6 +60,9 @@ object AutopilotStripVisibility {
 internal val AutopilotLogEntry.icon: ImageVector get() = when (action) {
     "continued" -> Icons.Default.PlayCircle
     "warmed" -> Icons.Default.LocalFireDepartment
+    "compacted" -> Icons.Default.Compress
+    "context_saved" -> Icons.Default.Description
+    "new_thread" -> Icons.Default.AddComment
     "deferred", "scheduled" -> Icons.Default.Schedule
     "skipped", "dropped" -> Icons.Default.FastForward
     "zed_started", "zed_restarted" -> Icons.Default.PowerSettingsNew

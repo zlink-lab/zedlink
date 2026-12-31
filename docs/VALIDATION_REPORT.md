@@ -1,3 +1,11 @@
+# Compaction or a new thread after a limit stop
+
+- Cache warming is removed. When a limit stops or holds a thread whose context is above `compact_percent` (default 25), the gateway sends `/compact` between turns. After a mid-turn cut-off it saves the transcript to `.zlink/ctx/` with `thread.context.save` and continues in a new thread that gets the file path. `compact_enabled` (default on) turns both off from the desktop clock menu and the iOS and Android autopilot settings.
+- `claude-agent-acp` 0.120.1, checked live, refuses `/clear` ("would start a new conversation that this session can't follow"), hence the new thread.
+- Zed source: `zlink-lab/zed` branch `feature/thread-context-save` at `3288af1ecb` on top of `ea2c472c9a`. `zed-source.env` is not repinned; with an older Zed the gateway continues in the same thread.
+- Passed: gateway `cargo test` (106; clippy reports one warning in `main.rs` that predates this change), `cargo test -p agent_ui --lib zedlink` (37), Android `testDebugUnitTest assembleDebug` (120). In an isolated Zed under Xvfb with the deterministic model fixture, the menu switch stored off and then on in the gateway.
+- Not performed: an end-to-end run with a real Claude agent (transfer of settings to the new thread is unverified), an iOS build, and a visual check of the phone settings screens.
+
 # Streaming Codex dictation and draft auto-send
 
 - Zed source: `zlink-lab/zed` commit `ea2c472c9ab5c380b6f10c41165605aecc6b40de`. Inspected `ThreadView::run_dictation`, `ThreadView::insert_dictation_text`, `codex_dictation.mjs`, and `CaptureInput`.
