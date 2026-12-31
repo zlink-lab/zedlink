@@ -54,6 +54,9 @@ sealed interface Route {
     data object AutopilotSettings : Route
     data class ThreadTokens(val gatewayId: String, val targetId: String, val threadId: String, val title: String) : Route
     data object Workspaces : Route
+    /** Zed's thread import and history; a null project means the whole server. */
+    data class ImportThreads(val projectId: String? = null, val projectName: String? = null) : Route
+    data class ThreadHistory(val projectId: String? = null, val projectName: String? = null) : Route
     data object Connections : Route
 }
 
@@ -211,6 +214,8 @@ class AppNavigator {
         Route.AutopilotSettings -> AutopilotSettingsScreen(model)
         is Route.ThreadTokens -> ThreadTokensScreen(model, top.gatewayId, top.targetId, top.threadId, top.title)
         Route.Workspaces -> WorkspacesScreen(model)
+        is Route.ImportThreads -> ImportThreadsScreen(model, top.projectId, top.projectName)
+        is Route.ThreadHistory -> ThreadHistoryScreen(model, top.projectId, top.projectName)
         Route.Connections -> Column(Modifier.fillMaxSize()) {
             ScreenBar("Connections", onBack = { nav.pop() })
             Box(Modifier.weight(1f)) { ConnectionsScreen(model.state, model) }

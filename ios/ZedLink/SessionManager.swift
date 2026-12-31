@@ -2292,6 +2292,40 @@ import Network
         return params
     }
 
+    /// `import.*`, `history.list` and `thread.reload` for the current Zed instance.
+    func importRPC(_ method: String, _ extra: [String: Any] = [:]) async throws -> [String: Any] {
+        guard let client else { throw GatewayFailure.native("Нет подключения к серверу.") }
+        return try await client.rpc(method, params: workspaceParams(extra))
+    }
+
+    /// Reads a thread again from its agent: one driven in a terminal does not stream here.
+    func reloadFromAgent(_ id: String) async {
+        let serverActivity = ServerActivity.shared.begin("Перечитываю сессию…")
+        defer { serverActivity.end() }
+        let scope = workspaceScope
+        do {
+            _ = try await importRPC("thread.reload", ["thread_id": id])
+            for _ in 0..<60 {
+                try await Task.sleep(for: .milliseconds(1500))
+                guard scope == workspaceScope else { return }
+                try await loadThreads(includeSummaries: false)
+                if threads.contains(where: { $0.id == id }) { break }
+            }
+            guard scope == workspaceScope, selectedThreadID == id else { return }
+            // A reloaded thread restarts its event sequence; the old page must not block it.
+            snapshot = nil
+            lastSnapshotAt = nil
+            await select(id)
+        } catch {
+            guard scope == workspaceScope, !isCancelledRequest(error) else { return }
+            if case GatewayFailure.native(let code) = error, code == "THREAD_BUSY" {
+                issue = "Тред сейчас занят: дождитесь конца ответа и очереди."
+            } else {
+                issue = Self.failureText(error)
+            }
+        }
+    }
+
     func workspaceProject(hostID: String, paths: [String]) -> WorkspaceProject? {
         workspaceHosts.first(where: { $0.id == hostID })?.projects.first(where: { $0.paths == paths })
     }

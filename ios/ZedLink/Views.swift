@@ -1107,6 +1107,15 @@ private struct SessionRow: View {
         }.accessibilityLabel("Project changes").accessibilityIdentifier("open-changes")
     }
 
+    @ViewBuilder private var reloadAction: some View {
+        if session.capabilities.contains("thread.reload") {
+            Button("Перечитать из сессии", systemImage: "arrow.triangle.2.circlepath") {
+                composerFocused = false
+                Task { await session.reloadFromAgent(threadID) }
+            }.disabled(session.state != .live || !isExposed)
+        }
+    }
+
     private var headerActions: some View {
         Menu {
             Text("Connection: \(session.state.label)")
@@ -1129,6 +1138,7 @@ private struct SessionRow: View {
             Button("Reconnect and refresh", systemImage: "arrow.clockwise") {
                 Task { await session.refresh() }
             }.disabled(session.profile == nil)
+            reloadAction
             Button("Agent history", systemImage: "person.2") { composerFocused = false; showingAgentHistory = true }
             Button("Agent settings", systemImage: "slider.horizontal.3") { composerFocused = false; showingModelControls = true }
             Button("Новый тред как этот", systemImage: "plus.bubble") {

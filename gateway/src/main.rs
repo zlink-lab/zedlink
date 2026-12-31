@@ -3293,6 +3293,10 @@ fn allowed_rpc_method(method: &str) -> bool {
             | "thread.open"
             | "host.directory"
             | "host.add"
+            | "import.scan"
+            | "import.run"
+            | "history.list"
+            | "thread.reload"
             | "limits.list"
             | "summary.unread"
             | "summary.mark_read"
@@ -3342,7 +3346,20 @@ fn valid_workspace_params(method: &str, params: &Value) -> bool {
                         && paths.iter().all(|path| bounded(path, 4096))
                 })
         }
-        "thread.open" => bounded(&params["thread_id"], 128),
+        "thread.open" | "thread.reload" => bounded(&params["thread_id"], 128),
+        "import.scan" => ["project_id", "scan_id"]
+            .into_iter()
+            .all(|key| params[key].is_null() || params[key].is_string()),
+        "import.run" => {
+            bounded(&params["scan_id"], 64)
+                && params["agents"].as_array().is_some_and(|agents| {
+                    agents.len() <= 256
+                        && agents.iter().all(|agent| {
+                            bounded(&agent["host_id"], 256) && bounded(&agent["agent_id"], 256)
+                        })
+                })
+        }
+        "history.list" => params["query"].is_null() || params["query"].is_string(),
         "host.directory" => bounded(&params["host_id"], 256) && bounded(&params["path"], 4096),
         // Zed parses this like its "Connect SSH Server" dialog; it never reaches a shell.
         "host.add" => {
@@ -3931,6 +3948,31 @@ mod tests {
             "thread.open",
             &json!({"thread_id": null})
         ));
+        for method in ["import.scan", "import.run", "history.list", "thread.reload"] {
+            assert!(allowed_rpc_method(method), "{method}");
+        }
+        assert!(valid_workspace_params("import.scan", &json!({})));
+        assert!(valid_workspace_params(
+            "import.scan",
+            &json!({"project_id": "local\n/home/dev0/prj"})
+        ));
+        assert!(!valid_workspace_params(
+            "import.scan",
+            &json!({"scan_id": 1})
+        ));
+        assert!(valid_workspace_params(
+            "import.run",
+            &json!({"scan_id": "scan-1", "agents": [{"host_id": "local", "agent_id": "claude-acp"}]})
+        ));
+        assert!(!valid_workspace_params(
+            "import.run",
+            &json!({"scan_id": "scan-1", "agents": [{"host_id": "local"}]})
+        ));
+        assert!(!valid_workspace_params(
+            "import.run",
+            &json!({"agents": []})
+        ));
+        assert!(!valid_workspace_params("thread.reload", &json!({})));
         assert!(valid_workspace_params(
             "host.directory",
             &json!({"host_id": "local", "path": "~"})

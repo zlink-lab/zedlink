@@ -7,6 +7,8 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Computer
 import androidx.compose.material.icons.filled.Dns
+import androidx.compose.material.icons.filled.Download
+import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material3.*
@@ -38,6 +40,12 @@ import kotlinx.coroutines.launch
 
     Column(Modifier.fillMaxSize()) {
         ScreenBar("Проекты", onBack = { model.navigator.pop() }) {
+            if ("history.list" in state.capabilities) IconButton(onClick = { model.navigator.push(Route.ThreadHistory()) }) {
+                Icon(Icons.Default.History, "История тредов", tint = Ink)
+            }
+            if ("import.scan" in state.capabilities) IconButton(onClick = { model.navigator.push(Route.ImportThreads()) }) {
+                Icon(Icons.Default.Download, "Импорт тредов", tint = Ink)
+            }
             if ("host.add" in state.capabilities) IconButton(onClick = { addingHost = true }) { Icon(Icons.Default.Add, "Добавить сервер", tint = Ink) }
         }
         if (!workspaces.supported) { MutedNote("Эта версия Zed не сообщает проекты.", modifier = Modifier.padding(16.dp)); return@Column }
@@ -63,7 +71,14 @@ import kotlinx.coroutines.launch
                         }
                     }
                     items(host.projects, key = { "project:" + host.id + "/" + it.id }) { project ->
-                        ProjectRow(project, workspaces.creating, open = {
+                        ProjectRow(project, workspaces.creating, imports = buildList {
+                            if ("import.scan" in state.capabilities) add(HoldAction("Импорт тредов") {
+                                model.navigator.push(Route.ImportThreads(project.id, project.name))
+                            })
+                            if ("history.list" in state.capabilities) add(HoldAction("История тредов") {
+                                model.navigator.push(Route.ThreadHistory(project.id, project.name))
+                            })
+                        }, open = {
                             if (project.open) show(host, project)
                             else scope.launch { if (workspaces.openWorkspace(host, project.paths, project.name)) show(host, project) }
                         }, newSession = {
@@ -83,7 +98,7 @@ import kotlinx.coroutines.launch
     if (addingHost) AddHostDialog(model) { addingHost = false }
 }
 
-@Composable private fun ProjectRow(project: WorkspaceProject, creating: Boolean, open: () -> Unit, newSession: () -> Unit) {
+@Composable private fun ProjectRow(project: WorkspaceProject, creating: Boolean, imports: List<HoldAction>, open: () -> Unit, newSession: () -> Unit) {
     var menu by remember { mutableStateOf(false) }
     Box {
         Row(Modifier.fillMaxWidth().tapAndHold(onLongClick = { menu = true }, onClick = open).padding(start = 44.dp, end = 16.dp, top = 8.dp, bottom = 8.dp),
@@ -99,7 +114,7 @@ import kotlinx.coroutines.launch
         HoldMenu(menu, { menu = false }, listOf(
             HoldAction(if (project.open) "Показать треды" else "Открыть в Zed", action = open),
             HoldAction("Новый чат", enabled = !creating, action = newSession),
-        ))
+        ) + imports)
     }
 }
 

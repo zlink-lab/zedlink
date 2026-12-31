@@ -147,6 +147,10 @@ data class ConnectionDraft(
             }
         }, enabled = !checkingHTTPS) { Text(if (checkingHTTPS) "Checking HTTPS…" else "Check HTTPS and identity") }
         if (httpsResult.isNotBlank()) Text(httpsResult, color = if (httpsResult.startsWith("HTTPS route")) Muted else MaterialTheme.colorScheme.error, fontSize = 12.sp)
+        if (state.profile?.id == profile.id && state.live) {
+            if ("import.scan" in state.capabilities) TextButton(onClick = { close(); model.navigator.push(Route.ImportThreads()) }) { Text("Импорт тредов") }
+            if ("history.list" in state.capabilities) TextButton(onClick = { close(); model.navigator.push(Route.ThreadHistory()) }) { Text("История тредов") }
+        } else Text("Импорт тредов доступен после подключения к этому серверу.", color = Muted, fontSize = 12.sp)
         TextButton(onClick = { draft = ConnectionDraft.edit(profile); editing = true }, enabled = !state.connecting && !state.connectionBusy) { Text("Edit connection") }
         TextButton(onClick = { inviting = true }, enabled = !state.connecting && !state.connectionBusy) { Text("Пригласить другой телефон") }
         TextButton(onClick = { identity = !identity }) { Text(if (identity) "Hide address & identity" else "Address & identity") }

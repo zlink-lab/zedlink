@@ -214,6 +214,9 @@ private fun ConversationScreen(state: AppState, model: ZedLinkViewModel) {
                         onClick = { showActions = false; if (state.draft.isBlank()) model.prepareSubagentTask() else showDelegateReplace = true })
                     DropdownMenuItem(text = { Text("Переподключить и обновить") }, leadingIcon = { Icon(Icons.Default.Refresh, null) }, enabled = state.profile != null,
                         onClick = { showActions = false; model.refresh() })
+                    if ("thread.reload" in state.capabilities) DropdownMenuItem(text = { Text("Перечитать из сессии") }, leadingIcon = { Icon(Icons.Default.Sync, null) },
+                        enabled = state.live && state.threads.any { it.id == threadId },
+                        onClick = { showActions = false; threadId?.let { id -> model.viewModelScope.launch { model.reloadFromAgent(id) } } })
                     DropdownMenuItem(text = { Text("Agent history") }, onClick = { showActions = false; showAgentHistory = true })
                     DropdownMenuItem(text = { Text("Agent settings") }, onClick = { showActions = false; showAgentSettings = true })
                     if (model.hasPendingDelivery && state.live && !state.sending) {
