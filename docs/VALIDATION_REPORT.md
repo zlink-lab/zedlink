@@ -1,3 +1,13 @@
+# Manual thread handoff
+
+- Zed base `3288af1ecb` in `feature/thread-context-save` and ZedLink base `cf03c69` in `feature/autopilot-context`. The handoff builds on `context_save`, `ThreadView::pause_for_handoff`, the existing `thread.create` record and native submission path. Desktop and paired clients call the same gateway operation.
+- Mac mini, Darwin arm64, Xcode 27.3 and Rust 1.98.1. The existing `git_ui` job finished before the CTX sources were synced to their own directories under `/Volumes/ZedBuild`. No local Linux compilation was used.
+- `cargo test -p agent_ui -p sidebar -p gpui_apple --features gpui_apple/runtime_shaders --locked --lib -j 4 zedlink` passed 38 filtered tests and compiled `sidebar`. The runtime shader feature uses the existing Xcode installation. Its standalone Metal compiler is absent.
+- `OPENSSL_DIR=/Volumes/ZedBuild/tools/ctx-openssl OPENSSL_STATIC=1 cargo test --manifest-path gateway/Cargo.toml --locked -j 4` passed 106 of 108 tests on macOS. The two failures require Linux process metrics (`idle_projects::tests::reads_process_memory` and `metrics::tests::the_script_runs_on_this_machine`). The two handoff tests passed, covering a running source that stops before export, a repeated request, and a large transcript passed by path.
+- The macOS gateway rerun passed all 106 selected tests with `-- --skip idle_projects::tests::reads_process_memory --skip metrics::tests::the_script_runs_on_this_machine`.
+- `ZEDLINK_IOS_DERIVED_DATA=/Volumes/ZedBuild/target/ctx-ios-derived bash tools/test_ios_local.sh build` passed with XcodeGen 2.44.1. `xcodebuild -project ios/ZedLink.xcodeproj -scheme ZedLink -configuration Debug -destination 'platform=iOS Simulator,id=<disposable iPhone 17>' -derivedDataPath /Volumes/ZedBuild/target/ctx-ios-derived -parallel-testing-enabled NO -only-testing:ZedLinkTests CODE_SIGNING_ALLOWED=NO test-without-building` passed all 132 tests on iOS 27.3.
+- Android compilation on the mini needs a macOS arm64 JDK and Android SDK Platform 35. The available SDK contains Platform 36 and Build Tools 35.0.0. The cached JDK archive contains Windows binaries. A paired physical iPhone, a production release and a live Claude-to-Codex switch remain unverified.
+
 # Compaction or a new thread after a limit stop
 
 - Cache warming is removed. When a limit stops or holds a thread whose context is above `compact_percent` (default 25), the gateway sends `/compact` between turns. After a mid-turn cut-off it saves the transcript to `.zlink/ctx/` with `thread.context.save` and continues in a new thread that gets the file path. `compact_enabled` (default on) turns both off from the desktop clock menu and the iOS and Android autopilot settings.

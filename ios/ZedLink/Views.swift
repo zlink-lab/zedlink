@@ -594,6 +594,7 @@ private struct SessionRow: View {
     @State private var showingAgentHistory = false
     @State private var lastKnownTitle = ""
     @State private var showingModelControls = false
+    @State private var handoffThread: ThreadRef?
     @State private var showingSendLater = false
     @State private var sendLaterAsSeries = false
     @State private var infoThread: ThreadRef?
@@ -846,6 +847,7 @@ private struct SessionRow: View {
             }
         }
         .sheet(isPresented: $showingModelControls) { SessionModelControls() }
+        .sheet(item: $handoffThread) { AgentHandoffSheet(ref: $0) }
         .sheet(isPresented: $showingSendLater) { sendLaterSheet }
         .sheet(item: $infoThread) { ThreadInfoSheet(ref: $0) }
         .sheet(isPresented: Binding(get: { selectedElicitationID != nil }, set: { if !$0 { selectedElicitationID = nil } })) {
@@ -1136,6 +1138,13 @@ private struct SessionRow: View {
                 Task { await session.createSiblingThread(of: threadID) }
             }.disabled(session.state != .live || !session.capabilities.contains("thread.create") || session.creatingThread || session.workspaceProgress != nil || !isExposed)
                 .accessibilityIdentifier("new-sibling-session")
+            if let ref = session.threadRef(threadID), session.capabilities.contains("thread.handoff") {
+                Button("Продолжить у другого агента…", systemImage: "arrow.right.circle") {
+                    composerFocused = false
+                    handoffThread = ref
+                }
+                .disabled(session.state != .live)
+            }
             Button("Draft delegated task", systemImage: "arrow.triangle.branch") {
                 if session.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     session.prepareSubagentTask(); composerFocused = true

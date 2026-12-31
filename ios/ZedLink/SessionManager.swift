@@ -1181,6 +1181,56 @@ import Network
         return true
     }
 
+    func handoffAgents(for ref: ThreadRef, profiles: [ConnectionProfile]) async throws -> [AgentOption] {
+        let sameGateway = profile?.gatewayID.caseInsensitiveCompare(ref.gatewayID) == .orderedSame
+        if !sameGateway || targetID != ref.targetID || state != .live {
+            guard let candidate = sameGateway ? profile : profiles.first(where: {
+                $0.gatewayID.caseInsensitiveCompare(ref.gatewayID) == .orderedSame
+            }) else { throw GatewayFailure.native("Не найдено подключение для этого треда.") }
+            await connect(candidate, target: ref.targetID)
+        }
+        guard let client, targetID == ref.targetID, state == .live else {
+            throw GatewayFailure.native("Подключитесь к Zed, чтобы перенести тред.")
+        }
+        for _ in 0..<45 {
+            let result = try await client.rpc("thread.handoff.options", params: ["thread_id": ref.threadID])
+            if let agents = result["agents"] as? [[String: Any]] {
+                return agents.compactMap { row in
+                    guard let id = row["id"] as? String, let name = row["name"] as? String else { return nil }
+                    return AgentOption(id: id, name: name, kind: row["kind"] as? String ?? "")
+                }
+            }
+            try await Task.sleep(for: .milliseconds(700))
+        }
+        throw GatewayFailure.native("Zed всё ещё открывает исходный тред.")
+    }
+
+    func handoff(_ ref: ThreadRef, to agent: AgentOption, progress: (String) -> Void) async throws {
+        guard let client, targetID == ref.targetID,
+              profile?.gatewayID.caseInsensitiveCompare(ref.gatewayID) == .orderedSame else {
+            throw GatewayFailure.native("Подключитесь к Zed, чтобы перенести тред.")
+        }
+        let params = ["thread_id": ref.threadID, "agent_id": agent.id]
+        for _ in 0..<90 {
+            let result = try await client.rpc("thread.handoff", params: params)
+            switch result["phase"] as? String {
+            case "saving": progress("Останавливаю тред и сохраняю контекст…")
+            case "creating": progress("Открываю нового агента…")
+            case "sending": progress("Передаю контекст…")
+            case "ready":
+                guard let id = result["thread_id"] as? String else { throw GatewayFailure.invalidResponse }
+                try await loadThreads()
+                await select(id)
+                navigate(toThread: id)
+                return
+            case "waiting", "loading": break
+            default: throw GatewayFailure.invalidResponse
+            }
+            try await Task.sleep(for: .milliseconds(700))
+        }
+        throw GatewayFailure.native("Перенос занимает больше времени. Нажмите «Повторить», чтобы продолжить.")
+    }
+
     func setWorkspaceFilter(_ filter: WorkspaceFilter?) {
         workspaceFilter = filter
         workspaceIssue = ""

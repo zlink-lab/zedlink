@@ -281,6 +281,7 @@ pub(super) struct LogEntry {
 /// Hard-stop bookkeeping that does not need to survive a gateway restart.
 #[derive(Default)]
 pub(super) struct Runtime {
+    pub(super) thread_operations: HashMap<String, Arc<tokio::sync::Mutex<()>>>,
     /// Wakes the job runner before its next poll.
     wake: Arc<tokio::sync::Notify>,
     /// `target:thread` → a turn started before this is not hard-stopped: a compaction
@@ -302,6 +303,7 @@ const USER_OVERRIDE: Duration = Duration::from_secs(10 * 60);
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub(super) struct AutopilotState {
+    pub(super) handoffs: HashMap<String, handoff::Handoff>,
     pub(super) settings: Settings,
     pub(super) jobs: Vec<Job>,
     pub(super) threads: Vec<ThreadFlags>,
@@ -415,8 +417,20 @@ impl AutopilotState {
     }
     /// A thread without a record is on (wave 3 §6.1).
     pub(super) fn auto_continue(&self, target_id: &str, thread_id: &str) -> bool {
-        self.flags(target_id, thread_id)
-            .is_none_or(|flags| flags.auto_continue)
+        !self.handoff_paused(target_id, thread_id)
+            && self
+                .flags(target_id, thread_id)
+                .is_none_or(|flags| flags.auto_continue)
+    }
+
+    fn handoff_paused(&self, target_id: &str, thread_id: &str) -> bool {
+        self.handoffs
+            .get(&remote_thread_key(target_id, thread_id))
+            .is_some_and(|handoff| handoff.paused)
+    }
+
+    pub(super) fn pause_for_handoff(&mut self, target_id: &str, thread_id: &str) {
+        self.flags_mut(target_id, thread_id, &today()).auto_continue = false;
     }
 
     /// Automatic actions may happen on this thread.
@@ -959,7 +973,7 @@ pub(super) fn context_percent(row: &Value) -> Option<u32> {
 }
 
 /// The new thread's title: the old one, marked once.
-fn handoff_title(title: &str) -> String {
+pub(super) fn handoff_title(title: &str) -> String {
     let mut base = truncate_chars(title.trim_end_matches(HANDOFF_SUFFIX), 40);
     // The bridge limits titles in bytes.
     while base.len() > 96 {
@@ -1235,6 +1249,9 @@ impl Gateway {
     ) -> bool {
         self.change_persisted(|state| {
             let autopilot = &mut state.autopilot;
+            if autopilot.handoff_paused(target_id, thread_id) {
+                return (false, false);
+            }
             if autopilot.jobs.iter().any(|job| {
                 job.target_id == target_id
                     && job.thread_id == thread_id
@@ -2114,6 +2131,22 @@ impl Gateway {
                 autopilot.active(&job.target_id, &job.thread_id),
             )
         };
+        let Ok(_operation) = self
+            .thread_operation(&job.target_id, &job.thread_id)
+            .try_lock_owned()
+        else {
+            return;
+        };
+        if self
+            .0
+            .persisted
+            .lock()
+            .await
+            .autopilot
+            .handoff_paused(&job.target_id, &job.thread_id)
+        {
+            return;
+        }
         let mut snapshot = Value::Null;
         let outcome = if job.reason != "user" && !active {
             drop_job("skipped", "autopilot_off", None)
@@ -2974,6 +3007,7 @@ impl Gateway {
             .flags(target_id, thread_id)
             .cloned()
             .unwrap_or_else(|| default_flags(target_id, thread_id, &day));
+        flags.auto_continue = autopilot.auto_continue(target_id, thread_id);
         if flags.day != day {
             flags.day = day;
             flags.actions_today = 0;
@@ -3055,6 +3089,15 @@ impl Gateway {
                             && job.reason != "user")
                     });
                 }
+                if enabled
+                    && let Some(handoff) = autopilot
+                        .handoffs
+                        .get_mut(&remote_thread_key(target_id, thread_id))
+                    && handoff.finished()
+                {
+                    handoff.paused = false;
+                }
+                let enabled = enabled && !autopilot.handoff_paused(target_id, thread_id);
                 let flags = autopilot.flags_mut(target_id, thread_id, &day);
                 flags.auto_continue = enabled;
                 flags.clone()
@@ -3063,7 +3106,11 @@ impl Gateway {
         self.autopilot_log(log_entry(
             target_id,
             thread_id,
-            if enabled { "auto_on" } else { "auto_off" },
+            if flags.auto_continue {
+                "auto_on"
+            } else {
+                "auto_off"
+            },
             "user",
             "",
         ))
@@ -3707,6 +3754,7 @@ mod tests {
         context_percent: u64,
         generating: bool,
         cannot_save_context: bool,
+        long_context: bool,
     }
 
     impl FakeZed {
@@ -3714,7 +3762,9 @@ mod tests {
             self.calls.push((method.to_owned(), params.clone()));
             let thread_id = params["thread_id"].as_str().unwrap_or("old-thread");
             Ok(match method {
-                "instance.info" => json!({"instance_id": "i", "epoch": "e"}),
+                "instance.info" => {
+                    json!({"instance_id": "i", "epoch": "e", "capabilities": ["thread.handoff"]})
+                }
                 "thread.list" => json!({"threads": [{"thread_id": "old-thread",
                     "context": {"used_tokens": self.context_percent, "max_tokens": 100}}]}),
                 "thread.snapshot" => json!({"instance_id": "i", "epoch": "e",
@@ -3724,10 +3774,20 @@ mod tests {
                     "current_turn_id": self.generating.then_some(7),
                     "pending_approvals": []}),
                 "thread.elicitations" => json!({"elicitations": []}),
+                "thread.create.options" => {
+                    json!({"source":{"project_id":"p","agent_id":"claude-acp","title":"Фикс"}, "agents": [
+                        {"id":"claude-acp", "name":"Claude Agent"},
+                        {"id":"codex", "name":"Codex"},
+                    ]})
+                }
+                "thread.context.save" if params["handoff"] == true && self.generating => {
+                    return Err("BUSY");
+                }
                 "thread.context.save" if self.cannot_save_context => {
                     return Err("UNSUPPORTED_CAPABILITY");
                 }
-                "thread.context.save" => json!({"abs_path": "/p/.zlink/ctx/saved.md"}),
+                "thread.context.save" => json!({"abs_path": "/p/.zlink/ctx/saved.md",
+                    "relative_path": ".zlink/ctx/saved.md", "size": if self.long_context { 300_000 } else { 2000 }, "local": true}),
                 "thread.create" => json!({"outcome": "ready", "thread_id": "new-thread"}),
                 "thread.settings" => json!({"configuration_owner": "external_agent",
                 "modes": {"current": if thread_id == "old-thread" {
@@ -3735,7 +3795,7 @@ mod tests {
                 } else {
                     "default"
                 }}}),
-                "thread.send" => json!({"outcome": "sent"}),
+                "thread.send" | "thread.handoff.send" => json!({"outcome": "sent"}),
                 _ => json!({}),
             })
         }
@@ -3888,6 +3948,96 @@ mod tests {
                 .await;
             self.zed().generating = false;
         }
+    }
+
+    #[tokio::test]
+    async fn manual_handoff_waits_for_stop_and_resumes_without_sending_twice() {
+        let harness = Harness::new();
+        let gateway = &harness.gateway;
+        harness.zed().generating = true;
+        let params = json!({"thread_id":"old-thread", "agent_id":"codex"});
+        let options = gateway
+            .handoff_rpc("thread.handoff.options", Some("local"), &params)
+            .await
+            .1
+            .unwrap();
+        assert_eq!(options["agents"], json!([{ "id":"codex", "name":"Codex" }]));
+        let advance = || async {
+            gateway
+                .handoff_rpc("thread.handoff", Some("local"), &params)
+                .await
+                .1
+                .unwrap()
+        };
+        assert_eq!(advance().await["phase"], "saving");
+        assert_eq!(advance().await["phase"], "saving");
+        assert_eq!(harness.zed().count("thread.create"), 0);
+        assert!(
+            !gateway
+                .0
+                .persisted
+                .lock()
+                .await
+                .autopilot
+                .auto_continue("local", "old-thread")
+        );
+        harness.zed().generating = false;
+        assert_eq!(advance().await["phase"], "creating");
+        assert_eq!(advance().await["phase"], "sending");
+        let ready = advance().await;
+        assert_eq!(ready["phase"], "ready");
+        assert_eq!(ready["thread_id"], "new-thread");
+        assert_eq!(advance().await, ready);
+        let reloaded: Persisted = serde_json::from_slice(
+            &std::fs::read(harness.directory.join("state/state.json")).unwrap(),
+        )
+        .unwrap();
+        assert!(reloaded.autopilot.handoff_paused("local", "old-thread"));
+        let zed = harness.zed();
+        assert_eq!(zed.count("thread.create"), 1);
+        assert_eq!(zed.count("thread.handoff.send"), 1);
+        let (_, sent) = zed
+            .calls
+            .iter()
+            .find(|(method, _)| method == "thread.handoff.send")
+            .unwrap();
+        assert_eq!(sent["thread_id"], "new-thread");
+        assert_eq!(sent["handoff_path"], ".zlink/ctx/saved.md");
+        assert!(
+            sent["text"]
+                .as_str()
+                .unwrap()
+                .contains("continue from where the previous agent stopped")
+        );
+    }
+
+    #[tokio::test]
+    async fn manual_handoff_sends_a_path_for_a_long_transcript() {
+        let harness = Harness::new();
+        harness.zed().long_context = true;
+        let params = json!({"thread_id":"old-thread", "agent_id":"codex"});
+        for phase in ["saving", "creating", "sending", "ready"] {
+            let result = harness
+                .gateway
+                .handoff_rpc("thread.handoff", Some("local"), &params)
+                .await
+                .1
+                .unwrap();
+            assert_eq!(result["phase"], phase);
+        }
+        let zed = harness.zed();
+        let (_, sent) = zed
+            .calls
+            .iter()
+            .find(|(method, _)| method == "thread.handoff.send")
+            .unwrap();
+        assert!(sent.get("handoff_path").is_none());
+        assert!(
+            sent["text"]
+                .as_str()
+                .unwrap()
+                .contains("/p/.zlink/ctx/saved.md")
+        );
     }
 
     #[tokio::test]

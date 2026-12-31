@@ -50,6 +50,7 @@ class SessionWorkspaces(private val application: Application, private val model:
     var progress by mutableStateOf<String?>(null); private set
     var issue by mutableStateOf(""); private set
     var creating by mutableStateOf(false); private set
+    var handoffRef by mutableStateOf<ThreadRef?>(null)
     private var recovering: String? = null
     private var filterRevision by mutableIntStateOf(0)
 
@@ -385,6 +386,49 @@ class SessionWorkspaces(private val application: Application, private val model:
         val agentId = state.createAgents.firstOrNull { it.id == ref.agent || it.name == ref.agent }?.id ?: state.createAgents.firstOrNull()?.id ?: "zed-agent"
         val location = WorkspaceLocation(host, project)
         return createThread("", agentId, location, settingsSource(agentId, location)) != null
+    }
+
+    suspend fun handoffAgents(ref: ThreadRef): List<AgentOption> {
+        if (!reach(ref.gatewayId, ref.targetId, state.profiles, "Не найдено подключение для этого треда.")) {
+            throw GatewayException("Не найдено подключение для этого треда.")
+        }
+        val client = client()?.takeIf { state.live && state.targetId == ref.targetId }
+            ?: throw GatewayException("Подключитесь к Zed, чтобы перенести тред.")
+        repeat(45) {
+            val response = client.rpc("thread.handoff.options", jsonParams("thread_id" to ref.threadId))
+            response.optJSONArray("agents")?.let { agents ->
+                return List(agents.length()) { index ->
+                    val agent = agents.getJSONObject(index)
+                    AgentOption(agent.getString("id"), agent.getString("name"), agent.optString("kind"))
+                }
+            }
+            delay(700)
+        }
+        throw GatewayException("Zed всё ещё открывает исходный тред.")
+    }
+
+    suspend fun handoff(ref: ThreadRef, agent: AgentOption, progress: (String) -> Unit) {
+        val client = client()?.takeIf { state.targetId == ref.targetId && state.profile?.gatewayId.equals(ref.gatewayId, true) }
+            ?: throw GatewayException("Подключитесь к Zed, чтобы перенести тред.")
+        val params = jsonParams("thread_id" to ref.threadId, "agent_id" to agent.id)
+        repeat(90) {
+            val result = client.rpc("thread.handoff", params)
+            when (result.optString("phase")) {
+                "saving" -> progress("Останавливаю тред и сохраняю контекст…")
+                "creating" -> progress("Открываю нового агента…")
+                "sending" -> progress("Передаю контекст…")
+                "ready" -> {
+                    val id = result.getString("thread_id")
+                    model.reloadThreads()
+                    model.navigator.showThread(id)
+                    return
+                }
+                "waiting", "loading" -> Unit
+                else -> throw GatewayException("Gateway вернул неизвестное состояние переноса.")
+            }
+            delay(700)
+        }
+        throw GatewayException("Перенос занимает больше времени. Нажмите «Повторить», чтобы продолжить.")
     }
 
     /**

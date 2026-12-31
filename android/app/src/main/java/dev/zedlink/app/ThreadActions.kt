@@ -1,6 +1,7 @@
 package dev.zedlink.app
 
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
@@ -14,6 +15,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.CancellationException
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.time.format.FormatStyle
@@ -42,9 +44,73 @@ import java.util.Locale
         HoldAction("Перейти в воркспейс") { scope.launch { model.workspaces.showWorkspace(ref, model.state.profiles) } },
         if (!model.state.creatingThread && model.workspaces.progress == null)
             HoldAction("Новый тред как этот") { scope.launch { model.workspaces.createThreadNextTo(ref, model.state.profiles) } } else null,
+        HoldAction("Продолжить у другого агента…") { model.workspaces.handoffRef = ref },
         HoldAction("Параметры треда") { showInfo(ref) },
         if (archived) HoldAction("Вернуть из архива") { model.setArchived(ref.gatewayId, ref.targetId, ref.threadId, false) }
         else HoldAction("Архивировать") { model.setArchived(ref.gatewayId, ref.targetId, ref.threadId, true) },
+    )
+}
+
+@Composable internal fun AgentHandoffDialog(workspaces: SessionWorkspaces, ref: ThreadRef) {
+    val scope = rememberCoroutineScope()
+    var agents by remember(ref.id) { mutableStateOf(emptyList<AgentOption>()) }
+    var agent by remember(ref.id) { mutableStateOf<AgentOption?>(null) }
+    var loading by remember(ref.id) { mutableStateOf(true) }
+    var working by remember(ref.id) { mutableStateOf(false) }
+    var issue by remember(ref.id) { mutableStateOf<String?>(null) }
+    var progress by remember(ref.id) { mutableStateOf("") }
+    LaunchedEffect(ref.id) {
+        try {
+            agents = workspaces.handoffAgents(ref)
+            agent = agents.singleOrNull()
+        } catch (error: CancellationException) {
+            throw error
+        } catch (error: Exception) {
+            issue = error.message
+        } finally {
+            loading = false
+        }
+    }
+    AlertDialog(
+        onDismissRequest = { if (!working) workspaces.handoffRef = null },
+        title = { Text("Продолжить у другого агента") },
+        text = {
+            Column(Modifier.heightIn(max = 420.dp).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("Zed остановит тред, сохранит переписку в .zlink/ctx и откроет новый чат.")
+                if (loading) LinearProgressIndicator(Modifier.fillMaxWidth())
+                for (option in agents) {
+                    Row(Modifier.fillMaxWidth().selectable(agent == option, enabled = !working) { agent = option },
+                        verticalAlignment = Alignment.CenterVertically) {
+                        RadioButton(agent == option, onClick = null, enabled = !working, modifier = Modifier.padding(8.dp))
+                        Text(option.name)
+                    }
+                }
+                if (working) Text(progress)
+                if (!loading && agents.isEmpty() && issue == null) Text("Для этого проекта нет другого доступного агента.")
+                issue?.let { Text(it, color = Danger) }
+            }
+        },
+        confirmButton = {
+            val selected = agent
+            if (selected != null) TextButton(enabled = !working, onClick = {
+                working = true
+                issue = null
+                progress = "Подготавливаю перенос…"
+                scope.launch {
+                    try {
+                        workspaces.handoff(ref, selected) { progress = it }
+                        workspaces.handoffRef = null
+                    } catch (error: CancellationException) {
+                        throw error
+                    } catch (error: Exception) {
+                        issue = error.message
+                    } finally {
+                        working = false
+                    }
+                }
+            }) { Text(if (issue == null) "Перенести" else "Повторить") }
+        },
+        dismissButton = { TextButton(enabled = !working, onClick = { workspaces.handoffRef = null }) { Text("Закрыть") } },
     )
 }
 

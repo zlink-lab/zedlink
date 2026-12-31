@@ -84,6 +84,9 @@ enum GatewayFailure: LocalizedError {
             case "HOST_UNAVAILABLE": "Zed could not connect to that host. Check desktop Zed for a password prompt or error."
             case "INVALID_COMMAND": "Zed could not read that SSH command. Use the form ssh user@host -p 2222."
             case "UNSUPPORTED_CAPABILITY": "This action is not enabled in desktop Zed."
+            case "HANDOFF_AGENT_ALREADY_SELECTED": "Перенос уже начат. Откройте меню треда и продолжите с выбранным агентом."
+            case "HANDOFF_ZED_RESTARTED": "Zed перезапустился во время переноса. Проверьте файл в .zlink/ctx и новый чат в списке тредов."
+            case "HANDOFF_AGENT_UNAVAILABLE": "Этот агент недоступен в проекте."
             case "PROJECT_NOT_OPEN": "Проект не открыт в Zed (PROJECT_NOT_OPEN). Откройте его в Zed, чтобы работать с файлами."
             default: code
             }

@@ -11,17 +11,18 @@ pub(super) const MAX_ADMIN_REQUEST: usize = 128 * 1024;
 /// What the desktop may ask: scheduling, the limits shown next to it, and the one global switch
 /// its menu has.
 fn desktop_method(method: &str) -> bool {
-    matches!(
-        method,
-        "autopilot.status"
-            | "autopilot.thread"
-            | "autopilot.schedule"
-            | "autopilot.update"
-            | "autopilot.run_now"
-            | "autopilot.cancel"
-            | "autopilot.settings"
-            | "limits.list"
-    )
+    super::handoff::is_method(method)
+        || matches!(
+            method,
+            "autopilot.status"
+                | "autopilot.thread"
+                | "autopilot.schedule"
+                | "autopilot.update"
+                | "autopilot.run_now"
+                | "autopilot.cancel"
+                | "autopilot.settings"
+                | "limits.list"
+        )
 }
 
 fn switches_only(settings: &Value) -> bool {
@@ -70,6 +71,12 @@ impl Gateway {
         };
         if method == "limits.list" {
             return json!({"result": self.limits_list().await});
+        }
+        if super::handoff::is_method(method) {
+            return match self.handoff_rpc(method, Some(&target.id), &params).await.1 {
+                Ok(result) => json!({"result": result}),
+                Err(error) => json!({"error": error}),
+            };
         }
         if method != "autopilot.settings" {
             params["target_id"] = json!(target.id);
