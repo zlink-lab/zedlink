@@ -21,7 +21,7 @@ object FileLinks {
     /** The annotation tag `inlineMarkdown` uses for links. */
     const val TAG = "URL"
 
-    private const val EXTENSIONS = "png|jpe?g|gif|webp|heic|svg|pdf|md|markdown|txt|log|json|ya?ml|toml|xml|csv|html|css|rs|swift|kts?|java|go|py|rb|php|sh|sql|tsx?|jsx?|cpp|hpp|c|h|lock|mp4|mov|mp3|wav|docx|xlsx|pptx|zip"
+    private const val EXTENSIONS = "png|jpe?g|gif|webp|heic|svg|pdf|md|markdown|txt|log|json|ya?ml|toml|xml|csv|html|css|rs|swift|kts?|java|go|py|rb|php|sh|sql|tsx?|jsx?|cpp|hpp|c|h|lock|mp4|mov|mp3|wav|docx|xlsx|pptx|zip|apk|ipa|tar|t?gz|7z|dmg|m4a|webm|ini|conf|diff|patch|tsv|ipynb"
     /** A path or file name with a known extension that is not part of a longer word or web address. */
     private val expression = Regex(
         "(?<![\\p{L}\\p{N}_./@+:~-])/?(?:[\\p{L}\\p{N}_.@+-]+/)*[\\p{L}\\p{N}_.@+-]*[\\p{L}\\p{N}_@+-]\\.(?:$EXTENSIONS)(?![\\p{L}\\p{N}_/-]|\\.[\\p{L}\\p{N}])")
@@ -68,8 +68,9 @@ object FileLinks {
         val scheme = schemePattern.find(url)?.groupValues?.get(1)
         when {
             scheme == SCHEME -> value = value.drop(SCHEME.length + 1)
-            scheme.equals("file", ignoreCase = true) -> {
-                var rest = value.drop(5)
+            // ChatGPT models name files they made as `sandbox:/mnt/data/a.pdf`.
+            scheme.equals("file", ignoreCase = true) || scheme.equals("sandbox", ignoreCase = true) -> {
+                var rest = value.substringAfter(':')
                 if (rest.startsWith("//")) { rest = rest.drop(2); rest = rest.substring(rest.indexOf('/').takeIf { it >= 0 } ?: rest.length) }
                 value = rest
             }
@@ -85,7 +86,7 @@ object FileLinks {
 
     /** "…/media/a.png, and next to it b.png": a relative name may belong to the folder of an absolute path. */
     fun file(path: String, message: String): LinkedFile {
-        if (path.startsWith("/")) return LinkedFile(listOf(path))
+        if (path.startsWith("/") || path.startsWith("~/")) return LinkedFile(listOf(path))
         val neighbour = paths(message).firstOrNull { it.first.startsWith("/") }?.first ?: return LinkedFile(listOf(path))
         val sibling = neighbour.substringBeforeLast('/') + "/" + path
         return LinkedFile(if ('/' in path) listOf(path, sibling) else listOf(sibling, path))
@@ -101,7 +102,7 @@ object FileLinks {
     fun failureText(error: Throwable): String {
         val code = (error as? GatewayException)?.code ?: return error.message ?: "Файл не открылся."
         return when (code) {
-            "FILE_UNAVAILABLE" -> "Файла нет в разрешённых папках (проекты и /tmp), либо он скрыт или исключён из проекта."
+            "FILE_UNAVAILABLE" -> "Файла нет на компьютере с проектом, либо у Zed нет прав на его чтение."
             "FILE_TOO_LARGE" -> "Файл больше 25 МБ."
             "UNSUPPORTED_FILE", "UNSUPPORTED_CAPABILITY", "INVALID_REQUEST" ->
                 "Zed не отдал этот файл ($code). Проверьте, что на компьютере обновлена сборка ZLink и открыт доступ к файлам проекта."

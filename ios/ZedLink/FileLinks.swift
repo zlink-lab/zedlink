@@ -11,7 +11,7 @@ struct LinkedFile: Identifiable, Equatable {
 enum FileLinks {
     static let scheme = "zlink-file"
 
-    private static let extensions = "png|jpe?g|gif|webp|heic|svg|pdf|md|markdown|txt|log|json|ya?ml|toml|xml|csv|html|css|rs|swift|kts?|java|go|py|rb|php|sh|sql|tsx?|jsx?|cpp|hpp|c|h|lock|mp4|mov|mp3|wav|docx|xlsx|pptx|zip"
+    private static let extensions = "png|jpe?g|gif|webp|heic|svg|pdf|md|markdown|txt|log|json|ya?ml|toml|xml|csv|html|css|rs|swift|kts?|java|go|py|rb|php|sh|sql|tsx?|jsx?|cpp|hpp|c|h|lock|mp4|mov|mp3|wav|docx|xlsx|pptx|zip|apk|ipa|tar|t?gz|7z|dmg|m4a|webm|ini|conf|diff|patch|tsv|ipynb"
     /// A path or file name with a known extension that is not part of a longer word or web address.
     private static let expression = try? NSRegularExpression(
         pattern: "(?<![\\p{L}\\p{N}_./@+:~-])/?(?:[\\p{L}\\p{N}_.@+-]+/)*[\\p{L}\\p{N}_.@+-]*[\\p{L}\\p{N}_@+-]\\.(?:\(extensions))(?![\\p{L}\\p{N}_/-]|\\.[\\p{L}\\p{N}])")
@@ -48,7 +48,8 @@ enum FileLinks {
     static func path(from url: URL) -> String? {
         var value = url.absoluteString
         if url.scheme == scheme { value.removeFirst(scheme.count + 1) }
-        else if url.scheme == "file" { value = url.path(percentEncoded: true) }
+        // ChatGPT models name files they made as `sandbox:/mnt/data/a.pdf`.
+        else if url.scheme == "file" || url.scheme == "sandbox" { value = url.path(percentEncoded: true) }
         // `main.rs:12` parses as a URL whose scheme is the file name.
         else if let other = url.scheme, !other.contains(".") { return nil }
         if let fragment = value.firstIndex(of: "#") { value = String(value[..<fragment]) }
@@ -61,7 +62,7 @@ enum FileLinks {
     /// "…/media/a.png, and next to it b.png": a relative name may belong to the folder of an
     /// absolute path in the same message.
     static func file(_ path: String, in message: String) -> LinkedFile {
-        guard !path.hasPrefix("/"),
+        guard !path.hasPrefix("/"), !path.hasPrefix("~/"),
               let neighbour = paths(in: message).first(where: { $0.path.hasPrefix("/") })?.path else {
             return LinkedFile(candidates: [path])
         }
@@ -78,7 +79,7 @@ enum FileLinks {
     static func failureText(_ error: Error) -> String {
         guard case GatewayFailure.native(let code) = error else { return error.localizedDescription }
         switch code {
-        case "FILE_UNAVAILABLE": return "Файла нет в разрешённых папках (проекты и /tmp), либо он скрыт или исключён из проекта."
+        case "FILE_UNAVAILABLE": return "Файла нет на компьютере с проектом, либо у Zed нет прав на его чтение."
         case "FILE_TOO_LARGE": return "Файл больше 25 МБ."
         case "UNSUPPORTED_FILE", "UNSUPPORTED_CAPABILITY", "INVALID_REQUEST":
             return "Zed не отдал этот файл (\(code)). Проверьте, что на компьютере обновлена сборка ZLink и открыт доступ к файлам проекта."

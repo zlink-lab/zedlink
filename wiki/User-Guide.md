@@ -37,6 +37,8 @@ Open **Workspace → Files** to browse from the configured project root. Folder 
 
 ![ZedLink file browser showing a synthetic source file](../assets/screenshots/file-browser.png)
 
+A file link in a message opens any file the computer's user can read, up to 25 MB: inside or outside the project, hidden, git-ignored or behind a symlink, on this computer or on the SSH host of the project. Absolute, project-relative, `~/`, `file:` and `sandbox:` links work. This needs the desktop setting that exposes project files.
+
 Project search uses the native scoped bridge. It does not expose arbitrary filesystem paths.
 
 ## Changes and code review

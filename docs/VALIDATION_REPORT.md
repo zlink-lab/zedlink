@@ -1,3 +1,10 @@
+# File links open any file
+
+- Zed source: `zlink-lab/zed` branch `zedlink/v1.29.3` at `5dda625b36ab42042b88a511fcfa525ba938d4bb`. Changed `project_file`, `file_request` and `remote_project_file`; unlisted files of SSH projects go through `Project::create_worktree` (invisible) and `Project::download_file`.
+- Mac mini, Rust 1.98.1: `cargo test -p agent_ui --lib zedlink` passed 37 tests; `cargo test -p remote_server --lib single_file_worktree` passed, downloading a file outside the project and a symlink to it from a hidden folder through the headless server.
+- iOS 27.3 simulator: all 135 `ZedLinkTests` passed. Android: `FileLinksTest` passed.
+- Not performed: opening a file on a physical phone through a live SSH host.
+
 # Manual thread handoff
 
 - Zed base `3288af1ecb` in `feature/thread-context-save` and ZedLink base `cf03c69` in `feature/autopilot-context`. The handoff builds on `context_save`, `ThreadView::pause_for_handoff`, the existing `thread.create` record and native submission path. Desktop and paired clients call the same gateway operation.
